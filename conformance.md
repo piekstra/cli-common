@@ -80,7 +80,7 @@ Drift notes are from the 2026-07-19 family audit.
 | fpl | conforms (v0.5.2, cli-common v0.27.0) — gained `config path|show|set|unset` and range flags on lists. Remaining: `init` kept alongside `auth login`; `usage hourly` still `MM-DD-YYYY` |
 | lrfl | conforms (v0.8.3, cli-common v0.27.0) — shared `self-update` (fixes the `--check`-only probe break). Remaining: `config set-account` spelling; hidden legacy `login`/`logout`/`whoami` |
 | tojfl | conforms (v0.5.2, cli-common v0.27.0). Remaining: SDK keychain service name unchanged; skips pk-cli-secrets/pk-cli-config; no `auth set-credential`; no `api` |
-| gpm2op | conforms (v0.2.0) — no keychain (delegates to `op`); no `config`/`auth` commands (nothing to store) |
+| pw2op (formerly gpm2op) | conforms (v0.2.0) — no keychain (delegates to `op`); no `config`/`auth` commands (nothing to store) |
 | ghome (google-home-cli) | conforms (v0.9.1, cli-common v0.25.0) — the reference for the confirmation gate, the resolve ladder, `emit_list`, the one-item keychain session (legacy two-item layout migrated on first read) and the read-back rail; consumer of `device-rooms/v1`; reports a row without `room` as `unfiled` (0.5.0) |
 | target-cli (`tgt`) | conforms (v0.2.0, cli-common v0.28.0) — the credential-free case (`auth status` with `required: false`, no `api`). RedSky answered HTTP 435 to every request on 2026-11-03, so its live shape is unverified |
 | noaa-weather-cli (`wx`) | conforms (v0.4.0, cli-common v0.25.0) — credential-free. Keeps its own Windows config and self-update fix until it bumps to v0.26.0 |
