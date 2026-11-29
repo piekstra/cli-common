@@ -339,9 +339,14 @@ impl Launch {
     /// Outcomes of the plain window: a new cookie goes on to step 6. No new
     /// cookie by the limit is [`BrowserError::TimedOut`], and Chrome quit
     /// with none is [`BrowserError::WindowClosed`] (both exit 3). Ctrl-C is
-    /// [`BrowserError::Canceled`]. A Chrome that does not exit after SIGINT,
-    /// or records a crash, is [`BrowserError::Launch`]: it is left running,
-    /// for the owner to quit. Without `sqlite3` on `PATH`, or with a cookie
+    /// [`BrowserError::Canceled`], even when the terminal's Ctrl-C has also
+    /// quit Chrome. A Chrome that does not exit after SIGINT is
+    /// [`BrowserError::Launch`] and is left running, for the owner to quit;
+    /// one that exits but records a crash is [`BrowserError::Launch`] too. A
+    /// Chrome still running in the profile once the process launched has
+    /// exited (a wrapper, a relaunch to update) is
+    /// [`BrowserError::ProfileInUse`], and no second Chrome is started there.
+    /// Without `sqlite3` on `PATH`, or with a cookie
     /// database it cannot read before the window opens, the crate cannot
     /// see the sign-in: it says so, waits until the owner quits Chrome, and
     /// goes on to step 6, where the capture decides whether the session is
@@ -350,7 +355,17 @@ impl Launch {
     /// Needs the kept profile: with
     /// [`fresh_profile(true)`](Launch::fresh_profile), or off unix, `spawn`
     /// refuses it as [`BrowserError::Invalid`] before Chrome starts, since a
-    /// scratch profile is gone before the second launch. With
+    /// scratch profile is gone before the second launch. A CLI that offers
+    /// `--fresh-profile` ([`BrowserArgs`](crate::BrowserArgs)) rejects it as a
+    /// usage error with this option, or lets this refusal say to drop it. The
+    /// kept profile's own errors then leave out their advice to pass
+    /// `--fresh-profile`.
+    ///
+    /// The restore preference stays set: every later launch of the profile,
+    /// with or without this option, continues where it left off, so the
+    /// provider's session cookies, which would otherwise end with Chrome, stay
+    /// on disk between runs and the last run's tabs reopen. Only
+    /// [`forget_profile`](crate::forget_profile) undoes it. With
     /// [`clear_site_storage(true)`](Launch::clear_site_storage) the storage is
     /// removed before the plain window only, so the second launch keeps what
     /// the sign-in stored.
@@ -400,11 +415,15 @@ impl Launch {
         if let Some(wait) = &self.sign_in_without_port {
             wait.validate()?;
             if profile_choice(self.fresh_profile, KEPT_SUPPORTED) != ProfileChoice::Kept {
-                return Err(BrowserError::Invalid(
-                    "a sign-in without a debug port needs the kept browser profile, which this \
-                     launch does not use (--fresh-profile, or a system without one)"
-                        .into(),
-                ));
+                return Err(BrowserError::Invalid(if self.fresh_profile {
+                    "this sign-in needs the kept browser profile, so it cannot use \
+                     --fresh-profile; run it again without --fresh-profile"
+                        .into()
+                } else {
+                    "this sign-in needs a kept browser profile, which needs macOS or Linux; it \
+                     is not supported on this system"
+                        .into()
+                }));
             }
         }
         let chrome = match &self.chrome {
@@ -433,16 +452,24 @@ impl Launch {
             ProfileChoice::Kept => {
                 let root = match &self.profile_root {
                     Some(root) => root.clone(),
-                    None => default_root().map_err(|e| {
-                        BrowserError::Profile(format!(
+                    None => default_root().map_err(|e| match self.sign_in_without_port {
+                        Some(_) => BrowserError::Profile(e.to_string()),
+                        None => BrowserError::Profile(format!(
                             "{e}; pass --fresh-profile to sign in without it"
-                        ))
+                        )),
                     })?,
                 };
+                // With a sign-in without a debug port, `--fresh-profile` is
+                // no way past a busy or broken kept profile.
+                let advise = |e: BrowserError| match self.sign_in_without_port {
+                    Some(_) => without_fresh_profile_advice(e),
+                    None => e,
+                };
                 let mut kept =
-                    ProfileDir::open_kept(&root, &self.bin, self.profile_name.as_deref(), &chrome)?;
+                    ProfileDir::open_kept(&root, &self.bin, self.profile_name.as_deref(), &chrome)
+                        .map_err(advise)?;
                 if self.clear_site_storage {
-                    kept.clear_site_storage()?;
+                    kept.clear_site_storage().map_err(advise)?;
                 }
                 if let Some(wait) = &self.sign_in_without_port {
                     let hint = self
@@ -450,7 +477,8 @@ impl Launch {
                         .clone()
                         .unwrap_or_else(|| format!("{} auth login --browser", self.bin));
                     handoff::sign_in(
-                        kept.path(),
+                        &mut kept,
+                        &self.bin,
                         &chrome,
                         &self.urls,
                         wait,
@@ -484,6 +512,26 @@ impl Launch {
         browser.ws_path = path;
         browser.profile.note_running_chrome();
         Ok(browser)
+    }
+}
+
+/// The kept profile's errors, without their advice to pass `--fresh-profile`,
+/// for a launch that cannot use a scratch profile
+/// ([`Launch::sign_in_without_port`]).
+pub(crate) fn without_fresh_profile_advice(e: BrowserError) -> BrowserError {
+    let strip = |m: String| {
+        m.replace(
+            "; finish or cancel that one first, or pass --fresh-profile",
+            "; finish or cancel that one first",
+        )
+        .replace(" (or pass --fresh-profile)", "")
+        .replace(", or pass --fresh-profile", "")
+        .replace("; pass --fresh-profile", "")
+    };
+    match e {
+        BrowserError::Profile(m) => BrowserError::Profile(strip(m)),
+        BrowserError::ProfileInUse(m) => BrowserError::ProfileInUse(strip(m)),
+        other => other,
     }
 }
 

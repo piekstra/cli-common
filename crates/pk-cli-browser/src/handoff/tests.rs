@@ -1,5 +1,5 @@
 use super::*;
-use crate::profile::unpredictable;
+use crate::profile::{unpredictable, ProfileDir};
 use crate::Launch;
 
 const FAKE_PLAIN: &str = concat!(
@@ -48,10 +48,26 @@ fn sqlite(db: &Path, sql: &str) {
     assert!(status.success(), "{sql}");
 }
 
+/// The kept profile under `root`, opened for a run as `spawn` opens it.
+fn kept(root: &Path) -> ProfileDir {
+    ProfileDir::open_kept(root, "t", None, Path::new(FAKE_PLAIN)).unwrap()
+}
+
 /// A kept profile that already restores its last session, with a cookie
 /// database holding `rows` (host, name, creation time).
+fn kept_with(root: &Path, rows: &[(&str, &str, i64)]) -> ProfileDir {
+    let kept = kept(root);
+    fill(kept.path(), rows);
+    kept
+}
+
 fn profile_with(dir: &Path, rows: &[(&str, &str, i64)]) -> PathBuf {
     let profile = dir.join("browser-profile");
+    fill(&profile, rows);
+    profile
+}
+
+fn fill(profile: &Path, rows: &[(&str, &str, i64)]) {
     std::fs::create_dir_all(profile.join("Default")).unwrap();
     std::fs::write(
         profile.join("Default").join("Secure Preferences"),
@@ -69,7 +85,6 @@ fn profile_with(dir: &Path, rows: &[(&str, &str, i64)]) -> PathBuf {
             &format!("insert into cookies (host_key, name, creation_utc, value) values ('{host}', '{name}', {at}, 'not-read')"),
         );
     }
-    profile
 }
 
 #[test]
@@ -244,14 +259,68 @@ fn the_restore_preference_and_exit_type_are_read_from_their_files() {
 #[test]
 fn a_profile_that_already_restores_is_not_launched_to_set_it() {
     let dir = TempDir::new("restore-set");
-    std::fs::create_dir(dir.0.join("Default")).unwrap();
+    let mut profile = kept(&dir.0);
+    std::fs::create_dir(profile.path().join("Default")).unwrap();
     std::fs::write(
-        dir.0.join("Default").join("Secure Preferences"),
+        profile.path().join("Default").join("Secure Preferences"),
         SECURE_PREFERENCES,
     )
     .unwrap();
     // Launching this would fail.
-    ensure_restore(&dir.0, Path::new("/nonexistent/chrome"), true).unwrap();
+    ensure_restore(&mut profile, "t", Path::new("/nonexistent/chrome"), true).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn setting_the_preference_fails_with_the_way_to_set_it_by_hand() {
+    let dir = TempDir::new("restore-fails");
+    // A Chrome that exits before opening its debug port.
+    let mut profile = kept(&dir.0);
+    std::fs::write(profile.path().join("exit-at-once"), "").unwrap();
+    let err = ensure_restore(&mut profile, "t", Path::new(FAKE_PLAIN), true).unwrap_err();
+    assert!(matches!(err, BrowserError::Launch(_)), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("before opening its debug port"), "{msg}");
+    assert!(msg.contains("chrome://settings/onStartup"), "{msg}");
+    let args = std::fs::read_to_string(profile.path().join("plain-args")).unwrap();
+    assert!(args.contains("--remote-debugging-port=0"), "{args}");
+    assert!(args.contains("about:blank"), "{args}");
+    drop(profile);
+
+    // A port nothing answers on: the Chrome is quit, and the error says so.
+    let dir = TempDir::new("restore-no-answer");
+    let mut profile = kept(&dir.0);
+    std::fs::write(profile.path().join("dead-port"), "").unwrap();
+    let err = ensure_restore(&mut profile, "t", Path::new(FAKE_PLAIN), true).unwrap_err();
+    assert!(matches!(err, BrowserError::Launch(_)), "{err:?}");
+    assert!(err.to_string().contains("debug port"), "{err}");
+    assert!(err.to_string().contains("by hand"), "{err}");
+    // It quit by SIGINT, and what it left is gone.
+    assert_eq!(exit_type(profile.path()).as_deref(), Some("Normal"));
+    assert!(!profile.path().join("DevToolsActivePort").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_setup_tabs_are_removed_and_a_link_is_never_followed() {
+    let dir = TempDir::new("tabs");
+    let profile = dir.0.join("p");
+    let sessions = profile.join("Default").join("Sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(sessions.join("Session_1"), "tabs").unwrap();
+    forget_setup_tabs(&profile);
+    assert!(!sessions.exists());
+    assert!(profile.join("Default").exists());
+    // A link in its place goes; what it points at stays.
+    let outside = dir.0.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "x").unwrap();
+    std::os::unix::fs::symlink(&outside, &sessions).unwrap();
+    forget_setup_tabs(&profile);
+    assert!(std::fs::symlink_metadata(&sessions).is_err());
+    assert!(outside.join("keep").exists());
+    // Nothing there is nothing to do.
+    forget_setup_tabs(&profile);
 }
 
 #[test]
@@ -265,7 +334,11 @@ fn the_mode_is_refused_with_a_scratch_profile_or_a_bad_wait() {
         .spawn()
         .unwrap_err();
     assert!(matches!(err, BrowserError::Invalid(_)), "{err:?}");
-    assert!(err.to_string().contains("kept browser profile"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("run it again without --fresh-profile"),
+        "{err}"
+    );
     let err = Launch::new("t")
         .url("https://login.example.com/")
         .chrome("/nonexistent/chrome")
@@ -276,14 +349,91 @@ fn the_mode_is_refused_with_a_scratch_profile_or_a_bad_wait() {
     assert!(err.to_string().contains("sign-in domain"), "{err}");
 }
 
+#[test]
+fn the_kept_profile_errors_drop_their_fresh_profile_advice() {
+    let cases = [
+        BrowserError::ProfileInUse(
+            "another t browser sign-in is using the browser profile /p; finish or cancel that \
+             one first, or pass --fresh-profile"
+                .into(),
+        ),
+        BrowserError::ProfileInUse(
+            "a Chrome (pid 1) is still running in t's browser profile /p; close that window, \
+             then run this again (or pass --fresh-profile). If no Chrome has it open, remove \
+             /p/SingletonLock and try again"
+                .into(),
+        ),
+        BrowserError::Profile(
+            "could not remove the site storage /p/x (denied), and the site would read what is \
+             left; refusing to launch. Delete it and try again, or pass --fresh-profile"
+                .into(),
+        ),
+        BrowserError::Profile("no home directory; pass --fresh-profile".into()),
+    ];
+    for case in cases {
+        let kind = std::mem::discriminant(&case);
+        let out = crate::chrome::without_fresh_profile_advice(case);
+        assert_eq!(std::mem::discriminant(&out), kind);
+        assert!(!out.to_string().contains("fresh-profile"), "{out}");
+    }
+}
+
+#[test]
+fn a_cancel_wins_over_a_quit_and_a_saved_cookie() {
+    use Outcome::*;
+    let cases = [
+        // The terminal's Ctrl-C quits Chrome too.
+        (Quit, None, false, true, Verdict::Canceled),
+        (Quit, None, true, true, Verdict::Canceled),
+        (Cookie, None, true, true, Verdict::Canceled),
+        (Quit, Some(Blind::NoTool), false, true, Verdict::Canceled),
+        (Canceled, None, false, false, Verdict::Canceled),
+        (Cookie, None, true, false, Verdict::SignedIn),
+        // A read after the quit saw the cookie the loop missed.
+        (Quit, None, true, false, Verdict::SignedIn),
+        (TimedOut, None, true, false, Verdict::SignedIn),
+        (Quit, None, false, false, Verdict::WindowClosed),
+        (TimedOut, None, false, false, Verdict::TimedOut),
+        (
+            Quit,
+            Some(Blind::NoTool),
+            false,
+            false,
+            Verdict::QuitUnchecked,
+        ),
+        (
+            Quit,
+            Some(Blind::Unreadable),
+            false,
+            false,
+            Verdict::QuitUnchecked,
+        ),
+        (
+            TimedOut,
+            Some(Blind::Unreadable),
+            false,
+            false,
+            Verdict::TimedOutBlind(Blind::Unreadable),
+        ),
+    ];
+    for (outcome, blind, cookie_now, canceled, want) in cases {
+        assert_eq!(
+            decide(outcome, blind, cookie_now, canceled),
+            want,
+            "{outcome:?} {blind:?} cookie {cookie_now} canceled {canceled}"
+        );
+    }
+}
+
 fn run(
-    profile: &Path,
+    profile: &mut ProfileDir,
     page: &str,
     wait: &SignInWait,
     limit: Duration,
 ) -> Result<Ended, BrowserError> {
     sign_in(
         profile,
+        "t",
         Path::new(FAKE_PLAIN),
         &[format!("https://login.example.com/{page}")],
         wait,
@@ -301,18 +451,18 @@ fn a_new_sign_in_cookie_quits_the_plain_window_cleanly() {
     }
     let dir = TempDir::new("signed-in");
     // An earlier session's cookie, older than the one the window sets.
-    let profile = profile_with(&dir.0, &[(".example.com", "sid", 100)]);
+    let mut profile = kept_with(&dir.0, &[(".example.com", "sid", 100)]);
     let wait = SignInWait::new("example.com", "sid");
     let started = Instant::now();
     assert_eq!(
-        run(&profile, "sign-in", &wait, Duration::from_secs(60)).unwrap(),
+        run(&mut profile, "sign-in", &wait, Duration::from_secs(60)).unwrap(),
         Ended::SignedIn
     );
     assert!(started.elapsed() < Duration::from_secs(20));
-    let args = std::fs::read_to_string(profile.join("plain-args")).unwrap();
+    let args = std::fs::read_to_string(profile.path().join("plain-args")).unwrap();
     assert!(!args.contains("remote-debugging"), "{args}");
     // Quit by SIGINT, which recorded a normal exit.
-    assert_eq!(exit_type(&profile).as_deref(), Some("Normal"));
+    assert_eq!(exit_type(profile.path()).as_deref(), Some("Normal"));
 }
 
 #[cfg(unix)]
@@ -323,11 +473,12 @@ fn an_old_cookie_alone_is_not_a_sign_in() {
     }
     let dir = TempDir::new("old-cookie");
     // Newer than what the window would add, so nothing it does counts.
-    let profile = profile_with(&dir.0, &[(".example.com", "sid", 500)]);
+    let mut profile = kept_with(&dir.0, &[(".example.com", "sid", 500)]);
     let wait = SignInWait::new("example.com", "sid");
-    let err = run(&profile, "sign-in", &wait, Duration::from_secs(4)).unwrap_err();
+    let err = run(&mut profile, "sign-in", &wait, Duration::from_secs(4)).unwrap_err();
     assert!(matches!(err, BrowserError::TimedOut(_)), "{err:?}");
     assert_eq!(err.exit_code(), 3);
+    assert!(err.to_string().contains("no new `sid` cookie"), "{err}");
     assert!(err.to_string().contains("t auth login --browser"), "{err}");
 }
 
@@ -338,15 +489,15 @@ fn quitting_without_a_sign_in_is_a_closed_window() {
         return;
     }
     let dir = TempDir::new("quit");
-    let profile = profile_with(&dir.0, &[]);
+    let mut profile = kept_with(&dir.0, &[]);
     let wait = SignInWait::new("example.com", "sid");
-    let err = run(&profile, "quit-at-once", &wait, Duration::from_secs(60)).unwrap_err();
+    let err = run(&mut profile, "quit-at-once", &wait, Duration::from_secs(60)).unwrap_err();
     assert!(matches!(err, BrowserError::WindowClosed(_)), "{err:?}");
     assert_eq!(err.exit_code(), 3);
     // Signing in, then quitting before a read saw it, is a sign-in.
     assert_eq!(
         run(
-            &profile,
+            &mut profile,
             "sign-in/quit-at-once",
             &wait,
             Duration::from_secs(60)
@@ -363,36 +514,92 @@ fn a_crash_on_quit_is_reported() {
         return;
     }
     let dir = TempDir::new("crash");
-    let profile = profile_with(&dir.0, &[]);
+    let mut profile = kept_with(&dir.0, &[]);
     let wait = SignInWait::new("example.com", "sid");
     let err = run(
-        &profile,
+        &mut profile,
         "sign-in/crash-on-quit",
         &wait,
         Duration::from_secs(60),
     )
     .unwrap_err();
     assert!(matches!(err, BrowserError::Launch(_)), "{err:?}");
-    assert!(err.to_string().contains("crash"), "{err}");
+    assert!(
+        err.to_string().contains("exited but recorded a crash"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_browser_still_running_after_the_quit_stops_the_second_launch() {
+    if !sqlite_here() {
+        return;
+    }
+    let dir = TempDir::new("wrapper");
+    let mut profile = kept_with(&dir.0, &[]);
+    let wait = SignInWait::new("example.com", "sid");
+    let err = run(
+        &mut profile,
+        "sign-in/leave-browser",
+        &wait,
+        Duration::from_secs(60),
+    )
+    .unwrap_err();
+    let lock = std::fs::read_link(profile.path().join("SingletonLock")).unwrap();
+    let pid = lock
+        .to_string_lossy()
+        .rsplit('-')
+        .next()
+        .unwrap()
+        .to_string();
+    let _ = Command::new("kill").arg(&pid).status();
+    assert!(matches!(err, BrowserError::ProfileInUse(_)), "{err:?}");
+    assert!(err.to_string().contains("still running"), "{err}");
 }
 
 #[cfg(unix)]
 #[test]
 fn without_sqlite3_the_owner_quitting_ends_the_wait() {
     let dir = TempDir::new("no-sqlite");
-    let profile = dir.0.join("browser-profile");
-    std::fs::create_dir_all(profile.join("Default")).unwrap();
+    let mut profile = kept(&dir.0);
+    std::fs::create_dir_all(profile.path().join("Default")).unwrap();
     std::fs::write(
-        profile.join("Default").join("Secure Preferences"),
+        profile.path().join("Default").join("Secure Preferences"),
         SECURE_PREFERENCES,
     )
     .unwrap();
     let wait = SignInWait::new("example.com", "sid").sqlite("/nonexistent/sqlite3");
     assert_eq!(
-        run(&profile, "quit-at-once", &wait, Duration::from_secs(60)).unwrap(),
+        run(&mut profile, "quit-at-once", &wait, Duration::from_secs(60)).unwrap(),
         Ended::QuitUnchecked
     );
-    // Still bounded: a window left open runs out the limit.
-    let err = run(&profile, "wait", &wait, Duration::from_secs(3)).unwrap_err();
+    // Still bounded: a window left open runs out the limit, and the error
+    // says the run could not see the sign-in, and why.
+    let err = run(&mut profile, "wait", &wait, Duration::from_secs(3)).unwrap_err();
     assert!(matches!(err, BrowserError::TimedOut(_)), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("could not see whether you signed in"), "{msg}");
+    assert!(msg.contains("no sqlite3 on PATH"), "{msg}");
+    assert!(!msg.contains("no new"), "{msg}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_cookie_database_is_named_as_the_reason() {
+    if !sqlite_here() {
+        return;
+    }
+    let dir = TempDir::new("unreadable");
+    let mut profile = kept_with(&dir.0, &[]);
+    std::fs::write(
+        profile.path().join("Default").join("Cookies"),
+        "not a database",
+    )
+    .unwrap();
+    let wait = SignInWait::new("example.com", "sid");
+    let err = run(&mut profile, "wait", &wait, Duration::from_secs(3)).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("cookie database could not be read"), "{msg}");
+    assert!(!msg.contains("sqlite3 on PATH"), "{msg}");
 }

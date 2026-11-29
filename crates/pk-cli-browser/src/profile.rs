@@ -219,6 +219,27 @@ impl ProfileDir {
         }
     }
 
+    /// After a Chrome this run launched in the kept profile has exited,
+    /// before the next launch there: refuse as
+    /// [`BrowserError::ProfileInUse`] if Chrome's lock still names a running
+    /// Chrome (the process spawned was a wrapper, or the browser relaunched
+    /// itself), else remove what the exited one left ([`LEFTOVERS`]). The
+    /// programs compared are the profile's record, as for a launch.
+    pub fn after_chrome_exit(&mut self, bin: &str) -> Result<(), BrowserError> {
+        let known = match self.run_lock.as_mut() {
+            Some(HeldRunLock(file)) => read_record(file),
+            None => Vec::new(),
+        };
+        if let Some(pid) = chrome_holder(&self.path, &known)? {
+            return Err(BrowserError::ProfileInUse(format!(
+                "{}; quit that Chrome (Cmd+Q), then run this again. {}",
+                held_message(bin, &self.path, Some(pid)),
+                clear_by_hand(&self.path)
+            )));
+        }
+        remove_leftovers(&self.path)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -967,7 +988,7 @@ fn process_exe(_pid: u32) -> Option<PathBuf> {
 
 /// Remove what a Chrome that is no longer running left in the profile
 /// ([`LEFTOVERS`]): files and links inside the profile only.
-pub(crate) fn remove_leftovers(profile: &Path) -> Result<(), BrowserError> {
+fn remove_leftovers(profile: &Path) -> Result<(), BrowserError> {
     for name in LEFTOVERS {
         let path = profile.join(name);
         match std::fs::remove_file(&path) {

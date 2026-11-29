@@ -81,7 +81,10 @@
 //! and none of the flags a WebDriver or Playwright launch adds, reports
 //! `navigator.webdriver == false` and looks like an ordinary browser to the
 //! bot checks; the owner is the one who clicks. The crate never drives a
-//! page and never sends a request of its own. It lists targets and reads
+//! provider's page and never sends a request of its own. The one page it
+//! drives is Chrome's own startup settings, once per profile, for
+//! [`Launch::sign_in_without_port`], whose sign-in window has no debug port
+//! at all. It lists targets and reads
 //! cookies and the user agent at the browser level, which no page can
 //! observe, and evaluates the capture's expression only in pages on the
 //! capture's own hosts, never on the login host where the bot checks run.
@@ -136,7 +139,9 @@
 //! where it left off, a preference Chrome signs; the crate sets it once per
 //! profile through Chrome's own settings page, with no site loaded. A
 //! window with a debug port is opened for that, and for the capture, as
-//! without the option.
+//! without the option. The preference stays: from then on the profile keeps
+//! the provider's session cookies between runs, and reopens the last run's
+//! tabs, until [`forget_profile`] removes it.
 //!
 //! # Reading what the owner looks at
 //!

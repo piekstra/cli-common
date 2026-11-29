@@ -25,6 +25,7 @@ use crate::cdp::{Cdp, CdpError, WsTransport};
 use crate::chrome::parse_active_port;
 use crate::error::BrowserError;
 use crate::interrupt;
+use crate::profile::ProfileDir;
 
 /// How often the cookie database is read while the owner signs in.
 const POLL: Duration = Duration::from_secs(2);
@@ -455,11 +456,12 @@ fn note(quiet: bool, line: &str) {
 /// opened and "Continue where you left off" chosen, Chrome is closed over
 /// the port and waited for, and the file read again.
 pub(crate) fn ensure_restore(
-    profile: &Path,
+    profile: &mut ProfileDir,
+    bin: &str,
     chrome: &Path,
     quiet: bool,
 ) -> Result<(), BrowserError> {
-    if restore_on_startup(profile) == Some(RESTORE_LAST_SESSION) {
+    if restore_on_startup(profile.path()) == Some(RESTORE_LAST_SESSION) {
         return Ok(());
     }
     note(
@@ -467,14 +469,15 @@ pub(crate) fn ensure_restore(
         "Setting the browser profile to continue where it left off (once per profile)…",
     );
     let by_hand = format!(
-        "open chrome://settings/onStartup in Chrome with --user-data-dir={} and choose \
-         \"Continue where you left off\", quit with Cmd+Q, then run this again",
-        profile.display()
+        "to set it by hand, open chrome://settings/onStartup in Chrome started with \
+         --user-data-dir=\"{}\", choose \"Continue where you left off\", quit with Cmd+Q, then \
+         run this again",
+        profile.path().display()
     );
     let mut args = vec![OsString::from("--remote-debugging-port=0")];
-    args.extend(plain_args(profile, &["about:blank".to_string()]));
+    args.extend(plain_args(profile.path(), &["about:blank".to_string()]));
     let mut running = Running::start(chrome, args, true)?;
-    let clicked = set_restore_over_port(profile, &mut running);
+    let clicked = set_restore_over_port(profile.path(), &mut running);
     // Closed over the port when it is up (a clean exit writes the
     // preference), then SIGINT, then killed by the drop.
     if !running.gone() {
@@ -492,13 +495,17 @@ pub(crate) fn ensure_restore(
             "Chrome did not quit after setting the profile's startup preference".into(),
         ));
     }
-    crate::profile::remove_leftovers(profile)?;
-    forget_setup_tabs(profile);
-    let outcome = clicked?;
-    match restore_on_startup(profile) {
+    profile.after_chrome_exit(bin)?;
+    forget_setup_tabs(profile.path());
+    let outcome = clicked.map_err(|e| match e {
+        BrowserError::Launch(m) => BrowserError::Launch(format!("{m}; {by_hand}")),
+        other => other,
+    })?;
+    match restore_on_startup(profile.path()) {
         Some(RESTORE_LAST_SESSION) => Ok(()),
         _ => Err(BrowserError::Profile(format!(
-            "the browser profile still does not restore its last session ({outcome}); {by_hand}"
+            "the browser profile still does not restore its last session (the settings page \
+             answered `{outcome}`); {by_hand}"
         ))),
     }
 }
@@ -506,8 +513,9 @@ pub(crate) fn ensure_restore(
 /// Remove the tabs the settings launch saved (`Default/Sessions`), so the
 /// sign-in window, which now restores the last session, does not open the
 /// settings page beside the sign-in. Nothing of a site is in them: that
-/// launch loads none. Best effort; a link there is removed as a link.
-fn forget_setup_tabs(profile: &Path) {
+/// launch loads none. Best effort; a link there is removed as a link, and
+/// its target is never touched.
+pub(crate) fn forget_setup_tabs(profile: &Path) {
     let sessions = profile.join("Default").join("Sessions");
     match std::fs::symlink_metadata(&sessions) {
         Ok(meta) if meta.is_dir() => {
@@ -599,15 +607,84 @@ fn set_restore_over_port(profile: &Path, running: &mut Running) -> Result<String
 pub(crate) enum Ended {
     /// The sign-in cookie appeared, and Chrome was quit.
     SignedIn,
-    /// No `sqlite3`: the owner quit Chrome, and whether they signed in is
-    /// for the capture to find out.
+    /// The run could not see the sign-in; the owner quit Chrome, and
+    /// whether they signed in is for the capture to find out.
     QuitUnchecked,
 }
 
-/// The plain-window sign-in in the kept profile at `profile`, which the
-/// caller holds the run lock on and has checked no Chrome runs in.
+/// Why a run cannot see the sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Blind {
+    /// No `sqlite3` on `PATH`.
+    NoTool,
+    /// `sqlite3` is there, but the cookie database could not be read before
+    /// the window opened.
+    Unreadable,
+}
+
+impl Blind {
+    fn why(self) -> &'static str {
+        match self {
+            Blind::NoTool => "there is no sqlite3 on PATH to read the profile's cookies with",
+            Blind::Unreadable => "the profile's cookie database could not be read",
+        }
+    }
+}
+
+/// How the wait in the plain window ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Cookie,
+    Quit,
+    TimedOut,
+    Canceled,
+}
+
+/// What a finished plain window comes to, once Chrome has quit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    SignedIn,
+    QuitUnchecked,
+    Canceled,
+    /// No newer cookie by the limit.
+    TimedOut,
+    /// The limit passed in a run that could not see the sign-in.
+    TimedOutBlind(Blind),
+    /// Chrome quit with no newer cookie.
+    WindowClosed,
+}
+
+/// Decide the plain window's result. `blind` is why the run could not see
+/// the sign-in, `None` when it could; `cookie_now` is whether the read after
+/// the quit shows a newer cookie; `canceled` is whether Ctrl-C (or
+/// [`cancel`](crate::cancel)) came at any point, which wins: the terminal's
+/// Ctrl-C also quits Chrome, so the loop may have seen a quit first.
+pub(crate) fn decide(
+    outcome: Outcome,
+    blind: Option<Blind>,
+    cookie_now: bool,
+    canceled: bool,
+) -> Verdict {
+    if canceled || outcome == Outcome::Canceled {
+        return Verdict::Canceled;
+    }
+    if cookie_now || outcome == Outcome::Cookie {
+        return Verdict::SignedIn;
+    }
+    match (outcome, blind) {
+        (Outcome::Quit, None) => Verdict::WindowClosed,
+        (Outcome::Quit, Some(_)) => Verdict::QuitUnchecked,
+        (_, None) => Verdict::TimedOut,
+        (_, Some(why)) => Verdict::TimedOutBlind(why),
+    }
+}
+
+/// The plain-window sign-in in the kept profile `profile`, which the caller
+/// holds the run lock on and has checked no Chrome runs in.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sign_in(
-    profile: &Path,
+    profile: &mut ProfileDir,
+    bin: &str,
     chrome: &Path,
     urls: &[String],
     wait: &SignInWait,
@@ -615,24 +692,25 @@ pub(crate) fn sign_in(
     quiet: bool,
     login_hint: &str,
 ) -> Result<Ended, BrowserError> {
-    ensure_restore(profile, chrome, quiet)?;
+    ensure_restore(profile, bin, chrome, quiet)?;
 
-    let mut baseline = None;
+    let mut sight = Err(Blind::NoTool);
     if sqlite_present(wait) {
+        sight = Err(Blind::Unreadable);
         for _ in 0..3 {
-            if let Newest::At(t) = read_newest(wait, profile) {
-                baseline = Some(t);
+            if let Newest::At(t) = read_newest(wait, profile.path()) {
+                sight = Ok(t);
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
         }
     }
-    let watching = baseline.is_some();
-    let baseline = baseline.unwrap_or(0);
+    let blind = sight.err();
+    let baseline = sight.unwrap_or(0);
 
-    let mut running = Running::start(chrome, plain_args(profile, urls), false)?;
-    if watching {
-        note(
+    let mut running = Running::start(chrome, plain_args(profile.path(), urls), false)?;
+    match blind {
+        None => note(
             quiet,
             &format!(
                 "Sign in to {} in the Chrome window that opened. It has no debug port. It \
@@ -640,28 +718,31 @@ pub(crate) fn sign_in(
                  done.",
                 wait.domain
             ),
-        );
-    } else {
-        note(
+        ),
+        Some(why) => note(
             quiet,
             &format!(
                 "Sign in to {} in the Chrome window that opened. It has no debug port, and \
-                 this run cannot see the sign-in (no sqlite3 to read the profile with), so quit \
-                 Chrome (Cmd+Q) once you are signed in.",
-                wait.domain
+                 this run cannot see the sign-in ({}), so quit Chrome (Cmd+Q) once you are \
+                 signed in.",
+                wait.domain,
+                why.why()
             ),
-        );
+        ),
     }
 
     let deadline = Instant::now().checked_add(limit);
     let outcome = loop {
-        if running.gone() {
-            break Outcome::Quit;
-        }
         if interrupt::canceled() {
             break Outcome::Canceled;
         }
-        if watching && signed_in_since(baseline, read_newest(wait, profile)) {
+        if running.gone() {
+            break Outcome::Quit;
+        }
+        // A launcher that starts the browser under another program: record
+        // that program, so the check after the quit knows it.
+        profile.note_running_chrome();
+        if blind.is_none() && signed_in_since(baseline, read_newest(wait, profile.path())) {
             break Outcome::Cookie;
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -675,20 +756,26 @@ pub(crate) fn sign_in(
     }
     let pid = running.pid();
     let quit = running.quit();
+    // Read before the drop: the last Chrome out clears the cancel flag.
+    let canceled = interrupt::canceled();
     drop(running);
     if !quit {
         return Err(BrowserError::Launch(format!(
-            "Chrome (pid {pid}) did not quit within {} seconds of being asked to; quit it with \
-             Cmd+Q, then run `{login_hint}` again",
+            "Chrome (pid {pid}) did not quit within {} seconds of being asked to, and is left \
+             running; quit it with Cmd+Q, then run `{login_hint}` again",
             QUIT_GRACE.as_secs()
         )));
     }
-    crate::profile::remove_leftovers(profile)?;
-    let cookie_now = watching && signed_in_since(baseline, read_newest(wait, profile));
+    if canceled {
+        return Err(BrowserError::Canceled);
+    }
+    profile.after_chrome_exit(bin)?;
+    let cookie_now =
+        blind.is_none() && signed_in_since(baseline, read_newest(wait, profile.path()));
 
-    match outcome {
-        Outcome::Canceled => return Err(BrowserError::Canceled),
-        Outcome::TimedOut if !cookie_now => {
+    let ended = match decide(outcome, blind, cookie_now, canceled) {
+        Verdict::Canceled => return Err(BrowserError::Canceled),
+        Verdict::TimedOut => {
             return Err(BrowserError::TimedOut(format!(
                 "no sign-in to {} within {} (no new `{}` cookie); run `{login_hint}` again",
                 wait.domain,
@@ -696,38 +783,38 @@ pub(crate) fn sign_in(
                 wait.cookie
             )))
         }
-        Outcome::Quit if watching && !cookie_now => {
+        Verdict::TimedOutBlind(why) => {
+            return Err(BrowserError::TimedOut(format!(
+                "Chrome was still open after {}, and this run could not see whether you signed \
+                 in to {} ({}); run `{login_hint}` again and quit Chrome (Cmd+Q) once signed in",
+                minutes(limit),
+                wait.domain,
+                why.why()
+            )))
+        }
+        Verdict::WindowClosed => {
             return Err(BrowserError::WindowClosed(format!(
                 "Chrome was quit before a sign-in to {} was saved (no new `{}` cookie); run \
                  `{login_hint}` again",
                 wait.domain, wait.cookie
             )))
         }
-        _ => {}
-    }
-    if exit_type(profile).as_deref() == Some("Crashed") {
+        Verdict::SignedIn => Ended::SignedIn,
+        Verdict::QuitUnchecked => Ended::QuitUnchecked,
+    };
+    if exit_type(profile.path()).as_deref() == Some("Crashed") {
         return Err(BrowserError::Launch(format!(
-            "Chrome recorded a crash on quitting, so the session may not have been saved; quit \
+            "Chrome exited but recorded a crash, so the session may not have been saved; quit \
              it with Cmd+Q next time, and run `{login_hint}` again"
         )));
     }
-    if watching {
-        Ok(Ended::SignedIn)
-    } else {
+    if ended == Ended::QuitUnchecked {
         note(
             quiet,
             "Chrome quit; reopening the profile to read the session.",
         );
-        Ok(Ended::QuitUnchecked)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Cookie,
-    Quit,
-    TimedOut,
-    Canceled,
+    Ok(ended)
 }
 
 fn minutes(d: Duration) -> String {
