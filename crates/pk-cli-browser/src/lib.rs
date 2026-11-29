@@ -95,6 +95,49 @@
 //! (`Network.getResponseBody`), which sends nothing to the site. A capture
 //! that watches nothing leaves every page untouched but for the expression.
 //!
+//! # A first sign-in without a debug port
+//!
+//! Some bot managers refuse a sign-in made in a window that has a debug
+//! port, though the browser reports nothing unusual to the page. On one
+//! bot-managed site, 2 of 3 sign-ins in a window launched with
+//! `--remote-debugging-port` were refused and 0 of 3 in a plain window; a
+//! port opened later on the signed-in session was never refused. A sign-in
+//! tried over plain HTTP there was refused before any password check, and
+//! the next browser sign-in on that account was refused too: a failed
+//! attempt raises the risk score, so a CLI never tries one to see.
+//!
+//! [`Launch::sign_in_without_port`] splits the two: the owner signs in in a
+//! plain Chrome, with no port and no automation flag, in the kept profile;
+//! the crate sees the sign-in cookie appear in the profile's cookie
+//! database ([`SignInWait`]), quits that Chrome with SIGINT so the session
+//! is saved, and launches the usual window with a port, which restores the
+//! signed-in session for the capture:
+//!
+//! ```no_run
+//! use pk_cli_browser::{Capture, HostRule, Launch, SignInWait, DEFAULT_TIMEOUT};
+//! # fn main() -> Result<(), pk_cli_core::CliError> {
+//! let capture = Capture::new("Example", HostRule::domain("example.com")?)
+//!     .cookie("https://www.example.com/", "session")
+//!     .cookie_jar("example.com");
+//! let captured = pk_cli_browser::capture(
+//!     Launch::new("example-cli")
+//!         .url("https://www.example.com/login")
+//!         // The cookie the sign-in response sets, never one a visitor gets.
+//!         .sign_in_without_port(SignInWait::new("example.com", "session")),
+//!     &capture,
+//!     DEFAULT_TIMEOUT,
+//! )?;
+//! # drop(captured);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Session cookies survive the restart only in a profile that continues
+//! where it left off, a preference Chrome signs; the crate sets it once per
+//! profile through Chrome's own settings page, with no site loaded. A
+//! window with a debug port is opened for that, and for the capture, as
+//! without the option.
+//!
 //! # Reading what the owner looks at
 //!
 //! A CLI can also read the pages themselves, for a provider whose terms
@@ -330,6 +373,7 @@ mod capture;
 mod cdp;
 mod chrome;
 mod error;
+mod handoff;
 mod host;
 mod interrupt;
 mod jar;
@@ -341,6 +385,7 @@ pub use capture::CapturedBuilder;
 pub use capture::{capture, Capture, Captured, Confirm, DEFAULT_TIMEOUT};
 pub use chrome::{Browser, Launch};
 pub use error::BrowserError;
+pub use handoff::SignInWait;
 pub use host::HostRule;
 pub use interrupt::{cancel, finish};
 pub use jar::JarCookie;

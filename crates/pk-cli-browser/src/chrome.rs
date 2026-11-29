@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::capture::DEFAULT_TIMEOUT;
 use crate::cdp::{Cdp, CdpError, WsTransport};
 use crate::error::BrowserError;
+use crate::handoff::{self, SignInWait};
 use crate::host::parse_url;
 use crate::interrupt;
 use crate::profile::{
@@ -173,6 +175,7 @@ pub struct Launch {
     fresh_profile: bool,
     profile_name: Option<String>,
     clear_site_storage: bool,
+    pub(crate) sign_in_without_port: Option<SignInWait>,
     // The data dir the kept profile lives under; `None` is the real one.
     profile_root: Option<PathBuf>,
 }
@@ -191,6 +194,7 @@ impl Launch {
             fresh_profile: false,
             profile_name: None,
             clear_site_storage: false,
+            sign_in_without_port: None,
             profile_root: None,
         }
     }
@@ -299,6 +303,62 @@ impl Launch {
         self
     }
 
+    /// Have the owner sign in first in a Chrome with no debug port, then
+    /// read the session in the usual window with one. For a provider whose
+    /// bot check refuses a sign-in made in a window with a debug port
+    /// ([why](crate#a-first-sign-in-without-a-debug-port)).
+    ///
+    /// [`spawn`](Launch::spawn) then runs, in the kept profile and holding
+    /// its run lock throughout:
+    ///
+    /// 1. once per profile, when `Default/Secure Preferences` does not
+    ///    already say so, makes the profile continue where it left off
+    ///    (`session.restore_on_startup = 1`): Chrome is launched with a debug
+    ///    port on `about:blank`, its startup settings page is opened and
+    ///    "Continue where you left off" chosen, Chrome is closed over the
+    ///    port, and the file is read again. Without it a restart drops the
+    ///    session cookies the sign-in set, so a profile it cannot be set on is
+    ///    refused as [`BrowserError::Profile`], naming the setting to choose
+    ///    by hand. No site is loaded in that window;
+    /// 2. notes the newest sign-in cookie already in the profile
+    ///    ([`SignInWait`]), so one from an earlier session does not count;
+    /// 3. opens a plain Chrome on the start pages: no
+    ///    `--remote-debugging-port` and no automation flag;
+    /// 4. reads the profile's cookie database every 2 seconds (names and
+    ///    creation times, never values) until the cookie is newer, the owner
+    ///    quits Chrome, the limit ([`SignInWait::within`]) passes or Ctrl-C
+    ///    cancels. Chrome writes cookies to disk in batches, so a sign-in can
+    ///    take about 30 seconds to show; quitting Chrome writes it at once;
+    /// 5. quits that Chrome with SIGINT, which saves the session as Cmd+Q
+    ///    does, and waits up to 30 seconds for it to exit. It is never sent
+    ///    SIGTERM, which records a crash and loses the session;
+    /// 6. launches Chrome with its debug port in the same profile, as without
+    ///    this option. It restores the signed-in session, and opens the start
+    ///    pages again, now signed in.
+    ///
+    /// Outcomes of the plain window: a new cookie goes on to step 6. No new
+    /// cookie by the limit is [`BrowserError::TimedOut`], and Chrome quit
+    /// with none is [`BrowserError::WindowClosed`] (both exit 3). Ctrl-C is
+    /// [`BrowserError::Canceled`]. A Chrome that does not exit after SIGINT,
+    /// or records a crash, is [`BrowserError::Launch`]: it is left running,
+    /// for the owner to quit. Without `sqlite3` on `PATH`, or with a cookie
+    /// database it cannot read before the window opens, the crate cannot
+    /// see the sign-in: it says so, waits until the owner quits Chrome, and
+    /// goes on to step 6, where the capture decides whether the session is
+    /// there; the limit still applies.
+    ///
+    /// Needs the kept profile: with
+    /// [`fresh_profile(true)`](Launch::fresh_profile), or off unix, `spawn`
+    /// refuses it as [`BrowserError::Invalid`] before Chrome starts, since a
+    /// scratch profile is gone before the second launch. With
+    /// [`clear_site_storage(true)`](Launch::clear_site_storage) the storage is
+    /// removed before the plain window only, so the second launch keeps what
+    /// the sign-in stored.
+    pub fn sign_in_without_port(mut self, wait: SignInWait) -> Self {
+        self.sign_in_without_port = Some(wait);
+        self
+    }
+
     /// Keep the profile under `root` instead of the per-user data dir
     /// (`<root>/piekstra.<bin>/browser-profile`). For a CLI's tests only
     /// (the `test-util` feature), so a test that launches never reads or
@@ -337,6 +397,16 @@ impl Launch {
         if let Some(name) = self.profile_name.as_deref().filter(|n| !profile_name_ok(n)) {
             return Err(invalid_name(name));
         }
+        if let Some(wait) = &self.sign_in_without_port {
+            wait.validate()?;
+            if profile_choice(self.fresh_profile, KEPT_SUPPORTED) != ProfileChoice::Kept {
+                return Err(BrowserError::Invalid(
+                    "a sign-in without a debug port needs the kept browser profile, which this \
+                     launch does not use (--fresh-profile, or a system without one)"
+                        .into(),
+                ));
+            }
+        }
         let chrome = match &self.chrome {
             Some(path) => path.clone(),
             None => find_chrome(&self.bin)?,
@@ -373,6 +443,21 @@ impl Launch {
                     ProfileDir::open_kept(&root, &self.bin, self.profile_name.as_deref(), &chrome)?;
                 if self.clear_site_storage {
                     kept.clear_site_storage()?;
+                }
+                if let Some(wait) = &self.sign_in_without_port {
+                    let hint = self
+                        .login_hint
+                        .clone()
+                        .unwrap_or_else(|| format!("{} auth login --browser", self.bin));
+                    handoff::sign_in(
+                        kept.path(),
+                        &chrome,
+                        &self.urls,
+                        wait,
+                        wait.within.unwrap_or(DEFAULT_TIMEOUT),
+                        self.quiet,
+                        &hint,
+                    )?;
                 }
                 kept
             }

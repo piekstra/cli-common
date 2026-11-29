@@ -509,7 +509,7 @@ impl Capture {
 }
 
 /// An RFC 6265 cookie-name token: printable ASCII without separators.
-fn cookie_name_ok(name: &str) -> bool {
+pub(crate) fn cookie_name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
             b.is_ascii_graphic()
@@ -668,12 +668,20 @@ impl Captured {
 /// Launch, wait for one capture, and tear the window down: the whole
 /// `auth login --browser` mechanism in one call. The capture is validated
 /// before Chrome starts.
+///
+/// With [`Launch::sign_in_without_port`], `timeout` also bounds the plain
+/// window unless [`SignInWait::within`](crate::SignInWait::within) set its
+/// own limit, and the capture then gets its own `timeout`.
 pub fn capture(
     launch: Launch,
     capture: &Capture,
     timeout: Duration,
 ) -> Result<Captured, BrowserError> {
     capture.validate()?;
+    let mut launch = launch;
+    if let Some(wait) = launch.sign_in_without_port.as_mut() {
+        wait.within.get_or_insert(timeout);
+    }
     launch.spawn()?.wait(capture, timeout)
 }
 

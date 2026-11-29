@@ -967,7 +967,7 @@ fn process_exe(_pid: u32) -> Option<PathBuf> {
 
 /// Remove what a Chrome that is no longer running left in the profile
 /// ([`LEFTOVERS`]): files and links inside the profile only.
-fn remove_leftovers(profile: &Path) -> Result<(), BrowserError> {
+pub(crate) fn remove_leftovers(profile: &Path) -> Result<(), BrowserError> {
     for name in LEFTOVERS {
         let path = profile.join(name);
         match std::fs::remove_file(&path) {
