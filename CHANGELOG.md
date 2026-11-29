@@ -11,7 +11,10 @@
   to continue where it left off, through Chrome's own settings page. Refused with `--fresh-profile`.
   Without `sqlite3` it waits for the owner to quit Chrome. A Chrome that does not quit, or records a
   crash, is `BrowserError::Launch`; no sign-in by the limit is `TimedOut`, and a quit with none is
-  `WindowClosed`. Launches without the option behave as before.
+  `WindowClosed`; a browser still running in the profile after the quit is `ProfileInUse`. A profile
+  that has not used the option behaves as before. Once it has, every later launch of it, with or
+  without the option, continues where it left off: the provider's session cookies stay on disk
+  between runs and the last run's tabs reopen, until `forget_profile` removes the profile.
 
 ## v0.39.3 — 2026-11-25
 

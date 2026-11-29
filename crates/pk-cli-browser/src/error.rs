@@ -43,9 +43,12 @@ pub enum BrowserError {
     /// The message names the path and the fix.
     Profile(String),
     /// The CLI's kept browser profile is busy: another sign-in, or a Chrome
-    /// still running in it, has it open. Waiting (closing that window) or
-    /// `--fresh-profile` gets past it; the message names the path, and the
-    /// pid of a Chrome.
+    /// still running in it, has it open. Waiting (closing that window) gets
+    /// past it, and so does `--fresh-profile`, except for a launch with
+    /// [`Launch::sign_in_without_port`](crate::Launch::sign_in_without_port),
+    /// which needs the kept profile. It is also a browser still running in
+    /// the profile once a process that option launched has exited. The
+    /// message names the path, and the pid of a Chrome.
     ProfileInUse(String),
     /// Ctrl-C, or [`cancel`](crate::cancel), during the sign-in.
     Canceled,

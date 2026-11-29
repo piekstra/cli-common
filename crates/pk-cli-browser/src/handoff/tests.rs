@@ -349,32 +349,48 @@ fn the_mode_is_refused_with_a_scratch_profile_or_a_bad_wait() {
     assert!(err.to_string().contains("sign-in domain"), "{err}");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_kept_profile_errors_drop_their_fresh_profile_advice() {
-    let cases = [
-        BrowserError::ProfileInUse(
-            "another t browser sign-in is using the browser profile /p; finish or cancel that \
-             one first, or pass --fresh-profile"
-                .into(),
-        ),
-        BrowserError::ProfileInUse(
-            "a Chrome (pid 1) is still running in t's browser profile /p; close that window, \
-             then run this again (or pass --fresh-profile). If no Chrome has it open, remove \
-             /p/SingletonLock and try again"
-                .into(),
-        ),
-        BrowserError::Profile(
-            "could not remove the site storage /p/x (denied), and the site would read what is \
-             left; refusing to launch. Delete it and try again, or pass --fresh-profile"
-                .into(),
-        ),
-        BrowserError::Profile("no home directory; pass --fresh-profile".into()),
-    ];
-    for case in cases {
-        let kind = std::mem::discriminant(&case);
-        let out = crate::chrome::without_fresh_profile_advice(case);
-        assert_eq!(std::mem::discriminant(&out), kind);
-        assert!(!out.to_string().contains("fresh-profile"), "{out}");
+    // The real error: another sign-in holds the kept profile.
+    let dir = TempDir::new("busy");
+    let held = kept(&dir.0);
+    let launch = || {
+        Launch::new("t")
+            .url("https://login.example.com/")
+            .chrome(FAKE_PLAIN)
+            .ctrl_c(false)
+            .quiet(true)
+            .profile_root(&dir.0)
+    };
+    let plain = launch().spawn().unwrap_err();
+    assert!(matches!(plain, BrowserError::ProfileInUse(_)), "{plain:?}");
+    assert!(plain.to_string().contains("--fresh-profile"), "{plain}");
+    let err = launch()
+        .sign_in_without_port(SignInWait::new("example.com", "sid"))
+        .spawn()
+        .unwrap_err();
+    assert!(matches!(err, BrowserError::ProfileInUse(_)), "{err:?}");
+    assert!(!err.to_string().contains("fresh-profile"), "{err}");
+    assert!(
+        err.to_string().contains("finish or cancel that one first"),
+        "{err}"
+    );
+    drop(held);
+
+    // Each piece of advice the profile code ends a message with.
+    use crate::profile::{without_fresh_profile_advice, OR_FRESH, OR_FRESH_ASIDE, PASS_FRESH};
+    for advice in [OR_FRESH, OR_FRESH_ASIDE, PASS_FRESH] {
+        for e in [
+            BrowserError::Profile(format!("x{advice}. y")),
+            BrowserError::ProfileInUse(format!("x{advice}")),
+        ] {
+            let kind = std::mem::discriminant(&e);
+            let out = without_fresh_profile_advice(e);
+            assert_eq!(std::mem::discriminant(&out), kind);
+            assert!(!out.to_string().contains("fresh-profile"), "{out}");
+            assert!(out.to_string().starts_with('x'), "{out}");
+        }
     }
 }
 

@@ -14,8 +14,8 @@ use crate::handoff::{self, SignInWait};
 use crate::host::parse_url;
 use crate::interrupt;
 use crate::profile::{
-    default_root, invalid_name, profile_choice, profile_name_ok, ProfileChoice, ProfileDir,
-    KEPT_SUPPORTED, UNSUPPORTED_NOTE,
+    default_root, invalid_name, profile_choice, profile_name_ok, without_fresh_profile_advice,
+    ProfileChoice, ProfileDir, KEPT_SUPPORTED, PASS_FRESH, UNSUPPORTED_NOTE,
 };
 
 /// How long Chrome gets to write `DevToolsActivePort` after launch.
@@ -454,9 +454,9 @@ impl Launch {
                     Some(root) => root.clone(),
                     None => default_root().map_err(|e| match self.sign_in_without_port {
                         Some(_) => BrowserError::Profile(e.to_string()),
-                        None => BrowserError::Profile(format!(
-                            "{e}; pass --fresh-profile to sign in without it"
-                        )),
+                        None => {
+                            BrowserError::Profile(format!("{e}{PASS_FRESH} to sign in without it"))
+                        }
                     })?,
                 };
                 // With a sign-in without a debug port, `--fresh-profile` is
@@ -512,26 +512,6 @@ impl Launch {
         browser.ws_path = path;
         browser.profile.note_running_chrome();
         Ok(browser)
-    }
-}
-
-/// The kept profile's errors, without their advice to pass `--fresh-profile`,
-/// for a launch that cannot use a scratch profile
-/// ([`Launch::sign_in_without_port`]).
-pub(crate) fn without_fresh_profile_advice(e: BrowserError) -> BrowserError {
-    let strip = |m: String| {
-        m.replace(
-            "; finish or cancel that one first, or pass --fresh-profile",
-            "; finish or cancel that one first",
-        )
-        .replace(" (or pass --fresh-profile)", "")
-        .replace(", or pass --fresh-profile", "")
-        .replace("; pass --fresh-profile", "")
-    };
-    match e {
-        BrowserError::Profile(m) => BrowserError::Profile(strip(m)),
-        BrowserError::ProfileInUse(m) => BrowserError::ProfileInUse(strip(m)),
-        other => other,
     }
 }
 
