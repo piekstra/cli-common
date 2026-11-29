@@ -17,27 +17,38 @@ use pk_cli_core::CliError;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum BrowserError {
-    /// A [`Capture`](crate::Capture), [`HostRule`](crate::HostRule) or
-    /// start URL is malformed: a bug in the calling CLI, caught before
-    /// Chrome starts where possible.
+    /// A [`Capture`](crate::Capture), [`HostRule`](crate::HostRule),
+    /// [`SignInWait`](crate::SignInWait) or start URL is malformed: a bug in
+    /// the calling CLI, caught before Chrome starts where possible. Also a
+    /// [`Launch::sign_in_without_port`](crate::Launch::sign_in_without_port)
+    /// with no kept profile (`--fresh-profile`, or a system without one),
+    /// which the message says how to get past.
     Invalid(String),
     /// No Chrome binary: none at the standard paths, or `<PREFIX>_CHROME`
     /// points at nothing. A CLI can fall back to its manual path on this.
     ChromeNotFound(String),
     /// Chrome could not be started, or exited or stalled before opening its
-    /// debug port, or a scratch profile directory could not be made.
+    /// debug port, or a scratch profile directory could not be made. Also,
+    /// for [`Launch::sign_in_without_port`](crate::Launch::sign_in_without_port),
+    /// a sign-in window that did not quit when asked (left running for the
+    /// owner) or recorded a crash as it quit.
     Launch(String),
     /// The CLI's kept browser profile needs repair before it can be used
     /// or removed: it is not a private (`0700`) directory of the current
     /// user's (a symlink, another owner, another mode), it could not be
     /// located, created or removed, or its site storage could not be removed
-    /// ([`Launch::clear_site_storage`](crate::Launch::clear_site_storage)). The
-    /// message names the path and the fix.
+    /// ([`Launch::clear_site_storage`](crate::Launch::clear_site_storage)), or
+    /// it could not be set to restore its last session
+    /// ([`Launch::sign_in_without_port`](crate::Launch::sign_in_without_port)).
+    /// The message names the path and the fix.
     Profile(String),
     /// The CLI's kept browser profile is busy: another sign-in, or a Chrome
-    /// still running in it, has it open. Waiting (closing that window) or
-    /// `--fresh-profile` gets past it; the message names the path, and the
-    /// pid of a Chrome.
+    /// still running in it, has it open. Waiting (closing that window) gets
+    /// past it, and so does `--fresh-profile`, except for a launch with
+    /// [`Launch::sign_in_without_port`](crate::Launch::sign_in_without_port),
+    /// which needs the kept profile. It is also a browser still running in
+    /// the profile once a process that option launched has exited. The
+    /// message names the path, and the pid of a Chrome.
     ProfileInUse(String),
     /// Ctrl-C, or [`cancel`](crate::cancel), during the sign-in.
     Canceled,

@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.40.0 — 2026-11-29
+
+- `pk-cli-browser`: `Launch::sign_in_without_port(SignInWait)`, for a provider whose bot check refuses a
+  sign-in made in a window with a debug port. The owner signs in in a plain Chrome in the kept profile,
+  with no `--remote-debugging-port` and no automation flag. The crate notices the sign-in from the
+  profile's cookie database (`SignInWait::new(domain, cookie)`, read with `sqlite3`, names and creation
+  times only), quits that Chrome with SIGINT so the session is saved, then launches with the debug port
+  as before, and the profile restores the signed-in session. Once per profile it first sets the profile
+  to continue where it left off, through Chrome's own settings page. Refused with `--fresh-profile`.
+  Without `sqlite3` it waits for the owner to quit Chrome. A Chrome that does not quit, or records a
+  crash, is `BrowserError::Launch`; no sign-in by the limit is `TimedOut`, and a quit with none is
+  `WindowClosed`; a browser still running in the profile after the quit is `ProfileInUse`. A profile
+  that has not used the option behaves as before. Once it has, every later launch of it, with or
+  without the option, continues where it left off: the provider's session cookies stay on disk
+  between runs and the last run's tabs reopen, until `forget_profile` removes the profile.
+
 ## v0.39.3 — 2026-11-25
 
 - `pk-cli-drive`: the remedy on `permissions_hidden` for an account that may not share the item

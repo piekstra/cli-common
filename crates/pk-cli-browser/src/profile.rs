@@ -26,6 +26,28 @@ use std::time::Duration;
 
 use crate::error::BrowserError;
 
+/// The advice the kept profile's errors end with, to sign in in a scratch
+/// profile instead. A launch that cannot use one
+/// ([`Launch::sign_in_without_port`](crate::Launch::sign_in_without_port))
+/// removes them ([`without_fresh_profile_advice`]).
+pub(crate) const OR_FRESH: &str = ", or pass --fresh-profile";
+pub(crate) const OR_FRESH_ASIDE: &str = " (or pass --fresh-profile)";
+pub(crate) const PASS_FRESH: &str = "; pass --fresh-profile";
+
+/// The kept profile's errors without their advice to pass `--fresh-profile`.
+pub(crate) fn without_fresh_profile_advice(e: BrowserError) -> BrowserError {
+    let strip = |m: String| {
+        m.replace(OR_FRESH, "")
+            .replace(OR_FRESH_ASIDE, "")
+            .replace(PASS_FRESH, "")
+    };
+    match e {
+        BrowserError::Profile(m) => BrowserError::Profile(strip(m)),
+        BrowserError::ProfileInUse(m) => BrowserError::ProfileInUse(strip(m)),
+        other => other,
+    }
+}
+
 /// The kept profile's directory name under `piekstra.<bin>`.
 const KEPT_PROFILE: &str = "browser-profile";
 /// The file a sign-in holds an advisory lock on while it uses the kept
@@ -138,7 +160,7 @@ impl ProfileDir {
             RunLock::Acquired(file) => file,
             RunLock::Busy => {
                 return Err(BrowserError::ProfileInUse(format!(
-                    "{}; finish or cancel that one first, or pass --fresh-profile",
+                    "{}; finish or cancel that one first{OR_FRESH}",
                     held_message(bin, &path, None)
                 )))
             }
@@ -149,7 +171,7 @@ impl ProfileDir {
         known.push(launched.clone());
         if let Some(pid) = chrome_holder(&path, &known)? {
             return Err(BrowserError::ProfileInUse(format!(
-                "{}; close that window, then run this again (or pass --fresh-profile). {}",
+                "{}; close that window, then run this again{OR_FRESH_ASIDE}. {}",
                 held_message(bin, &path, Some(pid)),
                 clear_by_hand(&path)
             )));
@@ -185,7 +207,7 @@ impl ProfileDir {
             remove_storage_patiently(&path, 10, Duration::from_millis(100)).map_err(|e| {
                 BrowserError::Profile(format!(
                     "could not remove the site storage {} ({e}), and the site would read what is \
-                     left; refusing to launch. Delete it and try again, or pass --fresh-profile",
+                     left; refusing to launch. Delete it and try again{OR_FRESH}",
                     path.display()
                 ))
             })?;
@@ -217,6 +239,27 @@ impl ProfileDir {
             programs.push(exe);
             let _ = write_record(file, &programs);
         }
+    }
+
+    /// After a Chrome this run launched in the kept profile has exited,
+    /// before the next launch there: refuse as
+    /// [`BrowserError::ProfileInUse`] if Chrome's lock still names a running
+    /// Chrome (the process spawned was a wrapper, or the browser relaunched
+    /// itself), else remove what the exited one left ([`LEFTOVERS`]). The
+    /// programs compared are the profile's record, as for a launch.
+    pub fn after_chrome_exit(&mut self, bin: &str) -> Result<(), BrowserError> {
+        let known = match self.run_lock.as_mut() {
+            Some(HeldRunLock(file)) => read_record(file),
+            None => Vec::new(),
+        };
+        if let Some(pid) = chrome_holder(&self.path, &known)? {
+            return Err(BrowserError::ProfileInUse(format!(
+                "{}; quit that Chrome (Cmd+Q), then run this again. {}",
+                held_message(bin, &self.path, Some(pid)),
+                clear_by_hand(&self.path)
+            )));
+        }
+        remove_leftovers(&self.path)
     }
 
     pub fn path(&self) -> &Path {
@@ -336,11 +379,9 @@ pub(crate) const UNSUPPORTED_NOTE: &str = "note: a kept browser profile needs ma
      this sign-in uses a fresh profile, removed afterwards, so expect the provider's full sign-in";
 
 fn unsupported() -> BrowserError {
-    BrowserError::Profile(
-        "a kept browser profile needs macOS or Linux (flock and Chrome's symlink lock); pass \
-         --fresh-profile"
-            .into(),
-    )
+    BrowserError::Profile(format!(
+        "a kept browser profile needs macOS or Linux (flock and Chrome's symlink lock){PASS_FRESH}"
+    ))
 }
 
 /// Remove the browser profile `bin` keeps between sign-ins, signing the
