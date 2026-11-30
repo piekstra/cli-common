@@ -13,6 +13,8 @@ authors.workspace = true
 [dependencies]
 pk-cli-core = { workspace = true }
 pk-cli-secrets = { workspace = true }
+# vault: the key read through the pk-keyread helper first.
+pk-keyread = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

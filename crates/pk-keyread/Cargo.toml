@@ -1,0 +1,29 @@
+[package]
+name = "pk-keyread"
+description = "The one program holding the Keychain grant for every family CLI's vault key: it hands a CLI its own key over a pipe after checking the CLI's code signature."
+# Its own version, not the workspace's: an installed helper changes only when
+# this crate does, since every new build of it costs one dialog per vault.
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[features]
+# Tests only: read a keychain file the environment names, and accept callers
+# signed by a leaf the environment names. Never in an installed helper; the
+# helper says so in `--version`, and refuses to start without both variables.
+test-keychain = []
+
+[[test]]
+name = "helper"
+required-features = ["test-keychain"]
+
+[dependencies]
+zeroize = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+core-foundation = "0.10"

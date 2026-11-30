@@ -96,6 +96,14 @@ CLI's `auth key` (DESIGN.md §1.4) is the first call after an install: it reads
 the key and says whether macOS asked, and `auth key --no-dialog` says whether
 it would ask without raising the dialog, so it is safe when nobody is there.
 
+A vault's key is read through `pk-keyread` first (`docs/keyread.md`), the
+helper that holds the grant for every vault. It answers only builds signed
+by the `pk-cli-release` certificate, whose key lives only in CI: `sign.yml`
+signs each family release's macOS assets, and `self-update` installs them.
+Those read the key without a dialog once the helper is granted; a local
+build still asks. A helper release costs one dialog per vault: change
+`crates/pk-keyread` only when it must, and say so in the CHANGELOG.
+
 `install` passes `--locked`. Without it `cargo install` ignores Cargo.lock and
 resolves dependencies afresh, so the installed binary is built from newer
 crates than the ones the repo tests and audits. With it, the install uses the

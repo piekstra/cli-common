@@ -10,6 +10,21 @@
 //! println!("cargo:rustc-env=BUILD_TARGET={}", std::env::var("TARGET").unwrap());
 //! ```
 //!
+//! ## macOS: the release-signed build
+//!
+//! On macOS a CLI's own release build is not what gets installed when a
+//! release-signed one exists. cli-common's `sign.yml` signs each listed
+//! repo's macOS assets with the `pk-cli-release` certificate and the hardened
+//! runtime, and publishes them as the cli-common release
+//! `signed-<bin>-v<version>`, with the same asset names. `self-update` takes
+//! that build, checks it against the requirement `pk-keyread` pins
+//! (identifier `<bin>`, that certificate, the hardened runtime, every
+//! architecture), and installs it as it is, never re-signed: that signature
+//! is what lets the CLI read its vault key through `pk-keyread` without a
+//! dialog. A signed build that fails the check is an error. With no signed
+//! build yet, the CLI's own build is installed and re-signed with
+//! `pk-cli-codesign` as before, and macOS asks once per keychain item.
+//!
 //! ## Private repos
 //!
 //! Public repos need nothing extra. For a private repo, export a GitHub
@@ -154,8 +169,18 @@ impl Updater {
     }
 
     /// Download the release asset for this platform and atomically replace
-    /// the running binary.
+    /// the running binary. On macOS, the release-signed build when there is
+    /// one (see the crate docs).
     pub fn install(&self, check: &UpdateCheck) -> Result<(), CliError> {
+        self.install_from(check).map(drop)
+    }
+
+    fn install_from(&self, check: &UpdateCheck) -> Result<Source, CliError> {
+        #[cfg(target_os = "macos")]
+        if let Some(binary) = self.signed_binary(&check.latest)? {
+            replace_self(&self.binary, &binary, false)?;
+            return Ok(Source::ReleaseSigned);
+        }
         let token = github_token();
         let url = self
             .find_asset(&check.release)
@@ -168,7 +193,57 @@ impl Updater {
             })?;
         let archive = self.download(&url, token.as_deref())?;
         let binary = self.extract_binary(&archive)?;
-        replace_self(&self.binary, &binary)
+        replace_self(&self.binary, &binary, true)?;
+        Ok(Source::Repository)
+    }
+
+    /// The release-signed build of `version` for this platform, checked, or
+    /// `None` when there is none yet.
+    #[cfg(target_os = "macos")]
+    fn signed_binary(&self, version: &str) -> Result<Option<Vec<u8>>, CliError> {
+        let url = format!(
+            "https://api.github.com/repos/{SIGNED_REPO}/releases/tags/{}",
+            signed_tag(&self.binary, version)
+        );
+        let resp = self
+            .http()?
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .map_err(|e| CliError::Upstream(e.to_string()))?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(CliError::Upstream(format!(
+                "GitHub API HTTP {} looking for the release-signed build",
+                resp.status().as_u16()
+            )));
+        }
+        let release: Value = resp
+            .json()
+            .map_err(|e| CliError::Other(format!("parsing GitHub release JSON: {e}")))?;
+        let Some(url) = self
+            .find_asset(&release)
+            .and_then(|asset| self.asset_target(asset, None))
+        else {
+            return Ok(None);
+        };
+        let binary = self.extract_binary(&self.download(&url, None)?)?;
+        let dir = tempfile_dir()?;
+        let path = dir.join(&self.binary);
+        std::fs::write(&path, &binary)
+            .map_err(|e| CliError::Other(format!("writing {}: {e}", path.display())))?;
+        let checked =
+            pk_keyread::code::check_file(&path, &self.binary, pk_keyread::CALLER_LEAF_SHA1);
+        let _ = std::fs::remove_dir_all(&dir);
+        checked.map_err(|why| {
+            CliError::Other(format!(
+                "the release-signed build of v{version} failed its signature check ({why}); \
+                 nothing was installed"
+            ))
+        })?;
+        Ok(Some(binary))
     }
 
     /// The full standard `self-update` command: check, report, and (unless
@@ -227,9 +302,16 @@ impl Updater {
         if !quiet {
             eprintln!("downloading {} for {}…", check.latest, self.target);
         }
-        self.install(&check)?;
+        let source = self.install_from(&check)?;
         if !quiet {
             eprintln!("{}", installed_message(&check.latest, note));
+            if cfg!(target_os = "macos") && source == Source::Repository {
+                eprintln!(
+                    "no release-signed build of v{} yet: installed the repository's own build, \
+                     so macOS asks once for each keychain item it reads",
+                    check.latest
+                );
+            }
         }
         if json_mode {
             output::json(&json!({ "updated": true, "version": check.latest }));
@@ -364,8 +446,57 @@ impl Updater {
     }
 }
 
-/// Write the new binary next to the current one and atomically swap it in.
-fn replace_self(binary_name: &str, binary: &[u8]) -> Result<(), CliError> {
+/// Which build was installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// cli-common's release-signed build, installed as it is.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ReleaseSigned,
+    /// The repository's own release asset.
+    Repository,
+}
+
+/// The cli-common repository whose releases hold the release-signed builds.
+#[cfg(target_os = "macos")]
+const SIGNED_REPO: &str = "piekstra/cli-common";
+
+/// The cli-common release holding `bin`'s release-signed `version`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn signed_tag(bin: &str, version: &str) -> String {
+    format!("signed-{bin}-v{}", version.trim_start_matches('v'))
+}
+
+/// A new private directory for a downloaded build being checked.
+#[cfg(target_os = "macos")]
+fn tempfile_dir() -> Result<std::path::PathBuf, CliError> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut bytes = [0u8; 8];
+    unique_bytes(&mut bytes);
+    let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("pk-selfupdate-{name}"));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| CliError::Other(format!("creating {}: {e}", dir.display())))?;
+    Ok(dir)
+}
+
+/// A unique name; not a secret, so the time and the pid do.
+#[cfg(target_os = "macos")]
+fn unique_bytes(out: &mut [u8]) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        ^ (u128::from(std::process::id()) << 64);
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = (nanos >> (i * 8)) as u8;
+    }
+}
+
+/// Write the new binary next to the current one and atomically swap it in,
+/// re-signed with the family identity when `resign`.
+fn replace_self(binary_name: &str, binary: &[u8], resign: bool) -> Result<(), CliError> {
     let exe = std::env::current_exe()
         .map_err(|e| CliError::Other(format!("locating current executable: {e}")))?;
     let dir = exe.parent().unwrap_or_else(|| std::path::Path::new("."));
@@ -379,7 +510,11 @@ fn replace_self(binary_name: &str, binary: &[u8]) -> Result<(), CliError> {
             .map_err(|e| CliError::Other(format!("setting permissions: {e}")))?;
     }
     #[cfg(target_os = "macos")]
-    resign_stable_identity(&tmp);
+    if resign {
+        resign_stable_identity(&tmp);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = resign;
     let result = self_replace::self_replace(&tmp)
         .map_err(|e| CliError::Other(format!("replacing the running binary: {e}")));
     let _ = std::fs::remove_file(&tmp);
@@ -456,6 +591,12 @@ mod tests {
             installed_message("0.2.0", Some("restart the server")),
             "updated to 0.2.0\nrestart the server"
         );
+    }
+
+    #[test]
+    fn a_signed_build_is_found_under_its_own_tag() {
+        assert_eq!(signed_tag("medrec", "0.9.19"), "signed-medrec-v0.9.19");
+        assert_eq!(signed_tag("medrec", "v0.9.19"), "signed-medrec-v0.9.19");
     }
 
     #[test]

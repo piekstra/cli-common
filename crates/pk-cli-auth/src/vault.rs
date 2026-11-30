@@ -474,8 +474,19 @@ impl fmt::Debug for Vault {
 impl Vault {
     /// The CLI's vault: its key in [`keychain_for`]`(bin)` at
     /// [`KEY_ACCOUNT`], its entries in `~/.config/<bin>/vault/`.
+    ///
+    /// When the store is the CLI's own service and the running binary is
+    /// signed as `bin`, the key is read through the `pk-keyread` helper
+    /// first ([`crate::keyread`]), so a release-signed build reads it
+    /// without a dialog. A test's `<PREFIX>_KEYCHAIN_SERVICE` never reaches it.
     pub fn for_binary(bin: &str) -> Result<Self, CliError> {
-        Ok(Self::new(keychain_for(bin), default_dir(bin)?))
+        let keys = keychain_for(bin);
+        let dir = default_dir(bin)?;
+        Ok(if crate::keyread::applies(bin, keys.service()) {
+            Self::new(crate::keyread::ViaHelper::new(keys), dir)
+        } else {
+            Self::new(keys, dir)
+        })
     }
 
     /// A vault with its key in `keys` and its entries in `dir`: a CLI's

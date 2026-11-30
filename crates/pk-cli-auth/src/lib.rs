@@ -5,6 +5,7 @@
 //! treat every CLI identically.
 
 pub mod key;
+pub mod keyread;
 pub mod oauth;
 pub mod otp;
 pub mod reauth;

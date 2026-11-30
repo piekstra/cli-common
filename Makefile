@@ -3,9 +3,9 @@
 
 CARGO ?= cargo
 
-.PHONY: verify fmt fmt-check lint test test-util-check mcp-check drive-check wasm-check wasm-host-check scripts-check connector-check
+.PHONY: verify fmt fmt-check lint test keyread-check test-util-check mcp-check drive-check wasm-check wasm-host-check scripts-check connector-check
 
-verify: fmt-check lint test test-util-check mcp-check drive-check wasm-check wasm-host-check scripts-check
+verify: fmt-check lint test keyread-check test-util-check mcp-check drive-check wasm-check wasm-host-check scripts-check
 
 fmt:
 	$(CARGO) fmt --all
@@ -18,6 +18,14 @@ lint:
 
 test:
 	$(CARGO) test --workspace
+
+# pk-keyread's contract on synthetic items in a temporary keychain
+# (docs/keyread.md). The `test-keychain` build it needs is never the one
+# installed, so the workspace runs above leave it off. macOS only: elsewhere
+# the test file is empty.
+keyread-check:
+	$(CARGO) clippy -p pk-keyread --all-targets --features test-keychain -- -D warnings
+	$(CARGO) test -p pk-keyread --features test-keychain
 
 # pk-cli-browser's `test-util` feature, the constructors a CLI's tests build
 # a capture's results with, checked both ways on the crate alone. The

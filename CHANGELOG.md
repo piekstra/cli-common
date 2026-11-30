@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.41.0 — unreleased
+
+- `pk-keyread` (new, its own version 1.0.0): the one program holding the Keychain grant for every
+  family CLI's vault key, so each release of a CLI reads its key with no dialog. A CLI spawns it at
+  `~/.local/libexec/pk-keyread`. The helper checks its parent's running code from the parent's audit
+  token: the `pk-cli-release` leaf certificate, the hardened runtime, a family CLI's identifier. It
+  writes only `piekstra.<identifier>` / `vault-key`, and only to the parent's pipe. It refuses ad hoc,
+  unsigned, `pk-cli-codesign` and other certificates, no hardened runtime, a parent that exits during
+  the check, and a stdout that is not a pipe. Install it with `scripts/install-keyread.sh <tag>`. A new
+  helper build costs one dialog per vault, so it is reinstalled only when this file says it changed.
+  `docs/keyread.md` has the threat model.
+- Release signing: the `pk-cli-release` certificate (`signing/pk-cli-release.pem`), whose key is only a
+  secret of the `release-signing` environment, which only `main` may use. `sign.yml` runs hourly and
+  on dispatch. It signs the macOS assets of the latest release of every public `*-cli` repository of
+  piekstra and own-your-health, and of cli-common, and publishes them as the cli-common release
+  `signed-<bin>-<tag>`. `keyread-release.yml` builds the helper on each `v*` tag.
+- `pk-cli-auth`: `Vault::for_binary` reads the key through `pk-keyread` first (`keyread::ViaHelper`)
+  when the store is the CLI's own service and the binary is signed as the CLI. It checks the helper's
+  signature before reading a byte, and falls back to the direct read for anything but a key. A
+  `<PREFIX>_KEYCHAIN_SERVICE` override, an ad hoc test build, a local build or a missing helper reads
+  as before. Writes and deletes stay direct.
+- `pk-cli-selfupdate`: on macOS, installs the release-signed build `signed-<bin>-v<version>` when there
+  is one, after checking it against the requirement the helper pins, and never re-signs it. With none,
+  it installs the repository's own build, re-signed as before, and says that macOS will ask.
+- CI: every action pinned to a commit, and checkouts without persisted credentials.
+
 ## v0.40.0 — 2026-11-29
 
 - `pk-cli-browser`: `Launch::sign_in_without_port(SignInWait)`, for a provider whose bot check refuses a
