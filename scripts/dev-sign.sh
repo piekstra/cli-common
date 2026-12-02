@@ -19,7 +19,7 @@ if [[ $# -eq 0 ]]; then
   echo "usage: dev-sign.sh <binary> [binary…]" >&2
   exit 2
 fi
-if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "$ID"; then
+if ! security find-identity -v -p codesigning 2>/dev/null | grep "$ID" >/dev/null; then
   echo "[dev-sign] $ID identity not found — run cli-common/scripts/setup-dev-signing.sh once" >&2
   exit 0
 fi

@@ -57,7 +57,7 @@ BIN="$TMP/x/pk-keyread"
 
 codesign --verify --strict --all-architectures -R="$REQ" "$BIN" ||
   fail "the helper is not signed by pk-cli-release ($LEAF)"
-codesign -dv "$BIN" 2>&1 | grep -q 'flags=.*runtime' || fail "the helper lacks the hardened runtime"
+codesign -dv "$BIN" 2>&1 | grep 'flags=.*runtime' >/dev/null || fail "the helper lacks the hardened runtime"
 if grep -q "pk-keyread-test-keychain-build" "$BIN"; then fail "refusing a test-keychain build"; fi
 
 NEW=$(codesign -dvvv "$BIN" 2>&1 | sed -n 's/^CDHash=//p')

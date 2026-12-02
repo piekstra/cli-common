@@ -134,7 +134,7 @@ declares_bin() {
 import sys, tomllib
 for m in tomllib.loads(sys.stdin.read()).get("workspace", {}).get("members", []):
     print(m)' 2>/dev/null)
-  if ! printf '%s' "$manifests" | python3 -I "$root/scripts/lib/cargo_bins.py" | grep -qx -- "$bin"; then
+  if ! printf '%s' "$manifests" | python3 -I "$root/scripts/lib/cargo_bins.py" | grep -x -- "$bin" >/dev/null; then
     echo "refused $repo: no binary named $bin in its Cargo manifests at $commit" >&2
     return 1
   fi

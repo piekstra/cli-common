@@ -21,7 +21,7 @@ set -euo pipefail
 ID="pk-cli-codesign"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
-if security find-identity -v -p codesigning | grep -q "$ID"; then
+if security find-identity -v -p codesigning | grep "$ID" >/dev/null; then
   echo "[setup-dev-signing] $ID already exists — nothing to do"
   exit 0
 fi
@@ -51,7 +51,7 @@ echo "[setup-dev-signing] trusting for code signing (macOS may ask for your pass
 security add-trusted-cert -r trustRoot -p codeSign -k "$KEYCHAIN" "$TMP/cert.pem"
 
 echo "[setup-dev-signing] verifying…"
-if security find-identity -v -p codesigning | grep -q "$ID"; then
+if security find-identity -v -p codesigning | grep "$ID" >/dev/null; then
   echo "[setup-dev-signing] OK — $ID is ready. Sign builds with scripts/dev-sign.sh."
 else
   echo "[setup-dev-signing] FAILED — $ID not valid for codesigning; see output above" >&2

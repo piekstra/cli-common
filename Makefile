@@ -74,7 +74,7 @@ drive-check:
 # Cloudflare Worker: no tokio, keyring, processes or blocking I/O may creep
 # into them.
 wasm-check:
-	@rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown || { \
+	@rustup target list --installed 2>/dev/null | grep -x wasm32-unknown-unknown >/dev/null || { \
 		echo "wasm-check needs the target: rustup target add wasm32-unknown-unknown"; exit 1; }
 	$(CARGO) check --target wasm32-unknown-unknown -p pk-cli-mcp --no-default-features
 	$(CARGO) check --target wasm32-unknown-unknown -p pk-cli-utility --features mcp
@@ -99,6 +99,10 @@ scripts-check:
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/test/*.sh; \
 	else echo "shellcheck not installed; skipping the lint half of scripts-check"; fi
+	@# Under pipefail, `grep -q` ends the pipe at its first match, and the
+	@# writer's SIGPIPE turns a match into a failure: grep >/dev/null instead.
+	@! grep -nE '\| *grep -[a-zA-Z]*q' scripts/*.sh scripts/lib/*.sh || \
+		{ echo "scripts-check: a pipe into grep -q (see the Makefile)"; exit 1; }
 	bash scripts/test/self-view.test.sh
 	bash scripts/test/sign-report.test.sh
 	bash scripts/test/sign-checks.test.sh
