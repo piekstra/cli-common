@@ -2,13 +2,14 @@ name: sign
 
 # Signs family CLIs' macOS release builds with the pk-cli-release
 # certificate and publishes them as cli-common releases
-# `signed-<bin>-<tag>`, which self-update installs (docs/keyread.md). The
-# certificate's key is a secret of the `release-signing` environment, which
-# only `main` may use: a dispatch from another branch gets no key.
+# `signed-<bin>-v<version>`, which self-update installs (docs/keyread.md).
+# The certificate's key is a secret of the `release-signing` environment,
+# which only `main` may use: a dispatch from another branch gets no key.
 #
-# Hourly, it signs the latest release of every public `*-cli` repository of
-# piekstra and own-your-health, and cli-common's own (pk-keyread), that has
-# no signed build yet. A dispatch names one release.
+# Hourly, it signs the latest release of every repository in
+# signing/family-clis, and cli-common's latest `pk-keyread-v*` (the helper),
+# that has no signed build yet and passes scripts/lib/sign-checks.sh. A
+# dispatch names one release, and fails when it is refused.
 
 on:
   schedule:
@@ -20,7 +21,7 @@ on:
         required: false
         default: ""
       tag:
-        description: "its tag, such as v0.9.19"
+        description: "its tag, such as v0.9.19 (pk-keyread-v1.0.0 for cli-common)"
         required: false
         default: ""
 

@@ -1,6 +1,6 @@
 [package]
 name = "pk-keyread"
-description = "The one program holding the Keychain grant for every family CLI's vault key: it hands a CLI its own key over a pipe after checking the CLI's code signature."
+description = "The one program holding the Keychain grant for every family CLI's vault key: it hands a CLI its own key in a Mach message after checking the CLI's code signature."
 # Its own version, not the workspace's: an installed helper changes only when
 # this crate does, since every new build of it costs one dialog per vault.
 version = "1.0.0"

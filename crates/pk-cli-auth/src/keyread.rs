@@ -3,9 +3,9 @@
 //! [`Vault::for_binary`](crate::vault::Vault::for_binary) wraps its keychain
 //! store in [`ViaHelper`]. A read of [`KEY_ACCOUNT`] asks the helper at
 //! `~/.local/libexec/pk-keyread` through [`pk_keyread::client::ask`]: this
-//! process listens on a private socket, spawns the helper, and believes only
-//! its own child, connected with the helper's release signature. Writes and
-//! deletes are always direct.
+//! process spawns the helper suspended, checks its code before it runs, then
+//! exchanges Mach messages with it, believing only the token the helper
+//! announced itself with. Writes and deletes are always direct.
 //!
 //! The helper answers a CLI build signed by the `pk-cli-release` certificate
 //! (cli-common's `sign.yml`, installed by `self-update`), so each such
@@ -45,8 +45,20 @@ enum Said {
     NeedsPerson,
     /// The person declined the helper's dialog.
     Denied,
-    /// Anything else: read directly, as before.
-    Nothing,
+    /// Anything else, and why: read directly, as before.
+    Nothing(String),
+}
+
+impl Said {
+    /// What `auth key` reports of it.
+    fn report(&self) -> String {
+        match self {
+            Said::Key(_) => "answered with the key".into(),
+            Said::NeedsPerson => "the item needs a person: not yet granted to the helper".into(),
+            Said::Denied => "the helper's dialog was declined".into(),
+            Said::Nothing(why) => why.clone(),
+        }
+    }
 }
 
 type Asker = Box<dyn Fn(bool) -> Said + Send + Sync>;
@@ -55,6 +67,8 @@ type Asker = Box<dyn Fn(bool) -> Said + Send + Sync>;
 pub struct ViaHelper<K> {
     direct: K,
     asker: Option<Asker>,
+    /// What the helper said to the last read of the key, for `auth key`.
+    last: std::sync::Mutex<Option<String>>,
 }
 
 impl<K: KeyStore> ViaHelper<K> {
@@ -72,16 +86,28 @@ impl<K: KeyStore> ViaHelper<K> {
         let leaf = leaf_sha1.to_string();
         Self {
             direct,
+            last: Default::default(),
             asker: helper
                 .map(|path| -> Asker { Box::new(move |quiet| ask_helper(&path, quiet, &leaf)) }),
         }
     }
 
     fn ask(&self, account: &str, quiet: bool) -> Said {
-        match &self.asker {
-            Some(asker) if account == KEY_ACCOUNT => asker(quiet),
-            _ => Said::Nothing,
+        if account != KEY_ACCOUNT {
+            return Said::Nothing("not the vault key".into());
         }
+        let said = match &self.asker {
+            Some(asker) => asker(quiet),
+            None => Said::Nothing(format!(
+                "not installed at ~/{}",
+                pk_keyread::HELPER_PATH_IN_HOME
+            )),
+        };
+        *self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(said.report());
+        said
     }
 
     /// Steps 1 and 2: the key with no dialog, or what stopped it.
@@ -99,7 +125,7 @@ impl<K: KeyStore> ViaHelper<K> {
     fn asking(&self, account: &str) -> Result<Said, CliError> {
         Ok(match self.quietly(account)? {
             Said::NeedsPerson => match self.ask(account, false) {
-                Said::Nothing => Said::NeedsPerson,
+                Said::Nothing(_) => Said::NeedsPerson,
                 said => said,
             },
             said => said,
@@ -114,17 +140,22 @@ fn ask_helper(helper: &std::path::Path, quiet: bool, leaf: &str) -> Said {
     match ask(helper, quiet, leaf, &[]) {
         Reply::Key(bytes) => match std::str::from_utf8(&bytes) {
             Ok(text) => Said::Key(Secret::new(text)),
-            Err(_) => Said::Nothing,
+            Err(_) => Said::Nothing("the key it gave is not text".into()),
         },
         Reply::Answer(Answer::NeedsPerson) => Said::NeedsPerson,
         Reply::Answer(Answer::Denied) => Said::Denied,
-        Reply::Answer(_) | Reply::Unavailable(_) => Said::Nothing,
+        Reply::Answer(Answer::Refused) => Said::Nothing(
+            "refused this build: not signed by the release certificate as this CLI".into(),
+        ),
+        Reply::Answer(Answer::Absent) => Said::Nothing("no such item".into()),
+        Reply::Answer(other) => Said::Nothing(format!("answered {other:?}")),
+        Reply::Unavailable(why) => Said::Nothing(format!("not used: {why}")),
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 fn ask_helper(_helper: &std::path::Path, _quiet: bool, _leaf: &str) -> Said {
-    Said::Nothing
+    Said::Nothing("macOS only".into())
 }
 
 fn declined() -> CliError {
@@ -137,7 +168,7 @@ impl<K: KeyStore> KeyStore for ViaHelper<K> {
             Said::Key(key) => Ok(Some(key)),
             Said::Denied => Err(declined()),
             // Locked, or no one to ask: the direct read reports it as before.
-            Said::NeedsPerson | Said::Nothing => self.direct.get(account),
+            Said::NeedsPerson | Said::Nothing(_) => self.direct.get(account),
         }
     }
 
@@ -153,7 +184,7 @@ impl<K: KeyStore> KeyStore for ViaHelper<K> {
         match self.quietly(account)? {
             Said::Key(key) => Ok(QuietRead::Found(key)),
             Said::NeedsPerson => Ok(QuietRead::NeedsPerson),
-            Said::Denied | Said::Nothing => self.direct.get_quiet(account),
+            Said::Denied | Said::Nothing(_) => self.direct.get_quiet(account),
         }
     }
 
@@ -166,12 +197,19 @@ impl<K: KeyStore> KeyStore for ViaHelper<K> {
             Said::NeedsPerson => Ok(AskedRead::Refused {
                 status: INTERACTION_NOT_ALLOWED,
             }),
-            Said::Nothing => self.direct.get_asking(account),
+            Said::Nothing(_) => self.direct.get_asking(account),
         }
     }
 
     fn keychain_service(&self) -> Option<&str> {
         self.direct.keychain_service()
+    }
+
+    fn helper(&self) -> Option<String> {
+        self.last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -255,8 +293,26 @@ mod tests {
             Some(impostor(dir.path())),
             pk_keyread::CALLER_LEAF_SHA1,
         );
-        assert!(matches!(keys.ask("session", false), Said::Nothing));
+        assert!(matches!(keys.ask("session", false), Said::Nothing(_)));
         assert_eq!(keys.get("session").unwrap().unwrap().expose(), "s");
+    }
+
+    #[test]
+    fn auth_key_hears_why_the_helper_was_not_used() {
+        let keys = ViaHelper::with_helper(direct(), None, pk_keyread::CALLER_LEAF_SHA1);
+        assert_eq!(keys.helper(), None, "nothing asked yet");
+        keys.get(KEY_ACCOUNT).unwrap();
+        assert!(keys.helper().unwrap().starts_with("not installed"));
+        let (keys, _) = faked(
+            direct(),
+            || Said::Nothing("not used: signed ad hoc".into()),
+            || panic!("asked with a dialog"),
+        );
+        keys.get_quiet(KEY_ACCOUNT).unwrap();
+        assert_eq!(keys.helper().as_deref(), Some("not used: signed ad hoc"));
+        let (keys, _) = faked(direct(), helper_key, || panic!("asked with a dialog"));
+        keys.get(KEY_ACCOUNT).unwrap();
+        assert_eq!(keys.helper().as_deref(), Some("answered with the key"));
     }
 
     #[test]
@@ -281,6 +337,7 @@ mod tests {
         let seen = calls.clone();
         let keys = ViaHelper {
             direct: inner,
+            last: Default::default(),
             asker: Some(Box::new(move |q| {
                 seen.lock().unwrap().push(q);
                 if q {
@@ -329,6 +386,7 @@ mod tests {
         let seen = calls.clone();
         let keys = ViaHelper {
             direct: Ungranted,
+            last: Default::default(),
             asker: Some(Box::new(move |q| {
                 seen.lock().unwrap().push(q);
                 if q {
@@ -428,7 +486,11 @@ mod tests {
 
     #[test]
     fn anything_else_from_the_helper_reads_directly() {
-        let (keys, _) = faked(direct(), || Said::Nothing, || panic!("asked with a dialog"));
+        let (keys, _) = faked(
+            direct(),
+            || Said::Nothing("unavailable".into()),
+            || panic!("asked with a dialog"),
+        );
         assert_eq!(
             keys.get(KEY_ACCOUNT).unwrap().unwrap().expose(),
             key_item().expose()

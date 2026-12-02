@@ -38,9 +38,21 @@ The pinned leaf is `pk-cli-release` (`signing/pk-cli-release.pem`, SHA-1
 `654788addb01b3654cac16128cc637b54504cd1c`, `CALLER_LEAF_SHA1` in
 `crates/pk-keyread/src/lib.rs`).
 
-Anything but a key falls back to the CLI's direct read, as before: no helper installed, a
-helper that fails the check, a refused caller (a local build), an absent item, a declined
-dialog. A CLI never reads less than it did before.
+A read goes in this order (`pk_cli_auth::keyread`):
+
+1. the helper, `quiet`: the key, once the helper holds the item's grant;
+2. when the helper says the item needs a person: this build's own read with no dialog,
+   which finds the key when this build was granted before;
+3. when that also needs a person, and the read may ask: the helper, `read`. Its one
+   dialog is the CLI's migration: Always Allow grants the helper, which then answers
+   every later release silently.
+
+A declined helper dialog is final: the read fails, and this build does not raise a second
+dialog. Anything else falls back to the CLI's direct read, as before: no helper installed,
+a helper that fails the check, a refused caller (a local build), an absent item. Apart from
+a declined dialog, a CLI never reads less than it did before. `auth key` says what the
+helper answered, or why it was not used, in its `pk-keyread` line (`helper` in
+`auth-key/v1`).
 
 | Exit | Meaning |
 |---|---|
@@ -90,29 +102,40 @@ and one dialog per vault.
   owner's tag-signing key.
 - `.github/workflows/sign.yml` runs hourly and on dispatch from `main`, on a GitHub-hosted
   Mac. That runner is free on a public repository and is not a machine of the owner's.
-  `scripts/sign-plan.sh` lists the latest release of every public, unarchived `*-cli`
-  repository of `piekstra` and `own-your-health`, plus cli-common's own, that has
-  `<bin>-<arch>-apple-darwin.tar.gz` assets and no signed build yet.
+  `scripts/sign-plan.sh` lists the latest release of every repository in
+  `signing/family-clis`, a committed list of `owner/repo bin`, and cli-common's latest
+  `pk-keyread-v*`, that has no signed build yet. A public `*-cli` repository of
+  `piekstra` or `own-your-health` with macOS builds that the list misses is logged. A
+  release is signed only with both `aarch64` and `x86_64` archives
+  (`<bin>-<arch>-apple-darwin.tar.gz`), each with its `.sha256` and attestation; one
+  still missing an architecture is refused, and a later run signs it.
   A dispatch whose release is refused fails the run; a lookup that fails for any reason
   but a 404 is logged and the release skipped. `scripts/sign-release.sh` requires a
-  `.sha256` for each archive and checks it, and replaces a draft left by a run that
+  `.sha256` for each archive and checks it, checks that the list names the binary for the
+  repository, and replaces a draft left by a run that
   stopped before publishing. It signs the binary
   with `codesign --options runtime --identifier <bin>` from a keychain made for the run,
   verifies the result against the pinned requirement, and publishes the
-  `signed-<bin>-<tag>` release of cli-common with the same asset names. It never runs the
+  `signed-<bin>-v<version>` release of cli-common with the same asset names. It never runs the
   binaries. It refuses to sign `pk-keyread` from any repository but cli-common.
 - `.github/workflows/keyread-release.yml` builds the helper for both macOS architectures
-  on each cli-common `v*` tag, with `--locked` and without the test feature, attests
-  them, and attaches them to that tag's release; a re-run completes a draft and leaves a
-  published release alone. `sign.yml` then publishes `signed-pk-keyread-<tag>`.
+  on each `pk-keyread-v<version>` tag of cli-common, the crate's own version, never on
+  cli-common's `v*` tags. It uses a pinned toolchain, `--locked`, and no test feature,
+  refuses a tag that is not the crate's version and a build carrying the test marker,
+  attests the builds and attaches them to that tag's release; a re-run completes a draft
+  and leaves a published release alone. `sign.yml` then publishes
+  `signed-pk-keyread-v<version>`. An unchanged helper is never rebuilt, so a cli-common
+  release costs no dialog.
 - `self-update` on macOS installs `signed-<bin>-v<version>` when it exists. Before
   installing, it checks the build against the pinned requirement: identifier `<bin>`, the
   release leaf, the hardened runtime, every architecture. It installs it unchanged, never
   re-signed. A signed build that fails the check is an error, and nothing is installed.
   With no signed build yet, or when it cannot be fetched, it installs the repository's
   own build, re-signed with `pk-cli-codesign` as before, and says why and that macOS
-  will ask. A CLI already at the latest version but not release-signed gets the
-  release-signed build of that version, when there is one.
+  will ask. A CLI already at the latest version but not release-signed is told that a
+  release-signed build of its version exists (`release_signed_available` in
+  `self-update --check --json`); `self-update -y` puts it in place. Without `-y` nothing
+  is replaced, since the running build may be a local one of the same version.
 - A local build (`make install`, `cargo build`) is signed by `pk-cli-codesign`. The helper
   refuses it, so it reads the key directly and meets a dialog, as every build used to.
 
@@ -128,16 +151,18 @@ A vault made by a CLI's first sign-in is created by the CLI itself, so its first
 through the helper also asks once.
 
 A new build of the helper is a new cdhash and costs one dialog per item again. The helper
-therefore has its own version (`pk-keyread --version`), separate from cli-common's, and
-is reinstalled only when the CHANGELOG says `pk-keyread` changed.
+therefore has its own version (`pk-keyread --version`) and its own tag,
+`pk-keyread-v<version>`, separate from cli-common's, and is reinstalled only when the
+CHANGELOG says `pk-keyread` changed.
 
 ## Install
 
 ```sh
-scripts/install-keyread.sh v0.41.0
+scripts/install-keyread.sh v1.0.0
 ```
 
-It downloads `signed-pk-keyread-v0.41.0` for this Mac's architecture. It checks the
+The argument is the helper's version. It downloads `signed-pk-keyread-v1.0.0` for this
+Mac's architecture. It checks the
 archive's sha256, the pinned requirement, the hardened runtime, and that the build is not
 a test build, then puts the helper at `~/.local/libexec/pk-keyread`. It signs nothing and
 reads no keychain item.
@@ -196,7 +221,8 @@ and refuses to start without them. The test makes a temporary keychain with a pa
 knows, never on the search list, two throwaway signing certificates in it, and synthetic
 items. It signs the helper and copies of `examples/caller.rs`, then checks that:
 
-- a correctly signed caller gets its own item only, in both modes;
+- a correctly signed caller gets its own item only, in both modes, and an empty item is
+  a failure, not a key;
 - an absent item, and one the helper is not granted, are reported (`quiet` raises no
   dialog);
 - the helper refuses an ad hoc caller, another certificate, a caller without the hardened
@@ -209,5 +235,8 @@ items. It signs the helper and copies of `examples/caller.rs`, then checks that:
   ends the wait.
 - self-update's file check accepts only the right identifier, leaf and runtime.
 
-An installed helper is never a test build: `pk-keyread --version` says when it is one,
-and both `keyread-release.yml` and `install-keyread.sh` refuse one.
+An installed helper is never a test build. A test build alone carries the marker
+`pk-keyread-test-keychain-build` (a constant compiled in only with the feature, which
+`make keyread-check` checks both ways), and both `keyread-release.yml` and
+`install-keyread.sh` refuse a binary that has it. The fixtures run one at a time, since
+each changes the one per-user keychain search list on a CI runner.

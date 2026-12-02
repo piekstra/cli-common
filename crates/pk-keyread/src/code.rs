@@ -294,8 +294,6 @@ mod tests {
 
     /// `cargo test` runs this binary ad hoc signed: it passes as neither a CLI
     /// nor the helper.
-    /// `cargo test` runs this binary ad hoc signed: it passes as neither a CLI
-    /// nor the helper.
     #[test]
     fn an_ad_hoc_process_is_refused() {
         let me = token_of(std::process::id()).unwrap();
@@ -313,6 +311,7 @@ mod tests {
     fn no_process_no_token() {
         assert!(token_of(0x7fff_fff0).is_err());
     }
+
     #[test]
     fn the_test_binary_is_no_release_build() {
         let me = std::env::current_exe().unwrap();

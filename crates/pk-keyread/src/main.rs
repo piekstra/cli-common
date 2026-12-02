@@ -21,6 +21,14 @@ use pk_keyread::Answer;
 const USAGE: &str = "usage: pk-keyread read|quiet | --version\n\
     Spawned by a family CLI to read its own vault key; not for running by hand.";
 
+/// What `--version` adds for a test build. The marker is in no other build,
+/// which keyread-release.yml and the Makefile check.
+#[cfg(feature = "test-keychain")]
+const TEST_BUILD: &str =
+    " (test-keychain build: reads only a test keychain) pk-keyread-test-keychain-build";
+#[cfg(not(feature = "test-keychain"))]
+const TEST_BUILD: &str = "";
+
 fn main() {
     std::process::exit(run().code());
 }
@@ -35,12 +43,7 @@ fn run() -> Answer {
     {
         [mode @ ("read" | "quiet")] => *mode == "quiet",
         ["--version"] => {
-            let build = if cfg!(feature = "test-keychain") {
-                " (test-keychain build: reads only a test keychain)"
-            } else {
-                ""
-            };
-            println!("pk-keyread {}{build}", env!("CARGO_PKG_VERSION"));
+            println!("pk-keyread {}{TEST_BUILD}", env!("CARGO_PKG_VERSION"));
             return Answer::Found;
         }
         ["--help" | "-h"] => {
@@ -238,8 +241,14 @@ mod macos {
         // Still the image that asked: a dialog may have taken minutes.
         let result = match caller(token, &config.leaf) {
             Err(why) => refused(to, why),
+            // An empty item is no key, and the framework may give no buffer for it.
+            Ok(_) if data.is_null() || len == 0 => {
+                eprintln!("pk-keyread: the item is empty");
+                answer(to, Answer::Failed)
+            }
             Ok(_) => {
-                // SAFETY: `data` holds `len` bytes, read before they are zeroed.
+                // SAFETY: `data` is not null and holds `len` bytes, read before
+                // they are zeroed.
                 let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) };
                 match mach::reply(to, Answer::Found, bytes) {
                     Ok(()) => Answer::Found,
@@ -250,13 +259,15 @@ mod macos {
                 }
             }
         };
-        // SAFETY: no reference to the bytes is left; they are zeroed, then
-        // handed back to the framework that allocated them.
-        unsafe {
-            for i in 0..len as usize {
-                std::ptr::write_volatile((data as *mut u8).add(i), 0);
+        if !data.is_null() {
+            // SAFETY: no reference to the bytes is left; they are zeroed, then
+            // handed back to the framework that allocated them.
+            unsafe {
+                for i in 0..len as usize {
+                    std::ptr::write_volatile((data as *mut u8).add(i), 0);
+                }
+                SecKeychainItemFreeContent(std::ptr::null_mut(), data);
             }
-            SecKeychainItemFreeContent(std::ptr::null_mut(), data);
         }
         result
     }

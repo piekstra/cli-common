@@ -23,8 +23,16 @@ test:
 # (docs/keyread.md). The `test-keychain` build it needs is never the one
 # installed, so the workspace runs above leave it off. macOS only: elsewhere
 # the test file is empty.
+#
+# The test-keychain marker must be in a test build and in no other, or the
+# release workflow's and install script's guard against one means nothing.
+KEYREAD_BIN = $${CARGO_TARGET_DIR:-target}/debug/pk-keyread
 keyread-check:
 	$(CARGO) clippy -p pk-keyread --all-targets --features test-keychain -- -D warnings
+	$(CARGO) build -p pk-keyread
+	! grep -q pk-keyread-test-keychain-build "$(KEYREAD_BIN)"
+	$(CARGO) build -p pk-keyread --features test-keychain
+	grep -q pk-keyread-test-keychain-build "$(KEYREAD_BIN)"
 	$(CARGO) test -p pk-keyread --features test-keychain
 
 # pk-cli-browser's `test-util` feature, the constructors a CLI's tests build

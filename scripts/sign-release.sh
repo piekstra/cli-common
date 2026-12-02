@@ -23,15 +23,14 @@ fail() {
   exit 1
 }
 [[ "${REPO:?}" =~ ^(piekstra|own-your-health)/[a-z0-9-]+$ ]] || fail "bad repository"
-[[ "${TAG:?}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "bad tag"
 [[ "${BIN:?}" =~ ^[a-z][a-z0-9-]{0,63}$ ]] || fail "bad binary name"
-: "${P12:?}" "${P12_PASSWORD:?}" "${GITHUB_SHA:?}"
-if [[ "$REPO" == "$SIGNED_REPO" ]]; then
-  [[ "$BIN" == "pk-keyread" ]] || fail "cli-common releases carry only pk-keyread"
-elif [[ "$BIN" == "pk-keyread" ]]; then
-  fail "only cli-common may publish pk-keyread"
-fi
-SIGNED_TAG="signed-$BIN-$TAG"
+: "${TAG:?}" "${P12:?}" "${P12_PASSWORD:?}" "${GITHUB_SHA:?}"
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/lib/sign-checks.sh
+. "$ROOT/scripts/lib/sign-checks.sh"
+release_tag "$REPO" "$TAG" || fail "bad tag $TAG for $REPO"
+listed "$REPO" "$BIN" "$ROOT" || exit 1
+SIGNED_TAG=$(signed_tag "$TAG" "$BIN")
 if draft=$(gh release view "$SIGNED_TAG" -R "$SIGNED_REPO" --json isDraft --jq .isDraft 2>/dev/null); then
   if [[ "$draft" != "true" ]]; then
     echo "sign-release: $SIGNED_TAG exists; nothing to do"
@@ -42,9 +41,6 @@ if draft=$(gh release view "$SIGNED_TAG" -R "$SIGNED_REPO" --json isDraft --jq .
   gh release delete "$SIGNED_TAG" -R "$SIGNED_REPO" --yes --cleanup-tag
 fi
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-# shellcheck source=scripts/lib/sign-checks.sh
-. "$ROOT/scripts/lib/sign-checks.sh"
 umask 077
 WORK=$(mktemp -d)
 KC="$WORK/sign.keychain-db"
@@ -70,11 +66,17 @@ REQ="identifier \"$BIN\" and certificate leaf = H\"$LEAF\""
 COMMIT=$(verified_tag_commit "$REPO" "$TAG" "$ROOT" "$WORK/git") || exit 1
 declares_bin "$REPO" "$COMMIT" "$BIN" "$ROOT" || exit 1
 mkdir "$WORK/in" "$WORK/out"
-gh release download "$TAG" -R "$REPO" -D "$WORK/in" \
-  -p "$BIN-aarch64-apple-darwin.tar.gz*" -p "$BIN-x86_64-apple-darwin.tar.gz*"
-shopt -s nullglob
-archives=("$WORK"/in/*-apple-darwin.tar.gz)
-((${#archives[@]} > 0)) || fail "no macOS assets in $REPO $TAG"
+patterns=()
+archives=()
+for arch in "${ARCHS[@]}"; do
+  patterns+=(-p "$BIN-$arch-apple-darwin.tar.gz" -p "$BIN-$arch-apple-darwin.tar.gz.sha256")
+  archives+=("$WORK/in/$BIN-$arch-apple-darwin.tar.gz")
+done
+gh release download "$TAG" -R "$REPO" -D "$WORK/in" "${patterns[@]}"
+for archive in "${archives[@]}"; do
+  [[ -f "$archive" && -f "$archive.sha256" ]] ||
+    fail "$REPO $TAG lacks $(basename "$archive") or its .sha256; signed once both architectures are there"
+done
 for archive in "${archives[@]}"; do
   attested "$REPO" "$TAG" "$COMMIT" "$archive" || exit 1
 done
@@ -96,7 +98,6 @@ done < <(security list-keychains -d user)
 security list-keychains -d user -s "${SEARCH[@]}" "$KC"
 for archive in "${archives[@]}"; do
   name=$(basename "$archive")
-  [[ -f "$archive.sha256" ]] || fail "$name has no .sha256"
   want=$(awk '{print $1; exit}' "$archive.sha256")
   have=$(shasum -a 256 "$archive" | awk '{print $1}')
   [[ "$want" == "$have" ]] || fail "$name does not match its .sha256"
@@ -120,7 +121,7 @@ notes="The macOS builds of $REPO $TAG, signed with the pk-cli-release certificat
 gh release create "$SIGNED_TAG" -R "$SIGNED_REPO" --target "$GITHUB_SHA" --draft \
   --title "$BIN $TAG, release-signed" --notes "$notes" --latest=false
 gh release upload "$SIGNED_TAG" -R "$SIGNED_REPO" "$WORK"/out/*
-expected=$((${#archives[@]} * 2))
+expected=$((${#ARCHS[@]} * 2))
 got=$(gh release view "$SIGNED_TAG" -R "$SIGNED_REPO" --json assets --jq '.assets | length')
 [[ "$got" == "$expected" ]] || fail "$got of $expected assets attached; left as a draft"
 gh release edit "$SIGNED_TAG" -R "$SIGNED_REPO" --draft=false --latest=false

@@ -104,7 +104,9 @@ signs each family release's macOS assets, and `self-update` installs them.
 in `signing/allowed_signers`, its commit is on the default branch, its binary
 is declared in the repository's Cargo manifests, and its archives carry an
 attestation from the repository's own `release.yml`
-(`actions/attest-build-provenance`): tag a release with `git tag -s`.
+(`actions/attest-build-provenance`); a new CLI is added to `signing/family-clis`.
+Tag a release with `git tag -s`. The helper has its own tag,
+`pk-keyread-v<its crate version>`: never move it with cli-common's `v*`.
 Those read the key without a dialog once the helper is granted; a local
 build still asks. A helper release costs one dialog per vault: change
 `crates/pk-keyread` only when it must, and say so in the CHANGELOG.

@@ -9,14 +9,21 @@
   its parent's request, signed by the `pk-cli-release` leaf certificate with the hardened runtime and a
   family CLI's identifier, with only `piekstra.<identifier>` / `vault-key`, on a reply port only that
   CLI holds. It refuses ad hoc, unsigned, `pk-cli-codesign` and other certificates, no hardened
-  runtime, and a request sent by an image that has since exec'd. Install it with `scripts/install-keyread.sh <tag>`. A new
-  helper build costs one dialog per vault, so it is reinstalled only when this file says it changed.
+  runtime, and a request sent by an image that has since exec'd. It is released on its own tag,
+  `pk-keyread-v1.0.0`, with a pinned toolchain, never on cli-common's `v*` tags: a new helper build
+  costs one dialog per vault, so it is rebuilt and reinstalled only when this file says it changed.
+  Install it with `scripts/install-keyread.sh v1.0.0`.
   `docs/keyread.md` has the threat model.
 - Release signing: the `pk-cli-release` certificate (`signing/pk-cli-release.pem`), whose key is only a
   secret of the `release-signing` environment, which only `main` may use. `sign.yml` runs hourly and
-  on dispatch. It signs the macOS assets of the latest release of every public `*-cli` repository of
-  piekstra and own-your-health, and of cli-common, and publishes them as the cli-common release
-  `signed-<bin>-<tag>`. `keyread-release.yml` builds the helper on each `v*` tag.
+  on dispatch. It signs the macOS builds of the latest release of each repository in
+  `signing/family-clis`, and the helper's, and publishes them as the cli-common release
+  `signed-<bin>-v<version>`. It signs only when the tag is annotated and signed by a key in
+  `signing/allowed_signers`, its commit is on the default branch, the binary is the one the list
+  names and the repository's Cargo manifests declare, and both macOS archives have a `.sha256` and an
+  attestation from the repository's own `release.yml` (`actions/attest-build-provenance`). A plain
+  release gets no signed build: tag it with `git tag -s`. `keyread-release.yml` builds the helper on
+  each `pk-keyread-v*` tag.
 - `pk-cli-auth`: `Vault::for_binary` reads the key through `pk-keyread` first (`keyread::ViaHelper`)
   when the store is the CLI's own service and the binary is signed as the CLI. It checks the helper
   before it runs and every message from it. A read asks the helper without a dialog, then this
@@ -26,7 +33,12 @@
   as before. Writes and deletes stay direct.
 - `pk-cli-selfupdate`: on macOS, installs the release-signed build `signed-<bin>-v<version>` when there
   is one, after checking it against the requirement the helper pins, and never re-signs it. With none,
-  it installs the repository's own build, re-signed as before, and says that macOS will ask.
+  or when it cannot be fetched, it installs the repository's own build, re-signed as before, and says
+  why and that macOS will ask. An up-to-date build that is not release-signed is told when a
+  release-signed build of its version exists (`release_signed_available` in `self-update/v1`), and
+  `self-update -y` replaces it; `--json` adds `release_signed` to an install's result.
+- `pk-cli-auth`: `auth key` says what `pk-keyread` answered, or why it was not used (`helper` in
+  `auth-key/v1`, a `pk-keyread:` line in text).
 - CI: every action pinned to a commit, and checkouts without persisted credentials.
 
 ## v0.40.0 — 2026-11-29

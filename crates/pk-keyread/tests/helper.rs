@@ -30,7 +30,13 @@ struct Fixture {
     other_leaf: String,
     /// The search list to put back, on a CI runner.
     restore: Option<Vec<String>>,
+    /// Held for the fixture's life, released after its `Drop` has put the
+    /// search list back: fixtures read and change the one per-user list, so
+    /// they run one at a time.
+    _serial: std::sync::MutexGuard<'static, ()>,
 }
+
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -93,6 +99,9 @@ fn cdhash(path: &Path) -> String {
 
 impl Fixture {
     fn new() -> Fixture {
+        let serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("pk-keyread-test-{}-{n}", std::process::id()));
@@ -115,6 +124,7 @@ impl Fixture {
             leaf: String::new(),
             other_leaf: String::new(),
             restore: None,
+            _serial: serial,
         };
         if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
             let mut list = before.clone();
@@ -199,7 +209,21 @@ impl Fixture {
         if runtime {
             sign.args(["-o", "runtime"]);
         }
-        run(sign.arg(path));
+        let out = sign.arg(path).output().unwrap();
+        if !out.status.success() {
+            // What codesign could see, for a runner whose keychains differ.
+            let identities = Command::new("security")
+                .args(["find-identity", "-p", "codesigning"])
+                .arg(&self.keychain)
+                .output()
+                .unwrap();
+            panic!(
+                "{sign:?}: {}\nidentities in the test keychain:\n{}\nsearch list: {:?}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&identities.stdout),
+                search_list()
+            );
+        }
     }
 
     /// A synthetic vault-key item for `cli`. `grant_helper` puts the
@@ -288,6 +312,14 @@ fn the_helper_answers_only_a_signed_caller_and_only_with_its_own_item() {
 
     let absent = f.caller("absent", "nocli", Some(&f.leaf), true);
     assert_eq!(f.ask(&absent, "quiet"), "answer=10");
+
+    f.item("emptycli", "", true);
+    let empty = f.caller("empty", "emptycli", Some(&f.leaf), true);
+    assert_eq!(
+        f.ask(&empty, "quiet"),
+        "answer=14",
+        "an empty item is no key"
+    );
 
     let ungranted = f.caller("ungranted", "ungranted", Some(&f.leaf), true);
     assert_eq!(
@@ -407,18 +439,31 @@ fn a_test_build_says_so_and_needs_its_keychain() {
 
 #[test]
 fn usage_is_refused_before_anything_is_read() {
+    // A test environment that would let the helper start, so the refusal can
+    // only be the arguments'.
+    let dir = std::env::temp_dir().join(format!("pk-keyread-usage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let keychain = dir.join("present.keychain-db");
+    std::fs::write(&keychain, b"").unwrap();
     for args in [
         &[][..],
         &["write"][..],
-        &["read"][..],
-        &["read", "relative/socket"][..],
-        &["read", "/tmp/s", "extra"][..],
+        &["read", "extra"][..],
+        &["quiet", "--version"][..],
+        &["READ"][..],
     ] {
         let out = Command::new(built_helper())
             .args(args)
             .env_clear()
+            .env("PK_KEYREAD_TEST_KEYCHAIN", &keychain)
+            .env("PK_KEYREAD_TEST_LEAF", "0".repeat(40))
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).starts_with("usage:"),
+            "{args:?}: refused by the argument check"
+        );
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -4,6 +4,41 @@
 # (docs/keyread.md), sourced by sign-plan.sh and sign-release.sh. Each
 # prints why it refused on stderr and returns 1.
 
+# Whether `tag` is a release tag of `repo`: `pk-keyread-vX.Y.Z` in
+# cli-common, whose releases sign only the helper, `vX.Y.Z` elsewhere.
+release_tag() {
+  if [[ "$1" == "piekstra/cli-common" ]]; then
+    [[ "$2" =~ ^pk-keyread-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  else
+    [[ "$2" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  fi
+}
+
+# The cli-common release that holds the signed builds of `bin` at `tag`:
+# `signed-<bin>-vX.Y.Z`, the helper's named by its own version.
+signed_tag() {
+  echo "signed-$2-v${1##*v}"
+}
+
+# Whether `repo` is to have `bin` signed: cli-common the helper, any other
+# only the binary signing/family-clis names for it.
+listed() {
+  local repo=$1 bin=$2 root=$3
+  if [[ "$repo" == "piekstra/cli-common" ]]; then
+    [[ "$bin" == "pk-keyread" ]] && return 0
+  elif [[ "$bin" != "pk-keyread" ]] &&
+    grep -qxF -- "$repo $bin" <(grep -v '^#' "$root/signing/family-clis"); then
+    return 0
+  fi
+  echo "refused $repo: $bin is not its binary in signing/family-clis" >&2
+  return 1
+}
+
+# The architectures every signed release has; a release missing one is not
+# signed, so a later run signs it once both are there.
+# shellcheck disable=SC2034 # used by the scripts that source this
+ARCHS=(aarch64 x86_64)
+
 # The workflow whose attestation a repository's macOS builds must carry.
 signer_workflow() {
   if [[ "$1" == "piekstra/cli-common" ]]; then

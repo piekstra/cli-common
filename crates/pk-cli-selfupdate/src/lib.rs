@@ -123,19 +123,28 @@ pub struct UpdateCheck {
     pub latest: String,
     pub available: bool,
     pub release_url: Option<String>,
+    /// On macOS, when nothing newer exists and this build is not
+    /// release-signed: whether a release-signed build of this version
+    /// exists, which `self-update -y` puts in its place. `None` otherwise.
+    pub release_signed_available: Option<bool>,
     release: Value,
 }
 
 impl UpdateCheck {
     /// The `self-update/v1` DTO (SPEC v1 §1.4).
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "schema": "self-update/v1",
             "current": self.current,
             "latest": self.latest,
             "update_available": self.available,
             "release_url": self.release_url,
-        })
+        });
+        if let Some(signed) = self.release_signed_available {
+            // Optional and additive within `/v1`.
+            out["release_signed_available"] = json!(signed);
+        }
+        out
     }
 }
 
@@ -166,6 +175,7 @@ impl Updater {
                 .get("html_url")
                 .and_then(|v| v.as_str())
                 .map(String::from),
+            release_signed_available: None,
             latest,
             release,
         })
@@ -210,32 +220,29 @@ impl Updater {
     /// build that fails the check is an error, never a fallback.
     #[cfg(target_os = "macos")]
     fn signed_binary(&self, version: &str) -> Result<Signed, CliError> {
-        let binary = match self.fetch_signed(version) {
-            Ok(Some(binary)) => binary,
-            Ok(None) => return Ok(Signed::None),
-            Err(e) => return Ok(Signed::Unreachable(e.to_string())),
+        let fetched = self
+            .signed_release(version)
+            .and_then(|release| match release {
+                Some(release) => self.download_signed(&release),
+                None => Ok(None),
+            })
+            .map_err(|e| e.to_string());
+        let check = |binary: &[u8]| -> Result<(), String> {
+            let dir = TempDir::new().map_err(|e| e.to_string())?;
+            let path = dir.0.join(&self.binary);
+            std::fs::write(&path, binary)
+                .map_err(|e| format!("writing {}: {e}", path.display()))?;
+            pk_keyread::code::check_file(&path, &self.binary, pk_keyread::CALLER_LEAF_SHA1)
+                .map_err(|why| why.to_string())
         };
-        let dir = TempDir::new()?;
-        let path = dir.0.join(&self.binary);
-        std::fs::write(&path, &binary)
-            .map_err(|e| CliError::Other(format!("writing {}: {e}", path.display())))?;
-        pk_keyread::code::check_file(&path, &self.binary, pk_keyread::CALLER_LEAF_SHA1).map_err(
-            |why| {
-                CliError::Other(format!(
-                    "the release-signed build of v{version} failed its signature check ({why}); \
-                     nothing was installed"
-                ))
-            },
-        )?;
-        Ok(Signed::Found(binary))
+        signed_outcome(fetched, check, version)
     }
 
-    /// The bytes of the release-signed build of `version`, unchecked; `None`
-    /// when cli-common has no such release or it has no asset for this
-    /// platform. With a token it is sent, and on a 401 or 403 the lookup is
-    /// made again without one: the release is public.
+    /// cli-common's release of the release-signed build of `version`, or
+    /// `None` when there is none. With a token it is sent, and on a 401 or
+    /// 403 the lookup is made again without one: the release is public.
     #[cfg(target_os = "macos")]
-    fn fetch_signed(&self, version: &str) -> Result<Option<Vec<u8>>, CliError> {
+    fn signed_release(&self, version: &str) -> Result<Option<Value>, CliError> {
         let url = format!(
             "https://api.github.com/repos/{SIGNED_REPO}/releases/tags/{}",
             signed_tag(&self.binary, version)
@@ -267,8 +274,14 @@ impl Updater {
         let release: Value = resp
             .json()
             .map_err(|e| CliError::Other(format!("parsing GitHub release JSON: {e}")))?;
+        Ok(self.find_asset(&release).is_some().then_some(release))
+    }
+
+    /// The unchecked binary in `release`'s asset for this platform.
+    #[cfg(target_os = "macos")]
+    fn download_signed(&self, release: &Value) -> Result<Option<Vec<u8>>, CliError> {
         let Some(url) = self
-            .find_asset(&release)
+            .find_asset(release)
             .and_then(|asset| self.asset_target(asset, None))
         else {
             return Ok(None);
@@ -282,6 +295,27 @@ impl Updater {
         std::env::current_exe().is_ok_and(|exe| {
             pk_keyread::code::check_file(&exe, &self.binary, pk_keyread::CALLER_LEAF_SHA1).is_ok()
         })
+    }
+
+    /// For an up-to-date CLI: whether a release-signed build of this version
+    /// could replace the running one.
+    fn same_version_signed(&self, check: &UpdateCheck) -> SameVersion {
+        #[cfg(target_os = "macos")]
+        {
+            if check.available || self.running_release_signed() {
+                return SameVersion::NotApplicable;
+            }
+            match self.signed_release(&check.current) {
+                Ok(Some(_)) => SameVersion::Exists,
+                Ok(None) => SameVersion::Absent,
+                Err(e) => SameVersion::Unreachable(e.to_string()),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = check;
+            SameVersion::NotApplicable
+        }
     }
 
     /// The full standard `self-update` command: check, report, and (unless
@@ -311,7 +345,27 @@ impl Updater {
         note: Option<&str>,
     ) -> Result<(), CliError> {
         let json_mode = json_mode || args.json;
-        let check = self.check()?;
+        let mut check = self.check()?;
+        let same = self.same_version_signed(&check);
+        if same == SameVersion::Exists {
+            check.release_signed_available = Some(true);
+        }
+        let say = |line: String| {
+            if !quiet {
+                eprintln!("{line}");
+            }
+        };
+        let offer = format!(
+            "a release-signed build of {} exists: `{} self-update -y` puts it in place of this \
+             build, so its keychain reads stop asking",
+            check.current, self.binary
+        );
+        if let SameVersion::Unreachable(why) = &same {
+            say(format!(
+                "could not look up the release-signed build of {}: {why}",
+                check.current
+            ));
+        }
 
         if args.check {
             if json_mode {
@@ -321,80 +375,85 @@ impl Updater {
                     "update available: {} -> {} (run `{} self-update`)",
                     check.current, check.latest, self.binary
                 );
+            } else if same == SameVersion::Exists {
+                println!("up to date ({}); {offer}", check.current);
             } else {
                 println!("up to date ({})", check.current);
             }
             return Ok(());
         }
 
-        #[cfg(target_os = "macos")]
-        let running_signed = check.available || self.running_release_signed();
-        #[cfg(not(target_os = "macos"))]
-        let running_signed = true;
-        match plan(check.available, running_signed) {
-            Plan::UpToDate => {
-                if !quiet {
-                    eprintln!("already up to date ({})", check.current);
+        let planned = plan(check.available, same == SameVersion::Exists, args.yes);
+        match planned {
+            Plan::UpToDate | Plan::OfferSigned => {
+                say(format!("already up to date ({})", check.current));
+                if planned == Plan::OfferSigned {
+                    say(offer);
                 }
                 if json_mode {
                     output::json(&json!({ "updated": false, "version": check.current }));
                 }
                 return Ok(());
             }
-            Plan::Update => {}
             Plan::SignedOfCurrent => {
                 #[cfg(target_os = "macos")]
                 match self.signed_binary(&check.current)? {
                     Signed::Found(binary) => {
                         replace_self(&self.binary, &binary, false)?;
-                        if !quiet {
-                            eprintln!(
-                                "{}: replaced this build with the release-signed one of the \
-                                 same version",
-                                check.current
-                            );
-                        }
+                        say(format!(
+                            "{}: replaced this build with the release-signed one of the same version",
+                            check.current
+                        ));
                         if json_mode {
-                            output::json(&json!({ "updated": true, "version": check.current }));
+                            output::json(&json!({
+                                "updated": true,
+                                "version": check.current,
+                                "release_signed": true,
+                            }));
                         }
                         return Ok(());
                     }
-                    Signed::None | Signed::Unreachable(_) => {
-                        if !quiet {
-                            eprintln!("already up to date ({})", check.current);
-                        }
-                        if json_mode {
-                            output::json(&json!({ "updated": false, "version": check.current }));
-                        }
-                        return Ok(());
+                    Signed::None => {
+                        return Err(CliError::NotFound(format!(
+                            "the release-signed build of {} has no asset for {}",
+                            check.current, self.target
+                        )))
+                    }
+                    Signed::Unreachable(why) => {
+                        return Err(CliError::Upstream(format!(
+                            "fetching the release-signed build of {}: {why}",
+                            check.current
+                        )))
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
                 unreachable!("only macOS has release-signed builds");
             }
+            Plan::Update => {}
         }
-        if !quiet {
-            eprintln!("downloading {} for {}…", check.latest, self.target);
-        }
+
+        say(format!("downloading {} for {}…", check.latest, self.target));
         let source = self.install_from(&check)?;
-        if !quiet {
-            eprintln!("{}", installed_message(&check.latest, note));
-            if let (true, Source::Repository(why)) = (cfg!(target_os = "macos"), &source) {
-                let reason = match why {
-                    Some(why) => format!(
-                        "the release-signed build of v{} could not be fetched ({why})",
-                        check.latest
-                    ),
-                    None => format!("no release-signed build of v{} yet", check.latest),
-                };
-                eprintln!(
-                    "{reason}: installed the repository's own build, so macOS asks once for \
-                     each keychain item it reads"
-                );
-            }
+        say(installed_message(&check.latest, note));
+        if let (true, Source::Repository(why)) = (cfg!(target_os = "macos"), &source) {
+            let reason = match why {
+                Some(why) => format!(
+                    "the release-signed build of v{} could not be fetched ({why})",
+                    check.latest
+                ),
+                None => format!("no release-signed build of v{} yet", check.latest),
+            };
+            say(format!(
+                "{reason}: installed the repository's own build, so macOS asks once for each \
+                 keychain item it reads"
+            ));
         }
         if json_mode {
-            output::json(&json!({ "updated": true, "version": check.latest }));
+            output::json(&json!({
+                "updated": true,
+                "version": check.latest,
+                "release_signed": source == Source::ReleaseSigned,
+            }));
         }
         Ok(())
     }
@@ -538,11 +597,23 @@ enum Source {
 }
 
 /// The release-signed build of a version, as found.
-#[cfg(target_os = "macos")]
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum Signed {
     Found(Vec<u8>),
     None,
     /// The lookup or download failed: fall back, and say why.
+    Unreachable(String),
+}
+
+/// For an up-to-date CLI, the release-signed build of its own version.
+#[derive(Debug, PartialEq, Eq)]
+enum SameVersion {
+    /// Something newer exists, the running build is release-signed, or this
+    /// is not macOS.
+    NotApplicable,
+    Exists,
+    Absent,
     Unreachable(String),
 }
 
@@ -551,18 +622,44 @@ enum Signed {
 enum Plan {
     UpToDate,
     Update,
-    /// Nothing newer, and the running build is not release-signed: put the
-    /// release-signed build of the same version in its place, when there is
-    /// one, so its keychain reads stop asking.
+    /// Nothing newer, the running build is not release-signed, and a
+    /// release-signed build of its version exists: say so, and that `-y`
+    /// installs it. It may be a local build of the same version, so it is
+    /// never replaced without being asked.
+    OfferSigned,
+    /// As above, with `-y`: put the release-signed build in its place.
     SignedOfCurrent,
 }
 
-fn plan(available: bool, running_release_signed: bool) -> Plan {
-    match (available, running_release_signed) {
-        (true, _) => Plan::Update,
-        (false, true) => Plan::UpToDate,
-        (false, false) => Plan::SignedOfCurrent,
+fn plan(available: bool, same_version_signed: bool, yes: bool) -> Plan {
+    match (available, same_version_signed, yes) {
+        (true, _, _) => Plan::Update,
+        (false, false, _) => Plan::UpToDate,
+        (false, true, false) => Plan::OfferSigned,
+        (false, true, true) => Plan::SignedOfCurrent,
     }
+}
+
+/// The release-signed build as found: a fetch that failed falls back
+/// (`Unreachable`), a build that fails `check` is an error.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn signed_outcome(
+    fetched: Result<Option<Vec<u8>>, String>,
+    check: impl FnOnce(&[u8]) -> Result<(), String>,
+    version: &str,
+) -> Result<Signed, CliError> {
+    let binary = match fetched {
+        Ok(Some(binary)) => binary,
+        Ok(None) => return Ok(Signed::None),
+        Err(why) => return Ok(Signed::Unreachable(why)),
+    };
+    check(&binary).map_err(|why| {
+        CliError::Other(format!(
+            "the release-signed build of v{version} failed its signature check ({why}); \
+             nothing was installed"
+        ))
+    })?;
+    Ok(Signed::Found(binary))
 }
 
 /// The cli-common repository whose releases hold the release-signed builds.
@@ -705,11 +802,47 @@ mod tests {
     }
 
     #[test]
-    fn a_current_build_that_is_not_release_signed_is_replaced_by_one() {
-        assert_eq!(plan(true, false), Plan::Update);
-        assert_eq!(plan(true, true), Plan::Update);
-        assert_eq!(plan(false, true), Plan::UpToDate);
-        assert_eq!(plan(false, false), Plan::SignedOfCurrent);
+    fn a_same_version_signed_build_replaces_this_one_only_when_asked() {
+        assert_eq!(plan(true, false, false), Plan::Update);
+        assert_eq!(plan(true, true, true), Plan::Update);
+        assert_eq!(plan(false, false, true), Plan::UpToDate);
+        assert_eq!(plan(false, true, false), Plan::OfferSigned);
+        assert_eq!(plan(false, true, true), Plan::SignedOfCurrent);
+    }
+
+    #[test]
+    fn a_failed_fetch_falls_back_and_a_failed_check_is_an_error() {
+        let pass = |_: &[u8]| Ok(());
+        assert!(matches!(
+            signed_outcome(Err("HTTP 502".into()), pass, "1.0.0"),
+            Ok(Signed::Unreachable(why)) if why == "HTTP 502"
+        ));
+        assert!(matches!(
+            signed_outcome(Ok(None), pass, "1.0.0"),
+            Ok(Signed::None)
+        ));
+        assert!(matches!(
+            signed_outcome(Ok(Some(b"bin".to_vec())), pass, "1.0.0"),
+            Ok(Signed::Found(b)) if b == b"bin"
+        ));
+        let fail = |_: &[u8]| Err("signed ad hoc".to_string());
+        let err = signed_outcome(Ok(Some(b"bin".to_vec())), fail, "1.0.0").unwrap_err();
+        assert!(err.to_string().contains("nothing was installed"), "{err}");
+    }
+
+    #[test]
+    fn the_check_dto_carries_a_same_version_signed_build_only_when_known() {
+        let mut check = UpdateCheck {
+            current: "1.0.0".into(),
+            latest: "1.0.0".into(),
+            available: false,
+            release_url: None,
+            release_signed_available: None,
+            release: Value::Null,
+        };
+        assert!(check.to_json().get("release_signed_available").is_none());
+        check.release_signed_available = Some(true);
+        assert_eq!(check.to_json()["release_signed_available"], json!(true));
     }
 
     #[test]
@@ -734,6 +867,7 @@ mod tests {
             latest: "0.2.0".into(),
             available: true,
             release_url: Some("https://example.invalid/rel".into()),
+            release_signed_available: None,
             release: Value::Null,
         };
         let v = check.to_json();

@@ -2,15 +2,17 @@
 #
 # Install pk-keyread, the helper that holds the Keychain grant for every
 # family CLI's vault key (docs/keyread.md), from the release-signed build of
-# a cli-common tag:
+# a helper version (crates/pk-keyread's, released on the cli-common tag
+# `pk-keyread-v<version>`):
 #
-#   scripts/install-keyread.sh v0.41.0
+#   scripts/install-keyread.sh v1.0.0
 #
-# It downloads `signed-pk-keyread-<tag>` (sign.yml's), checks the archive's
+# It downloads `signed-pk-keyread-v<version>` (sign.yml's), checks the archive's
 # sha256, the pk-cli-release signature with the hardened runtime, and that
 # it is no test build, and puts it at ~/.local/libexec/pk-keyread. Nothing is
 # signed here. A new helper build is a new cdhash: each vault then asks once
-# more, so reinstall only when the CHANGELOG says pk-keyread changed. It
+# more, so install a new version only when the CHANGELOG says pk-keyread
+# changed; cli-common's own releases never change the helper. It
 # reads no keychain item.
 set -euo pipefail
 
@@ -24,7 +26,7 @@ fail() {
 }
 [[ "$(uname)" == "Darwin" ]] || fail "macOS only"
 if [[ $# -ne 1 || ! "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "usage: install-keyread.sh <tag, such as v0.41.0>" >&2
+  echo "usage: install-keyread.sh <helper version, such as v1.0.0>" >&2
   exit 2
 fi
 TAG="$1"
@@ -56,7 +58,7 @@ BIN="$TMP/x/pk-keyread"
 codesign --verify --strict --all-architectures -R="$REQ" "$BIN" ||
   fail "the helper is not signed by pk-cli-release ($LEAF)"
 codesign -dv "$BIN" 2>&1 | grep -q 'flags=.*runtime' || fail "the helper lacks the hardened runtime"
-if "$BIN" --version | grep -q "test-keychain"; then fail "refusing a test-keychain build"; fi
+if grep -q "pk-keyread-test-keychain-build" "$BIN"; then fail "refusing a test-keychain build"; fi
 
 NEW=$(codesign -dvvv "$BIN" 2>&1 | sed -n 's/^CDHash=//p')
 if [[ -x "$DEST" ]]; then
