@@ -76,7 +76,7 @@ consider() {
       echo "refused $repo $tag: no $bin-$arch-apple-darwin.tar.gz.sha256 yet" >&2
       return 1
     fi
-    if [[ "$(gh api "repos/$repo/attestations/sha256:$digest" --jq '.attestations | length' 2>/dev/null || echo 0)" == "0" ]]; then
+    if ! has_attestation "$repo" "$digest"; then
       echo "refused $repo $tag: its $arch archive has no attestation (add actions/attest-build-provenance to $(signer_workflow "$repo"))" >&2
       return 1
     fi

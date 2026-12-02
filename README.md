@@ -148,8 +148,10 @@ stopped 41234
   `$HOME/Dev/cli-common`. Run the launched app against throwaway data (an
   isolated `HOME`), never the owner's.
 
-`make scripts-check` lints the scripts and runs `scripts/test/self-view.test.sh`,
-which stubs the window list and so needs no display.
+`make scripts-check` lints the scripts and runs the script tests:
+`scripts/test/self-view.test.sh`, which stubs the window list and so needs no display,
+and `scripts/test/sign-report.test.sh` and `scripts/test/sign-checks.test.sh`, which
+need no network (the second stubs `gh`).
 
 ## Claude on the web and mobile: deploy your own connector
 

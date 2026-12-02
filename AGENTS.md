@@ -139,7 +139,7 @@ README.md, "Self-view for family desktop apps". Its macOS effects live in
   `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`
   once), `wasm-host-check`: the demo module run under the reference
   JavaScript host in Node 22.18 or later, and `scripts-check`: shellcheck
-  plus the self-view tests; the
+  plus the script tests (self-view, sign-report, sign-checks); the
   `Makefile` defines them and CI runs the same targets) and
   `cargo deny check` must be clean before committing.
 - **`pk-cli-mcp`'s default features stay WebAssembly-clean**: no Tokio,

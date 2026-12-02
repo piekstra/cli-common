@@ -107,11 +107,11 @@ for archive in "${archives[@]}"; do
   bins=()
   while IFS= read -r -d '' f; do bins+=("$f"); done < <(find "$dir" -type f -name "$BIN" -print0)
   ((${#bins[@]} == 1)) || fail "$name holds ${#bins[@]} files named $BIN"
-  file "${bins[0]}" | grep -q 'Mach-O' || fail "$BIN in $name is not Mach-O"
+  file "${bins[0]}" | grep 'Mach-O' >/dev/null || fail "$BIN in $name is not Mach-O"
   codesign --force --keychain "$KC" --sign "$LEAF" --options runtime --identifier "$BIN" \
     --timestamp=none "${bins[0]}"
   codesign --verify --strict --all-architectures -R="$REQ" "${bins[0]}"
-  codesign -dv "${bins[0]}" 2>&1 | grep -q 'flags=.*runtime' || fail "$name: no hardened runtime"
+  codesign -dv "${bins[0]}" 2>&1 | grep 'flags=.*runtime' >/dev/null || fail "$name: no hardened runtime"
   echo "sign-release: $name: $(codesign -dvvv "${bins[0]}" 2>&1 | grep '^CDHash=')"
   (cd "$dir" && tar -czf "$WORK/out/$name" .)
   (cd "$WORK/out" && shasum -a 256 "$name" >"$name.sha256")
