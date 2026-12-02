@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.41.0 — unreleased
+## v0.41.0 — 2026-12-02
 
 - `pk-keyread` (new, its own version 1.0.0): the one program holding the Keychain grant for every
   family CLI's vault key, so each release of a CLI reads its key with no dialog. A CLI spawns it at
