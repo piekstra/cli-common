@@ -6,8 +6,9 @@
 //! session so a later `--code` can finish it, and either prompt for the code
 //! or tell the caller how to resume. [`OtpLogin`] is that loop once, plus one
 //! step the copies leave to an agent: reading the code out of the mailbox
-//! ([`GroMailbox`]), so an email-code login finishes unattended. Without a
-//! mailbox the flow serves a text-message code the same way.
+//! ([`GroMailbox`] for Gmail, [`ZmailMailbox`] for Zoho Mail), so an
+//! email-code login finishes unattended. Without a mailbox the flow serves a
+//! text-message code the same way.
 //!
 //! ```no_run
 //! # use pk_cli_core::CliError;
@@ -80,7 +81,7 @@ use std::time::Duration;
 use pk_cli_core::CliError;
 
 pub use code::{extract_code, CodeArgs, CodeShape, OtpCode};
-pub use mailbox::{GroMailbox, MailQuery, Mailbox};
+pub use mailbox::{GroMailbox, MailQuery, Mailbox, ZmailMailbox};
 pub use park::{
     check_slot_contract, KeychainSlot, MemorySlot, ParkedLogin, ParkingSlot, DEFAULT_MAX_AGE_SECS,
     DEFAULT_MAX_REJECTED,
