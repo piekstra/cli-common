@@ -93,7 +93,7 @@ wasm-host-check:
 	PK_WASM_DEMO="$(WASM_DEMO)" node --test crates/pk-cli-mcp/js/pk-host.test.ts
 
 # The shell scripts: shellcheck (skipped with a note where it is not
-# installed), the sign-report tests, and the self-view tests, which stub the window list and so run
+# installed), the sign-report and sign-checks tests, and the self-view tests, which stub the window list and so run
 # without a display.
 scripts-check:
 	@if command -v shellcheck >/dev/null 2>&1; then \
@@ -101,6 +101,7 @@ scripts-check:
 	else echo "shellcheck not installed; skipping the lint half of scripts-check"; fi
 	bash scripts/test/self-view.test.sh
 	bash scripts/test/sign-report.test.sh
+	bash scripts/test/sign-checks.test.sh
 
 # The deploy-your-own connector (connector/), CI's `connector` job. Not part
 # of `verify`: it needs npm and fetches the pinned modules from their

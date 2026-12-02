@@ -70,8 +70,11 @@ verified_tag_commit() {
     return 1
   fi
   commit=$(git -C "$dir" rev-parse "refs/tags/$tag^{commit}")
-  branch=$(gh api "repos/$repo" --jq .default_branch)
-  status=$(gh api "repos/$repo/compare/$commit...$branch" --jq .status 2>/dev/null || true)
+  if ! branch=$(gh_get "repos/$repo" --jq .default_branch); then
+    echo "refused $repo $tag: its default branch cannot be read" >&2
+    return 1
+  fi
+  status=$(gh_get "repos/$repo/compare/$commit...$branch" --jq .status) || status=""
   if [[ "$status" != "ahead" && "$status" != "identical" ]]; then
     echo "refused $repo $tag: its commit $commit is not on $branch" >&2
     return 1
@@ -93,13 +96,32 @@ attested() {
   fi
 }
 
+# `gh api` that prints its answer only on success. On an HTTP error gh
+# prints the error body on stdout and exits nonzero; that body must never be
+# read as an answer.
+gh_get() {
+  local out
+  out=$(gh api "$@" 2>/dev/null) || return 1
+  printf '%s\n' "$out"
+}
+
+# Whether the archive with sha256 `digest` has at least one attestation in
+# `repo`. A failed lookup, a 404 included, is no attestation.
+has_attestation() {
+  local count
+  count=$(gh_get "repos/$1/attestations/sha256:$2" --jq '.attestations | length') || return 1
+  [[ "$count" =~ ^[1-9][0-9]*$ ]]
+}
+
 # Whether `bin` is a binary that `repo` declares at `commit`: a [[bin]] name
 # or a package name in its root Cargo.toml or a workspace member's, so a
 # release of one repository can never be signed as another's CLI.
 declares_bin() {
   local repo=$1 commit=$2 bin=$3 root=$4 manifests member
   manifest_at() {
-    gh api "repos/$repo/contents/$1?ref=$commit" --jq .content 2>/dev/null | base64 --decode
+    local content
+    content=$(gh_get "repos/$repo/contents/$1?ref=$commit" --jq .content) || return 1
+    printf '%s' "$content" | base64 --decode
   }
   if ! manifests=$(manifest_at Cargo.toml); then
     echo "refused $repo: no Cargo.toml at $commit" >&2
