@@ -1,0 +1,85 @@
+name: sign
+
+# Signs family CLIs' macOS release builds with the pk-cli-release
+# certificate and publishes them as cli-common releases
+# `signed-<bin>-v<version>`, which self-update installs (docs/keyread.md).
+# The certificate's key is a secret of the `release-signing` environment,
+# which only `main` may use: a dispatch from another branch gets no key.
+#
+# Hourly, it signs the latest release of every repository in
+# signing/family-clis, and cli-common's latest `pk-keyread-v*` (the helper),
+# that has no signed build yet and passes scripts/lib/sign-checks.sh. A
+# dispatch names one release, and fails when it is refused.
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "owner/repo of the release, such as own-your-health/medrec-cli; empty for every family release"
+        required: false
+        default: ""
+      tag:
+        description: "its tag, such as v0.9.19 (pk-keyread-v1.0.0 for cli-common)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sign
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      work: ${{ steps.plan.outputs.work }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ inputs.repo }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          status=0
+          work=$(scripts/sign-plan.sh 2>"$RUNNER_TEMP/plan.log") || status=$?
+          cat "$RUNNER_TEMP/plan.log" >&2
+          scripts/sign-report.sh "$RUNNER_TEMP/plan.log"
+          if [[ $status != 0 ]]; then exit "$status"; fi
+          echo "$work"
+          echo "work=$work" >> "$GITHUB_OUTPUT"
+
+  sign:
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.work != '[]'
+    # codesign is Apple's; a standard macOS runner bills nothing on a
+    # public repository, and the key never reaches a machine of the owner's.
+    runs-on: macos-latest
+    environment: release-signing
+    permissions:
+      contents: write
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.work) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sign and publish
+        env:
+          REPO: ${{ matrix.repo }}
+          TAG: ${{ matrix.tag }}
+          BIN: ${{ matrix.bin }}
+          P12: ${{ secrets.RELEASE_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.RELEASE_SIGNING_P12_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/sign-release.sh

@@ -1,0 +1,17 @@
+# The paths that decide what the pk-cli-release certificate signs, and what
+# the helper and self-update accept (docs/keyread.md, "Changing
+# cli-common's main").
+/.github/workflows/sign.yml             @piekstra
+/.github/workflows/keyread-release.yml  @piekstra
+/.github/CODEOWNERS                     @piekstra
+/scripts/sign-*.sh                      @piekstra
+/scripts/install-keyread.sh             @piekstra
+/scripts/lib/sign-checks.sh             @piekstra
+/scripts/lib/cargo_bins.py              @piekstra
+/signing/                               @piekstra
+/crates/pk-keyread/                     @piekstra
+/crates/pk-cli-selfupdate/              @piekstra
+/crates/pk-cli-auth/src/keyread.rs      @piekstra
+# The helper's dependencies and any [patch] or source override.
+/Cargo.toml                             @piekstra
+/Cargo.lock                             @piekstra

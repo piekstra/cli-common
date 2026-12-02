@@ -20,16 +20,18 @@ jobs:
     name: fmt / clippy / test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
           # pk-cli-mcp's core must build for WebAssembly (make wasm-check).
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # wasm-host-check runs the ABI's reference host, TypeScript that Node
       # 22.18+ runs without a build step.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - name: Install Linux keyring build deps
@@ -55,12 +57,14 @@ jobs:
     name: connector (typecheck, tests, local e2e)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Linux keyring build deps
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -68,10 +72,10 @@ jobs:
       - run: make connector-check
 
   # The platform-specific slivers are the apple-native keyring backend in
-  # pk-cli-secrets and the codesign re-sign step in pk-cli-selfupdate
-  # (`#[cfg(target_os = "macos")]`), so macOS builds the workspace and runs
-  # those two crates' tests — not a second copy of the whole gate (macOS
-  # minutes bill at ~10x). Add a crate here when it grows a macOS-only path.
+  # pk-cli-secrets, the codesign re-sign step in pk-cli-selfupdate, and
+  # pk-keyread with its client in pk-cli-auth (`#[cfg(target_os = "macos")]`),
+  # so macOS builds the workspace and runs those crates' tests — not a second
+  # copy of the whole gate (macOS minutes bill at ~10x). Add a crate here when it grows a macOS-only path.
   # The self-view Swift helpers are the scripts' macOS sliver: the Linux
   # tests stub them, so this job type-checks each one and holds the window
   # lister to the line format the stub imitates.
@@ -79,11 +83,16 @@ jobs:
     name: macos smoke (apple-native keyring, codesign)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --workspace --all-targets
-      - run: cargo test -p pk-cli-secrets -p pk-cli-selfupdate
+      - run: cargo test -p pk-cli-secrets -p pk-cli-selfupdate -p pk-cli-auth
+      # pk-keyread's helper against a temporary keychain and throwaway
+      # signing certificates (docs/keyread.md).
+      - run: make keyread-check
       # shell: bash adds pipefail, so the lister's own failure fails the step.
       - name: self-view Swift helpers
         shell: bash
@@ -100,11 +109,12 @@ jobs:
       pull-requests: write
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Plain cargo-audit, not rustsec/audit-check: the action publishes its
       # findings as a check run, and once cargo-audit reports unmaintained
       # warnings it fails updating that run ("Not Found"). This fails on any
@@ -114,10 +124,10 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit
       - name: cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
       - name: gitleaks
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

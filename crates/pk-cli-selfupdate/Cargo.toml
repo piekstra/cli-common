@@ -17,3 +17,8 @@ reqwest = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
 self-replace = { workspace = true }
+
+# macOS: the release-signed build (cli-common's sign.yml) is checked against
+# the certificate pk-keyread pins before it is installed.
+[target.'cfg(target_os = "macos")'.dependencies]
+pk-keyread = { workspace = true }

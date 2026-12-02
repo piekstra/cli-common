@@ -1,5 +1,50 @@
 # Changelog
 
+## v0.41.0 — unreleased
+
+- `pk-keyread` (new, its own version 1.0.0): the one program holding the Keychain grant for every
+  family CLI's vault key, so each release of a CLI reads its key with no dialog. A CLI spawns it at
+  `~/.local/libexec/pk-keyread` suspended and checks it before it runs; the two then exchange Mach
+  messages, each checked on the audit token its sender had when it sent it. The helper answers only
+  its parent's request, signed by the `pk-cli-release` leaf certificate with the hardened runtime and a
+  family CLI's identifier, with only `piekstra.<identifier>` / `vault-key`, on a reply port only that
+  CLI holds. It refuses ad hoc, unsigned, `pk-cli-codesign` and other certificates, no hardened
+  runtime, and a request sent by an image that has since exec'd. It is released on its own tag,
+  `pk-keyread-v1.0.0`, with a pinned toolchain, never on cli-common's `v*` tags: a new helper build
+  costs one dialog per vault, so it is rebuilt and reinstalled only when this file says it changed.
+  Install it with `scripts/install-keyread.sh v1.0.0`.
+  `docs/keyread.md` has the threat model.
+- Release signing: the `pk-cli-release` certificate (`signing/pk-cli-release.pem`), whose key is only a
+  secret of the `release-signing` environment, which only `main` may use. `sign.yml` runs hourly and
+  on dispatch. It signs the macOS builds of the latest release of each repository in
+  `signing/family-clis`, and the helper's, and publishes them as the cli-common release
+  `signed-<bin>-v<version>`. It signs only when the tag is annotated and signed by a key in
+  `signing/allowed_signers`, its commit is on the default branch, the binary is the one the list
+  names and the repository's Cargo manifests declare, and both macOS archives have a `.sha256` and an
+  attestation from the repository's own `release.yml` (`actions/attest-build-provenance`). A plain
+  release gets no signed build: tag it with `git tag -s`. `keyread-release.yml` builds the helper on
+  each `pk-keyread-v*` tag.
+- `pk-cli-auth`: `Vault::for_binary` reads the key through `pk-keyread` first (`keyread::ViaHelper`)
+  when the store is the CLI's own service and the binary is signed as the CLI. It checks the helper
+  before it runs and every message from it. A read asks the helper without a dialog, then this
+  build without one, and only then the helper with one (the CLI's one-time migration); a declined
+  dialog is final. It falls back to the direct read for anything but a key. A
+  `<PREFIX>_KEYCHAIN_SERVICE` override, an ad hoc test build, a local build or a missing helper reads
+  as before. Writes and deletes stay direct.
+- `pk-cli-selfupdate`: on macOS, installs the release-signed build `signed-<bin>-v<version>` when there
+  is one, after checking it against the requirement the helper pins, and never re-signs it. With none,
+  or when it cannot be fetched, it installs the repository's own build, re-signed as before, and says
+  why and that macOS will ask. An up-to-date build that is not release-signed is told when a
+  release-signed build of its version exists (`release_signed_available` in `self-update/v1`, true or
+  false; `release_signed_lookup: "failed"` when it could not be looked up). On a terminal
+  `self-update` asks before replacing it; `-y` replaces it without asking; otherwise it is only
+  offered. `--json` adds `release_signed` to an install's result.
+- `sign.yml`: every refusal is a warning annotation and a line in the run's summary.
+- `pk-cli-auth`: `auth key` says what `pk-keyread` did with the read: `helper` in `auth-key/v1` from a
+  closed set (`answered`, `not_installed`, `refused`, `unavailable`, `not_granted`, `declined`,
+  `absent`, `failed`), the reason in `helper_detail` and a `pk-keyread:` line in text.
+- CI: every action pinned to a commit, and checkouts without persisted credentials.
+
 ## v0.40.0 — 2026-11-29
 
 - `pk-cli-browser`: `Launch::sign_in_without_port(SignInWait)`, for a provider whose bot check refuses a

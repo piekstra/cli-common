@@ -3,9 +3,9 @@
 
 CARGO ?= cargo
 
-.PHONY: verify fmt fmt-check lint test test-util-check mcp-check drive-check wasm-check wasm-host-check scripts-check connector-check
+.PHONY: verify fmt fmt-check lint test keyread-check test-util-check mcp-check drive-check wasm-check wasm-host-check scripts-check connector-check
 
-verify: fmt-check lint test test-util-check mcp-check drive-check wasm-check wasm-host-check scripts-check
+verify: fmt-check lint test keyread-check test-util-check mcp-check drive-check wasm-check wasm-host-check scripts-check
 
 fmt:
 	$(CARGO) fmt --all
@@ -18,6 +18,22 @@ lint:
 
 test:
 	$(CARGO) test --workspace
+
+# pk-keyread's contract on synthetic items in a temporary keychain
+# (docs/keyread.md). The `test-keychain` build it needs is never the one
+# installed, so the workspace runs above leave it off. macOS only: elsewhere
+# the test file is empty.
+#
+# The test-keychain marker must be in a test build and in no other, or the
+# release workflow's and install script's guard against one means nothing.
+KEYREAD_BIN = $${CARGO_TARGET_DIR:-target}/debug/pk-keyread
+keyread-check:
+	$(CARGO) clippy -p pk-keyread --all-targets --features test-keychain -- -D warnings
+	$(CARGO) build -p pk-keyread
+	! grep -q pk-keyread-test-keychain-build "$(KEYREAD_BIN)"
+	$(CARGO) build -p pk-keyread --features test-keychain
+	grep -q pk-keyread-test-keychain-build "$(KEYREAD_BIN)"
+	$(CARGO) test -p pk-keyread --features test-keychain
 
 # pk-cli-browser's `test-util` feature, the constructors a CLI's tests build
 # a capture's results with, checked both ways on the crate alone. The
@@ -77,13 +93,14 @@ wasm-host-check:
 	PK_WASM_DEMO="$(WASM_DEMO)" node --test crates/pk-cli-mcp/js/pk-host.test.ts
 
 # The shell scripts: shellcheck (skipped with a note where it is not
-# installed) and the self-view tests, which stub the window list and so run
+# installed), the sign-report tests, and the self-view tests, which stub the window list and so run
 # without a display.
 scripts-check:
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck scripts/*.sh scripts/test/*.sh; \
+		shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/test/*.sh; \
 	else echo "shellcheck not installed; skipping the lint half of scripts-check"; fi
 	bash scripts/test/self-view.test.sh
+	bash scripts/test/sign-report.test.sh
 
 # The deploy-your-own connector (connector/), CI's `connector` job. Not part
 # of `verify`: it needs npm and fetches the pinned modules from their

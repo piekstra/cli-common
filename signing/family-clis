@@ -1,0 +1,35 @@
+# The family CLIs whose macOS release builds sign.yml signs: `owner/repo bin`,
+# one per line. A release is signed only for the binary named here, and only
+# when scripts/lib/sign-checks.sh passes (docs/keyread.md). sign-plan.sh logs
+# a public `*-cli` repository with macOS builds that is missing here.
+# Not here: piekstra/pw2op-cli, whose archives carry the version in their
+# names (`pw2op-v<version>-<target>.tar.gz`), not `<bin>-<target>.tar.gz`.
+own-your-health/artemis-cli artemis
+own-your-health/athena-cli athena
+own-your-health/cerner-cli cerner
+own-your-health/cordblood-cli cordblood
+own-your-health/ecw-cli ecw
+own-your-health/embryooptions-cli embryooptions
+own-your-health/fertemr-cli fertemr
+own-your-health/flywire-cli flywire
+own-your-health/icanotes-cli icanotes
+own-your-health/kaiser-cli kp
+own-your-health/kampay-cli kampay
+own-your-health/labcorp-cli labcorp
+own-your-health/medrec-cli medrec
+own-your-health/modmed-cli modmed
+own-your-health/mycareplan-cli mycareplan
+own-your-health/mychart-cli mychart
+own-your-health/oneblood-cli oneblood
+own-your-health/salve-cli salve
+own-your-health/uhc-cli uhc
+own-your-health/walgreens-cli walgreens
+piekstra/discord-cli discord
+piekstra/drive-cli gdrv
+piekstra/gconsole-cli gconsole
+piekstra/google-home-cli ghome
+piekstra/govee-cli govee
+piekstra/my-q-cli myq
+piekstra/noaa-weather-cli wx
+piekstra/target-cli tgt
+piekstra/tplink-cloud-cli tplc

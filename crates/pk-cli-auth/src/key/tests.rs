@@ -577,3 +577,45 @@ fn a_lost_key_fails_a_load_as_it_fails_a_read() {
     assert_eq!(load.code(), read.code());
     assert_eq!(load.remedy(), read.remedy());
 }
+
+#[test]
+fn what_the_helper_did_is_a_word_a_driver_can_match_and_a_detail_for_a_person() {
+    use crate::keyread::{HelperAnswer, HelperReport};
+    struct Refused(MemoryKeys);
+    impl KeyStore for Refused {
+        fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
+            self.0.get(account)
+        }
+        fn set(&self, account: &str, value: &Secret) -> Result<(), CliError> {
+            self.0.set(account, value)
+        }
+        fn delete(&self, account: &str) -> Result<bool, CliError> {
+            self.0.delete(account)
+        }
+        fn helper(&self) -> Option<HelperReport> {
+            Some(HelperReport {
+                answer: HelperAnswer::Refused,
+                detail: "refused this build".into(),
+            })
+        }
+    }
+    let keys = Arc::new(Refused(MemoryKeys::new()));
+    keys.set(KEY_ACCOUNT, &Secret::new(key_item())).unwrap();
+    let read = TempDir::new()
+        .vault(keys)
+        .check_key(&KeyArgs::default())
+        .unwrap();
+    let json = read.to_json();
+    assert_eq!(json["helper"], "refused");
+    assert_eq!(json["helper_detail"], "refused this build");
+    assert!(read.text().contains("pk-keyread:    refused this build"));
+
+    let plain = Arc::new(PlainKeys(MemoryKeys::new()));
+    plain.set(KEY_ACCOUNT, &Secret::new(key_item())).unwrap();
+    let json = TempDir::new()
+        .vault(plain)
+        .check_key(&KeyArgs::default())
+        .unwrap()
+        .to_json();
+    assert!(json.get("helper").is_none() && json.get("helper_detail").is_none());
+}

@@ -7,7 +7,9 @@
 //! after an upgrade waits on a dialog nobody answers. A [`Vault`] keeps one
 //! item, [`KEY_ACCOUNT`], holding a random 256-bit key, and every secret in
 //! its own file encrypted with that key (XChaCha20-Poly1305), so a new binary
-//! asks once, whatever the number of secrets.
+//! asks once, whatever the number of secrets. A release-signed build asks not
+//! at all: [`Vault::for_binary`] reads the key through `pk-keyread`, which
+//! holds the grant for every vault ([`crate::keyread`]).
 //!
 //! - **Where.** `~/.config/<bin>/vault/` ([`Vault::for_binary`]), anchored
 //!   to the home directory alone, as [`RefreshLock`](crate::refresh_lock)
@@ -142,6 +144,12 @@ pub trait KeyStore: Send + Sync {
     fn keychain_service(&self) -> Option<&str> {
         None
     }
+
+    /// What `pk-keyread` said to the last read of the vault key through it,
+    /// for `auth key` to report; `None` when no read went to it.
+    fn helper(&self) -> Option<crate::keyread::HelperReport> {
+        None
+    }
 }
 
 impl KeyStore for CredentialStore {
@@ -250,6 +258,10 @@ impl<K: KeyStore + ?Sized> KeyStore for std::sync::Arc<K> {
 
     fn keychain_service(&self) -> Option<&str> {
         (**self).keychain_service()
+    }
+
+    fn helper(&self) -> Option<crate::keyread::HelperReport> {
+        (**self).helper()
     }
 }
 
@@ -474,8 +486,19 @@ impl fmt::Debug for Vault {
 impl Vault {
     /// The CLI's vault: its key in [`keychain_for`]`(bin)` at
     /// [`KEY_ACCOUNT`], its entries in `~/.config/<bin>/vault/`.
+    ///
+    /// When the store is the CLI's own service and the running binary is
+    /// signed as `bin`, the key is read through the `pk-keyread` helper
+    /// first ([`crate::keyread`]), so a release-signed build reads it
+    /// without a dialog. A test's `<PREFIX>_KEYCHAIN_SERVICE` never reaches it.
     pub fn for_binary(bin: &str) -> Result<Self, CliError> {
-        Ok(Self::new(keychain_for(bin), default_dir(bin)?))
+        let keys = keychain_for(bin);
+        let dir = default_dir(bin)?;
+        Ok(if crate::keyread::applies(bin, keys.service()) {
+            Self::new(crate::keyread::ViaHelper::new(keys), dir)
+        } else {
+            Self::new(keys, dir)
+        })
     }
 
     /// A vault with its key in `keys` and its entries in `dir`: a CLI's

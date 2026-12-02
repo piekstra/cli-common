@@ -1,0 +1,3 @@
+# Who may sign a release tag that sign.yml signs builds of (docs/keyread.md):
+# `git verify-tag` with gpg.ssh.allowedSignersFile pointing here.
+piekstra@users.noreply.github.com namespaces="git" ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDE9S0oNLQHXTZvJ34rbAU5BaMs9d5SzNQNJoEKRgIW3GF3dw04Gl0PnvxUJIHyFOWydJxGQJbcyKS1CT858Sgbcy2VTz+0fpOzUVwsl12Y9/Azqa2OzRJ/AIN2URbj8Pmy0XPjyz0hEUKCuO0LraUjKIsCemzP54PWq/v/zHrS2UoVi+mqP5DaV2R3zITYwGITbtNe/55/O2y1lzx4U1hWKBnkOK/FZOA31R8EAsULRbR3VY4+wuQyNQOlWzTO34dfAjgNZiH88bHHWNSQgoi/TJ5fFaq0Ge9Pyq97LOPRjWeVgVA4UGCVzRcA2cY5A60W5XtKyCenyd0EpUjKrhDons+YfyoRLRdsAKbKAmFqlERr1i33IKHRF0QGK0s12an/b0ANJQMS1Wx3gEMKI/E5ezmjVzGr2SvuSjW5+R3G6QadUXzVNlFLAuhfhTQIHa+6N1MgIWpcZD/xL5yKDWIJ8wGzftwLAoQogYVREQ2wRyNyIlpoqMFi18v3PEMZ5M0=

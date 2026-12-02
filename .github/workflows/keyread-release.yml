@@ -1,0 +1,110 @@
+name: keyread-release
+
+# The pk-keyread helper's macOS builds, attached to the cli-common release of
+# each `pk-keyread-v<version>` tag, with a build attestation. The helper has
+# its own tag, not cli-common's `v*`: a new build is a new cdhash and costs a
+# dialog per vault, so it is released only when crates/pk-keyread changes,
+# with a pinned toolchain. They are unsigned here; sign.yml signs them with
+# the pk-cli-release certificate as `signed-pk-keyread-v<version>`, which
+# scripts/install-keyread.sh installs, once the tag is signed by the owner
+# and the attestation checks out. No secret is used.
+
+on:
+  push:
+    tags: ["pk-keyread-v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keyread-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # pk-keyread links Security.framework, so it builds on a Mac; a standard
+    # macOS runner bills nothing on a public repository, and this runs per tag.
+    runs-on: macos-latest
+    permissions:
+      contents: read
+      # The attestation sign.yml requires before it signs these builds.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pinned toolchain
+        # Pinned so that an unchanged helper builds the same; change it only
+        # with a helper release.
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal \
+            --target aarch64-apple-darwin,x86_64-apple-darwin
+          rustup default 1.100.1
+      - name: Build
+        run: |
+          want="pk-keyread-v$(cargo metadata --no-deps --format-version 1 --locked |
+            jq -r '.packages[] | select(.name == "pk-keyread") | .version')"
+          if [ "$GITHUB_REF_NAME" != "$want" ]; then
+            echo "the tag $GITHUB_REF_NAME is not the crate's version ($want)" >&2; exit 1
+          fi
+          # What the helper was built from, kept on the run.
+          {
+            echo "### pk-keyread's dependencies"
+            echo '```'
+            cargo tree -p pk-keyread --locked -e normal --target all
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          mkdir dist
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p pk-keyread --target "$t"
+            # A marker only a test-keychain build contains (a cfg'd constant);
+            # not run, so the x86_64 build needs no Rosetta.
+            if grep -q "pk-keyread-test-keychain-build" "target/$t/release/pk-keyread"; then
+              echo "a test-keychain build" >&2; exit 1
+            fi
+            tar -czf "dist/pk-keyread-$t.tar.gz" -C "target/$t/release" pk-keyread
+            (cd dist && shasum -a 256 "pk-keyread-$t.tar.gz" > "pk-keyread-$t.tar.gz.sha256")
+          done
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: dist/*.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(find dist -type f | wc -l)" -eq 4
+          tag=$GITHUB_REF_NAME
+          repo=$GITHUB_REPOSITORY
+          # A re-run finds the release this job made: a draft is completed,
+          # a published one left alone.
+          if draft=$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" = false ]; then
+              echo "$tag is published; nothing to do"
+              exit 0
+            fi
+          else
+            gh release create "$tag" --repo "$repo" --draft --title "$tag" \
+              --notes "pk-keyread ${tag#pk-keyread-}; see CHANGELOG.md. The builds here are unsigned; install the signed-pk-keyread-${tag#pk-keyread-} release with scripts/install-keyread.sh ${tag#pk-keyread-}." \
+              --verify-tag
+          fi
+          gh release upload "$tag" --repo "$repo" --clobber dist/*
+          test "$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets | length')" -eq 4
+          # cli-common's latest release is its library's, never the helper's.
+          gh release edit "$tag" --repo "$repo" --draft=false --latest=false
