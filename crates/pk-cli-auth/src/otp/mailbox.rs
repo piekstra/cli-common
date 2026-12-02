@@ -518,7 +518,7 @@ mod tests {
             env: &[(String, String)],
             _t: Duration,
         ) -> Result<String, CliError> {
-            assert!(program == "gro" || program == "zmail", "{program}");
+            assert!(matches!(program, "gro" | "zmail"));
             self.calls.borrow_mut().push(args.to_vec());
             self.envs.borrow_mut().push(env.to_vec());
             self.outputs.borrow_mut().remove(0)
