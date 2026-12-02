@@ -100,6 +100,11 @@ A vault's key is read through `pk-keyread` first (`docs/keyread.md`), the
 helper that holds the grant for every vault. It answers only builds signed
 by the `pk-cli-release` certificate, whose key lives only in CI: `sign.yml`
 signs each family release's macOS assets, and `self-update` installs them.
+`sign.yml` signs a release only when its tag is annotated and signed by a key
+in `signing/allowed_signers`, its commit is on the default branch, its binary
+is declared in the repository's Cargo manifests, and its archives carry an
+attestation from the repository's own `release.yml`
+(`actions/attest-build-provenance`): tag a release with `git tag -s`.
 Those read the key without a dialog once the helper is granted; a local
 build still asks. A helper release costs one dialog per vault: change
 `crates/pk-keyread` only when it must, and say so in the CHANGELOG.

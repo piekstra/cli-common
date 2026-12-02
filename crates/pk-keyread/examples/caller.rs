@@ -1,61 +1,98 @@
-//! A stand-in family CLI for pk-keyread's tests: it spawns the helper and
-//! prints what it answered. The tests sign copies of it with a throwaway
-//! certificate; it never runs against the real keychain, since the helper
-//! it is given is a `test-keychain` build.
+//! A stand-in family CLI for pk-keyread's tests. The tests sign copies of it
+//! with throwaway certificates; it never reaches the real keychain, since
+//! the helpers it is given are `test-keychain` builds.
 //!
-//! `caller <helper> <read|quiet>` prints `exit=<code> out=<what stdout held>`.
-//! `--stdout-file <path>` points the helper's stdout at a file instead.
-//! `--orphan <stderr-path>` exits before the helper is let go, with its
-//! stderr in the file.
-//! `--verify <leaf>` checks the helper's signature, as a CLI does, before
-//! letting it go, and prints `exit=unverified` when it fails.
+//! - `caller ask <helper> <read|quiet>`: ask through the production client
+//!   ([`pk_keyread::client::ask`]) and print `key=<bytes>`, `answer=<code>`
+//!   or `unavailable`.
+//! - `caller request-then-exec <helper> <program>`: spawn the helper, take
+//!   its announcement and send it a request, then exec `<program>` (a
+//!   correctly signed copy of this caller) in this process, as an attacker
+//!   would to pass as a family CLI.
+//! - `caller reap <pid>`: what the exec'd program runs: wait for the helper
+//!   and print its exit status, `exit=<code>`.
+//! - `caller read|quiet`: how the client calls a copy of this caller put at
+//!   the helper's path; it marks that it ran (`<own path>.ran`).
 
-use std::process::{Command, Stdio};
-
+#[cfg(target_os = "macos")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (helper, mode) = (&args[0], &args[1]);
-    let mut cmd = Command::new(helper);
-    cmd.arg(mode).stdin(Stdio::piped());
-    match args.get(2).map(String::as_str) {
-        Some("--stdout-file") => {
-            let file = std::fs::File::create(&args[3]).unwrap();
-            let status = cmd.stdout(file).spawn().unwrap().wait().unwrap();
-            println!("exit={}", status.code().unwrap_or(-1));
-        }
-        Some("--orphan") => {
-            let err = std::fs::File::create(&args[3]).unwrap();
-            let child = cmd.stdout(Stdio::piped()).stderr(err).spawn().unwrap();
-            // Exit with the helper's stdin still open, once it has had time
-            // to check this process: it is let go only once its parent is
-            // gone.
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            std::mem::forget(child);
-            std::process::exit(0);
-        }
-        Some("--verify") => {
-            let mut child = cmd.stdout(Stdio::piped()).spawn().unwrap();
-            if pk_keyread::code::check_child(child.id(), &args[3]).is_err() {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                println!("exit=unverified");
-                return;
+    macos::main();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::OsString;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use pk_keyread::client::{ask, Reply};
+    use pk_keyread::mach::{self, ReceiveRight};
+
+    fn test_env() -> Vec<(OsString, OsString)> {
+        ["PK_KEYREAD_TEST_KEYCHAIN", "PK_KEYREAD_TEST_LEAF"]
+            .iter()
+            .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v)))
+            .collect()
+    }
+
+    pub(super) fn main() {
+        let args: Vec<String> = std::env::args().collect();
+        let arg = |i: usize| args[i].as_str();
+        match arg(1) {
+            "ask" => {
+                let leaf = std::env::var("PK_KEYREAD_TEST_LEAF").unwrap();
+                match ask(Path::new(arg(2)), arg(3) == "quiet", &leaf, &test_env()) {
+                    Reply::Key(k) => println!("key={}", String::from_utf8_lossy(&k)),
+                    Reply::Answer(a) => println!("answer={}", a.code()),
+                    Reply::Unavailable(why) => {
+                        eprintln!("{why}");
+                        println!("unavailable")
+                    }
+                }
             }
-            drop(child.stdin.take());
-            let out = child.wait_with_output().unwrap();
-            println!(
-                "exit={} out={}",
-                out.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&out.stdout)
-            );
+            "request-then-exec" => {
+                let port = ReceiveRight::new().unwrap();
+                let helper = mach::with_registered(&port, || {
+                    Command::new(arg(2))
+                        .arg("quiet")
+                        .env_clear()
+                        .envs(test_env())
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .spawn()
+                        .unwrap()
+                })
+                .unwrap();
+                let (to_helper, _) = mach::receive_announcement(&port, 10_000).unwrap();
+                let reply_on = ReceiveRight::new().unwrap();
+                mach::request(&to_helper, &reply_on).unwrap();
+                let pid = helper.id();
+                // The exec'd program inherits the child, and reaps it.
+                std::mem::forget(helper);
+                let err = Command::new(arg(3)).arg("reap").arg(pid.to_string()).exec();
+                panic!("exec: {err}");
+            }
+            "reap" => {
+                let pid: i32 = arg(2).parse().unwrap();
+                let mut status = 0;
+                // SAFETY: the pid is this process's child, inherited across exec.
+                unsafe { libc_waitpid(pid, &mut status, 0) };
+                let status = std::process::ExitStatus::from_raw(status);
+                println!("exit={}", status.code().unwrap_or(-1));
+            }
+            "read" | "quiet" => {
+                std::fs::write(format!("{}.ran", arg(0)), b"").unwrap();
+            }
+            other => panic!("unknown mode {other}"),
         }
-        _ => {
-            let out = cmd.stdout(Stdio::piped()).output().unwrap();
-            println!(
-                "exit={} out={}",
-                out.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
+    }
+
+    extern "C" {
+        #[link_name = "waitpid"]
+        fn libc_waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     }
 }

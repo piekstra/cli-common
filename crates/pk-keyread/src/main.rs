@@ -1,21 +1,24 @@
-//! `pk-keyread read` / `pk-keyread quiet`: hand the calling family CLI its
-//! own vault key over its pipe. The crate docs have the checks; the
-//! sequence is:
+//! `pk-keyread read|quiet`: hand the calling family CLI its own vault key.
+//! The CLI spawns this suspended, checks it and resumes it
+//! (`pk_keyread::client::ask`); then, over Mach messages (`pk_keyread::mach`):
 //!
-//! 1. stdout must be a pipe or socket;
-//! 2. the parent must pass [`code::check_parent`];
-//! 3. stdin is read to its end: the parent closes it once it has checked
-//!    this process, so nothing is read for a parent that has not;
-//! 4. the parent must still be the same process;
-//! 5. the item `piekstra.<identifier>` / `vault-key` is read (`quiet`: with
-//!    the keychain's dialogs off), written to stdout, and its buffer zeroed.
+//! 1. announce a port of this process to the one the CLI registered;
+//! 2. take one request; the token that sent it must name this process's
+//!    parent and pass [`code::check_token`] as a family CLI. It is the token
+//!    the sender had when it sent, so a parent that exec'd a genuine CLI
+//!    after sending is refused;
+//! 3. read `piekstra.<identifier>` / `vault-key` (`quiet`: with the
+//!    keychain's dialogs off);
+//! 4. check the token again, then answer on the request's reply right with
+//!    one [`Answer`] and, for [`Answer::Found`], the item's bytes, and zero
+//!    them.
 //!
-//! Diagnostics go to stderr and never carry the key. The exit status is an
-//! [`Answer`].
+//! Diagnostics go to stderr and never carry the key. The exit status is the
+//! same [`Answer`].
 
 use pk_keyread::Answer;
 
-const USAGE: &str = "usage: pk-keyread read | quiet | --version\n\
+const USAGE: &str = "usage: pk-keyread read|quiet | --version\n\
     Spawned by a family CLI to read its own vault key; not for running by hand.";
 
 fn main() {
@@ -30,8 +33,7 @@ fn run() -> Answer {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["read"] => false,
-        ["quiet"] => true,
+        [mode @ ("read" | "quiet")] => *mode == "quiet",
         ["--version"] => {
             let build = if cfg!(feature = "test-keychain") {
                 " (test-keychain build: reads only a test keychain)"
@@ -65,16 +67,12 @@ fn run() -> Answer {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::c_void;
-    use std::fs::File;
-    use std::io::{Read, Write};
-    use std::mem::ManuallyDrop;
-    use std::os::fd::FromRawFd;
-    use std::os::unix::fs::FileTypeExt;
 
     use core_foundation::base::{CFTypeRef, TCFType};
-    use pk_keyread::code::{self, Refusal};
+    use pk_keyread::code::{self, Expect, Refusal, Token};
+    use pk_keyread::mach::{self, ReceiveRight, SendRight};
     use pk_keyread::{service_for, Answer, KEY_ACCOUNT};
-    use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+    use security_framework::os::macos::keychain::SecKeychain;
 
     const ITEM_NOT_FOUND: i32 = -25300;
     const USER_CANCELED: i32 = -128;
@@ -104,6 +102,7 @@ mod macos {
 
     #[cfg(not(feature = "test-keychain"))]
     fn config() -> Result<Config, Answer> {
+        use security_framework::os::macos::keychain::SecPreferencesDomain;
         let keychain =
             SecKeychain::default_for_domain(SecPreferencesDomain::User).map_err(|e| {
                 eprintln!("pk-keyread: opening the login keychain: {e}");
@@ -119,12 +118,13 @@ mod macos {
     /// its environment names, and refuses to start without them.
     #[cfg(feature = "test-keychain")]
     fn config() -> Result<Config, Answer> {
-        let _ = SecPreferencesDomain::User;
         let (Some(path), Some(leaf)) = (
             std::env::var_os("PK_KEYREAD_TEST_KEYCHAIN"),
             std::env::var("PK_KEYREAD_TEST_LEAF").ok(),
         ) else {
-            eprintln!("pk-keyread: a test-keychain build needs PK_KEYREAD_TEST_KEYCHAIN and PK_KEYREAD_TEST_LEAF");
+            eprintln!(
+                "pk-keyread: a test-keychain build needs PK_KEYREAD_TEST_KEYCHAIN and PK_KEYREAD_TEST_LEAF"
+            );
             return Err(Answer::Usage);
         };
         if !std::path::Path::new(&path).is_file() {
@@ -139,72 +139,83 @@ mod macos {
         Ok(Config { leaf, keychain })
     }
 
-    fn refused(why: Refusal) -> Answer {
-        eprintln!("pk-keyread: refused: {why}");
-        Answer::Refused
+    /// How long the CLI has to send its request after the announcement.
+    const REQUEST_WAIT_MS: u32 = 10_000;
+
+    /// Answer `answer` with no key, and end with it.
+    fn answer(to: SendRight, answer: Answer) -> Answer {
+        let _ = mach::reply(to, answer, &[]);
+        answer
     }
 
-    /// Fd 1, written without a buffer of std's in between, so the key's
-    /// bytes are copied nowhere but the pipe.
-    fn stdout() -> ManuallyDrop<File> {
-        // SAFETY: fd 1 is open for the life of the process, and ManuallyDrop
-        // keeps it from being closed here.
-        ManuallyDrop::new(unsafe { File::from_raw_fd(1) })
+    fn refused(to: SendRight, why: Refusal) -> Answer {
+        eprintln!("pk-keyread: refused: {why}");
+        answer(to, Answer::Refused)
+    }
+
+    /// The CLI that sent `token`: its identifier, when it is this process's
+    /// parent and a family CLI.
+    fn caller(token: &Token, leaf: &str) -> Result<String, Refusal> {
+        if token.pid() != code::parent_pid() {
+            return Err(Refusal::WrongProcess);
+        }
+        code::check_token(token, Expect::Cli, leaf)
     }
 
     pub(super) fn serve(quiet: bool) -> Answer {
-        let piped = stdout()
-            .metadata()
-            .map(|m| m.file_type().is_fifo() || m.file_type().is_socket())
-            .unwrap_or(false);
-        if !piped {
-            eprintln!("pk-keyread: refused: stdout is not a pipe");
-            return Answer::Refused;
-        }
         let config = match config() {
             Ok(c) => c,
             Err(answer) => return answer,
         };
-        let (parent, identifier) = match code::check_parent(&config.leaf) {
-            Ok(found) => found,
-            Err(why) => return refused(why),
+        let Some(cli) = mach::registered_port() else {
+            eprintln!("pk-keyread: no port to answer on; a family CLI spawns this");
+            return Answer::Usage;
         };
-        // The parent's go: the end of stdin.
-        let mut sink = [0u8; 64];
-        let mut stdin = std::io::stdin().lock();
-        loop {
-            match stdin.read(&mut sink) {
-                Ok(0) => break,
-                Ok(_) => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+        let mine = match ReceiveRight::new() {
+            Ok(p) => p,
+            Err(kr) => {
+                eprintln!("pk-keyread: making a port failed ({kr:#x})");
+                return Answer::Failed;
             }
+        };
+        if let Err(kr) = mach::announce(&cli, &mine) {
+            eprintln!("pk-keyread: announcing to the caller failed ({kr:#x})");
+            return Answer::Failed;
         }
-        if code::parent_pid() != parent {
-            return refused(Refusal::ParentChanged);
-        }
+        drop(cli);
+        let (reply_to, token) = match mach::receive_request(&mine, REQUEST_WAIT_MS) {
+            Ok(found) => found,
+            Err(kr) => {
+                eprintln!("pk-keyread: no request from the caller ({kr:#x})");
+                return Answer::Failed;
+            }
+        };
+        let identifier = match caller(&token, &config.leaf) {
+            Ok(id) => id,
+            Err(why) => return refused(reply_to, why),
+        };
         let _off = if quiet {
             match SecKeychain::disable_user_interaction() {
                 Ok(off) => Some(off),
                 Err(e) => {
                     eprintln!("pk-keyread: turning the keychain's dialogs off: {e}");
-                    return Answer::Failed;
+                    return answer(reply_to, Answer::Failed);
                 }
             }
         } else {
             None
         };
-        read_and_send(&config.keychain, &service_for(&identifier), parent)
+        read_and_send(&config, &service_for(&identifier), &token, reply_to)
     }
 
-    fn read_and_send(keychain: &SecKeychain, service: &str, parent: i32) -> Answer {
+    fn read_and_send(config: &Config, service: &str, token: &Token, to: SendRight) -> Answer {
         let mut len = 0u32;
         let mut data: *mut c_void = std::ptr::null_mut();
         // SAFETY: the lengths are of the strings passed; on success `data`
         // holds `len` bytes this process frees with SecKeychainItemFreeContent.
         let status = unsafe {
             SecKeychainFindGenericPassword(
-                keychain.as_CFTypeRef(),
+                config.keychain.as_CFTypeRef(),
                 service.len() as u32,
                 service.as_ptr(),
                 KEY_ACCOUNT.len() as u32,
@@ -216,24 +227,26 @@ mod macos {
         };
         match status {
             0 => {}
-            ITEM_NOT_FOUND => return Answer::Absent,
-            USER_CANCELED => return Answer::Denied,
-            s if NEEDS_PERSON.contains(&s) => return Answer::NeedsPerson,
+            ITEM_NOT_FOUND => return answer(to, Answer::Absent),
+            USER_CANCELED => return answer(to, Answer::Denied),
+            s if NEEDS_PERSON.contains(&s) => return answer(to, Answer::NeedsPerson),
             s => {
                 eprintln!("pk-keyread: reading the keychain failed ({s})");
-                return Answer::Failed;
+                return answer(to, Answer::Failed);
             }
         }
-        let answer = if code::parent_pid() != parent {
-            refused(Refusal::ParentChanged)
-        } else {
-            // SAFETY: `data` holds `len` bytes, read before they are zeroed.
-            let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) };
-            match stdout().write_all(bytes) {
-                Ok(()) => Answer::Found,
-                Err(e) => {
-                    eprintln!("pk-keyread: writing to the pipe failed: {e}");
-                    Answer::Failed
+        // Still the image that asked: a dialog may have taken minutes.
+        let result = match caller(token, &config.leaf) {
+            Err(why) => refused(to, why),
+            Ok(_) => {
+                // SAFETY: `data` holds `len` bytes, read before they are zeroed.
+                let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) };
+                match mach::reply(to, Answer::Found, bytes) {
+                    Ok(()) => Answer::Found,
+                    Err(kr) => {
+                        eprintln!("pk-keyread: answering the caller failed ({kr:#x})");
+                        Answer::Failed
+                    }
                 }
             }
         };
@@ -245,6 +258,6 @@ mod macos {
             }
             SecKeychainItemFreeContent(std::ptr::null_mut(), data);
         }
-        answer
+        result
     }
 }

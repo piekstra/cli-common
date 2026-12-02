@@ -4,11 +4,12 @@
 
 - `pk-keyread` (new, its own version 1.0.0): the one program holding the Keychain grant for every
   family CLI's vault key, so each release of a CLI reads its key with no dialog. A CLI spawns it at
-  `~/.local/libexec/pk-keyread`. The helper checks its parent's running code from the parent's audit
-  token: the `pk-cli-release` leaf certificate, the hardened runtime, a family CLI's identifier. It
-  writes only `piekstra.<identifier>` / `vault-key`, and only to the parent's pipe. It refuses ad hoc,
-  unsigned, `pk-cli-codesign` and other certificates, no hardened runtime, a parent that exits during
-  the check, and a stdout that is not a pipe. Install it with `scripts/install-keyread.sh <tag>`. A new
+  `~/.local/libexec/pk-keyread` suspended and checks it before it runs; the two then exchange Mach
+  messages, each checked on the audit token its sender had when it sent it. The helper answers only
+  its parent's request, signed by the `pk-cli-release` leaf certificate with the hardened runtime and a
+  family CLI's identifier, with only `piekstra.<identifier>` / `vault-key`, on a reply port only that
+  CLI holds. It refuses ad hoc, unsigned, `pk-cli-codesign` and other certificates, no hardened
+  runtime, and a request sent by an image that has since exec'd. Install it with `scripts/install-keyread.sh <tag>`. A new
   helper build costs one dialog per vault, so it is reinstalled only when this file says it changed.
   `docs/keyread.md` has the threat model.
 - Release signing: the `pk-cli-release` certificate (`signing/pk-cli-release.pem`), whose key is only a
@@ -17,8 +18,10 @@
   piekstra and own-your-health, and of cli-common, and publishes them as the cli-common release
   `signed-<bin>-<tag>`. `keyread-release.yml` builds the helper on each `v*` tag.
 - `pk-cli-auth`: `Vault::for_binary` reads the key through `pk-keyread` first (`keyread::ViaHelper`)
-  when the store is the CLI's own service and the binary is signed as the CLI. It checks the helper's
-  signature before reading a byte, and falls back to the direct read for anything but a key. A
+  when the store is the CLI's own service and the binary is signed as the CLI. It checks the helper
+  before it runs and every message from it. A read asks the helper without a dialog, then this
+  build without one, and only then the helper with one (the CLI's one-time migration); a declined
+  dialog is final. It falls back to the direct read for anything but a key. A
   `<PREFIX>_KEYCHAIN_SERVICE` override, an ad hoc test build, a local build or a missing helper reads
   as before. Writes and deletes stay direct.
 - `pk-cli-selfupdate`: on macOS, installs the release-signed build `signed-<bin>-v<version>` when there

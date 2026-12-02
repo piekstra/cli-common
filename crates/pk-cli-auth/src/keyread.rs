@@ -1,39 +1,60 @@
 //! A vault's key read through `pk-keyread` first, then as before.
 //!
 //! [`Vault::for_binary`](crate::vault::Vault::for_binary) wraps its keychain
-//! store in [`ViaHelper`]. A read of [`KEY_ACCOUNT`] spawns the helper at
-//! `~/.local/libexec/pk-keyread`, checks its code signature while it waits
-//! (`pk_keyread::code::check_child`), lets it go by closing its stdin, and
-//! takes the key from its stdout. Anything but a key (no helper, a helper
-//! that fails the check, a refusal, an absent item, a declined dialog) falls
-//! back to the direct read the store made before, so a CLI never reads less
-//! than it did. Writes and deletes are always direct.
+//! store in [`ViaHelper`]. A read of [`KEY_ACCOUNT`] asks the helper at
+//! `~/.local/libexec/pk-keyread` through [`pk_keyread::client::ask`]: this
+//! process listens on a private socket, spawns the helper, and believes only
+//! its own child, connected with the helper's release signature. Writes and
+//! deletes are always direct.
 //!
-//! The helper holds the keychain grant, and answers a CLI build signed by
-//! the `pk-cli-release` certificate (cli-common's `sign.yml`, installed by
-//! `self-update`), so each such release reads the key without a dialog. A
-//! local build is refused by the helper and reads directly, as before. Its first read of an item raises one, for the
-//! helper; Always Allow there is the one-time migration of that CLI.
+//! The helper answers a CLI build signed by the `pk-cli-release` certificate
+//! (cli-common's `sign.yml`, installed by `self-update`), so each such
+//! release reads its key with no dialog. A read goes:
+//!
+//! 1. the helper, with dialogs off: the key, once the helper holds the grant;
+//! 2. when the helper needs a person for it: this build's own read with
+//!    dialogs off, which finds the key when this build was granted before;
+//! 3. when that also needs a person, and the read may ask: the helper again,
+//!    with dialogs on. Its one dialog is the CLI's migration: Always Allow
+//!    grants the helper, which then answers every later release silently.
+//!    A declined dialog is final; a second one from this build is not raised.
+//!
+//! Anything else from the helper (no helper, one that fails the check, a
+//! refusal of a local build, an absent item, a failure) falls back to the
+//! direct read this store made before, so a CLI never reads less than it did.
 //! `docs/keyread.md` has the threat model.
 
-use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 use pk_cli_core::CliError;
 use pk_cli_secrets::{AskedRead, QuietRead, Secret};
-use zeroize::Zeroizing;
 
 use crate::vault::{KeyStore, KEY_ACCOUNT};
 
-/// The most a key item may be; the vault's is under 100 bytes.
-const MAX_ITEM: u64 = 4096;
+/// `errSecUserCanceled`: what a declined dialog reports.
+const USER_CANCELED: i32 = -128;
+/// `errSecInteractionNotAllowed`: the keychain is locked, or no one is there.
+const INTERACTION_NOT_ALLOWED: i32 = -25308;
+
+/// What the helper said, as far as a read here goes.
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum Said {
+    Key(Secret),
+    /// The item is there and reading it needs a person.
+    NeedsPerson,
+    /// The person declined the helper's dialog.
+    Denied,
+    /// Anything else: read directly, as before.
+    Nothing,
+}
+
+type Asker = Box<dyn Fn(bool) -> Said + Send + Sync>;
 
 /// A key store that asks `pk-keyread` for the vault key before `direct`.
 pub struct ViaHelper<K> {
     direct: K,
-    helper: Option<PathBuf>,
-    leaf: String,
+    asker: Option<Asker>,
 }
 
 impl<K: KeyStore> ViaHelper<K> {
@@ -48,67 +69,75 @@ impl<K: KeyStore> ViaHelper<K> {
     /// `direct` behind the helper at `helper`, accepted when signed by
     /// `leaf_sha1`: for tests.
     pub fn with_helper(direct: K, helper: Option<PathBuf>, leaf_sha1: &str) -> Self {
+        let leaf = leaf_sha1.to_string();
         Self {
             direct,
-            helper,
-            leaf: leaf_sha1.into(),
+            asker: helper
+                .map(|path| -> Asker { Box::new(move |quiet| ask_helper(&path, quiet, &leaf)) }),
         }
     }
 
-    /// The key from the helper, or `None` for anything else.
-    fn ask(&self, account: &str, quiet: bool) -> Option<Secret> {
-        if account != KEY_ACCOUNT {
-            return None;
+    fn ask(&self, account: &str, quiet: bool) -> Said {
+        match &self.asker {
+            Some(asker) if account == KEY_ACCOUNT => asker(quiet),
+            _ => Said::Nothing,
         }
-        let helper = self.helper.as_ref()?;
-        ask_helper(helper, quiet, &self.leaf)
+    }
+
+    /// Steps 1 and 2: the key with no dialog, or what stopped it.
+    fn quietly(&self, account: &str) -> Result<Said, CliError> {
+        match self.ask(account, true) {
+            Said::NeedsPerson => match self.direct.get_quiet(account)? {
+                QuietRead::Found(key) => Ok(Said::Key(key)),
+                _ => Ok(Said::NeedsPerson),
+            },
+            said => Ok(said),
+        }
+    }
+
+    /// Steps 1 to 3.
+    fn asking(&self, account: &str) -> Result<Said, CliError> {
+        Ok(match self.quietly(account)? {
+            Said::NeedsPerson => match self.ask(account, false) {
+                Said::Nothing => Said::NeedsPerson,
+                said => said,
+            },
+            said => said,
+        })
     }
 }
 
 #[cfg(target_os = "macos")]
-fn ask_helper(helper: &std::path::Path, quiet: bool, leaf: &str) -> Option<Secret> {
-    let mut child = Command::new(helper)
-        .arg(if quiet { "quiet" } else { "read" })
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // Not yet waited for, so the pid is the child's; it waits on stdin.
-    if pk_keyread::code::check_child(child.id(), leaf).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
+fn ask_helper(helper: &std::path::Path, quiet: bool, leaf: &str) -> Said {
+    use pk_keyread::client::{ask, Reply};
+    use pk_keyread::Answer;
+    match ask(helper, quiet, leaf, &[]) {
+        Reply::Key(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(text) => Said::Key(Secret::new(text)),
+            Err(_) => Said::Nothing,
+        },
+        Reply::Answer(Answer::NeedsPerson) => Said::NeedsPerson,
+        Reply::Answer(Answer::Denied) => Said::Denied,
+        Reply::Answer(_) | Reply::Unavailable(_) => Said::Nothing,
     }
-    drop(child.stdin.take());
-    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_ITEM as usize + 1));
-    let read = child
-        .stdout
-        .take()
-        .map(|out| out.take(MAX_ITEM + 1).read_to_end(&mut bytes));
-    let status = child.wait().ok()?;
-    if status.code() != Some(pk_keyread::Answer::Found.code())
-        || !matches!(read, Some(Ok(_)))
-        || bytes.is_empty()
-        || bytes.len() as u64 > MAX_ITEM
-    {
-        return None;
-    }
-    let text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *bytes)).ok()?);
-    Some(Secret::new(text.as_str()))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn ask_helper(_helper: &std::path::Path, _quiet: bool, _leaf: &str) -> Option<Secret> {
-    None
+fn ask_helper(_helper: &std::path::Path, _quiet: bool, _leaf: &str) -> Said {
+    Said::Nothing
+}
+
+fn declined() -> CliError {
+    CliError::Keychain("the keychain dialog for pk-keyread was declined".into())
 }
 
 impl<K: KeyStore> KeyStore for ViaHelper<K> {
     fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
-        match self.ask(account, false) {
-            Some(key) => Ok(Some(key)),
-            None => self.direct.get(account),
+        match self.asking(account)? {
+            Said::Key(key) => Ok(Some(key)),
+            Said::Denied => Err(declined()),
+            // Locked, or no one to ask: the direct read reports it as before.
+            Said::NeedsPerson | Said::Nothing => self.direct.get(account),
         }
     }
 
@@ -121,16 +150,23 @@ impl<K: KeyStore> KeyStore for ViaHelper<K> {
     }
 
     fn get_quiet(&self, account: &str) -> Result<QuietRead, CliError> {
-        match self.ask(account, true) {
-            Some(key) => Ok(QuietRead::Found(key)),
-            None => self.direct.get_quiet(account),
+        match self.quietly(account)? {
+            Said::Key(key) => Ok(QuietRead::Found(key)),
+            Said::NeedsPerson => Ok(QuietRead::NeedsPerson),
+            Said::Denied | Said::Nothing => self.direct.get_quiet(account),
         }
     }
 
     fn get_asking(&self, account: &str) -> Result<AskedRead, CliError> {
-        match self.ask(account, false) {
-            Some(key) => Ok(AskedRead::Found(key)),
-            None => self.direct.get_asking(account),
+        match self.asking(account)? {
+            Said::Key(key) => Ok(AskedRead::Found(key)),
+            Said::Denied => Ok(AskedRead::Refused {
+                status: USER_CANCELED,
+            }),
+            Said::NeedsPerson => Ok(AskedRead::Refused {
+                status: INTERACTION_NOT_ALLOWED,
+            }),
+            Said::Nothing => self.direct.get_asking(account),
         }
     }
 
@@ -169,11 +205,7 @@ mod tests {
     /// A program at the helper's path that answers with a key of its own.
     fn impostor(dir: &std::path::Path) -> PathBuf {
         let path = dir.join("pk-keyread");
-        std::fs::write(
-            &path,
-            "#!/bin/sh\ncat >/dev/null\nprintf 'chosen-by-an-impostor'\n",
-        )
-        .unwrap();
+        std::fs::write(&path, "#!/bin/sh\nprintf 'chosen-by-an-impostor'\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -223,7 +255,7 @@ mod tests {
             Some(impostor(dir.path())),
             pk_keyread::CALLER_LEAF_SHA1,
         );
-        assert!(keys.ask("session", false).is_none());
+        assert!(matches!(keys.ask("session", false), Said::Nothing));
         assert_eq!(keys.get("session").unwrap().unwrap().expose(), "s");
     }
 
@@ -233,6 +265,182 @@ mod tests {
         keys.set(KEY_ACCOUNT, &key_item()).unwrap();
         assert!(keys.delete(KEY_ACCOUNT).unwrap());
         assert!(keys.get(KEY_ACCOUNT).unwrap().is_none());
+    }
+
+    /// `direct()` behind a helper that answers `quiet` and `asked` reads as
+    /// given, counting each.
+    fn faked(
+        inner: MemoryKeys,
+        quiet: fn() -> Said,
+        asked: fn() -> Said,
+    ) -> (
+        ViaHelper<MemoryKeys>,
+        std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    ) {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let keys = ViaHelper {
+            direct: inner,
+            asker: Some(Box::new(move |q| {
+                seen.lock().unwrap().push(q);
+                if q {
+                    quiet()
+                } else {
+                    asked()
+                }
+            })),
+        };
+        (keys, calls)
+    }
+
+    fn helper_key() -> Said {
+        Said::Key(Secret::new("from-the-helper"))
+    }
+
+    /// A store whose quiet read always needs a person: an item this build
+    /// was never granted.
+    struct Ungranted;
+    impl KeyStore for Ungranted {
+        fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+            panic!("a direct read that could raise a dialog")
+        }
+        fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<bool, CliError> {
+            Ok(false)
+        }
+        fn get_quiet(&self, _: &str) -> Result<QuietRead, CliError> {
+            Ok(QuietRead::NeedsPerson)
+        }
+        fn get_asking(&self, _: &str) -> Result<AskedRead, CliError> {
+            panic!("a direct read that could raise a dialog")
+        }
+    }
+
+    fn ungranted(
+        quiet: fn() -> Said,
+        asked: fn() -> Said,
+    ) -> (
+        ViaHelper<Ungranted>,
+        std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    ) {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let keys = ViaHelper {
+            direct: Ungranted,
+            asker: Some(Box::new(move |q| {
+                seen.lock().unwrap().push(q);
+                if q {
+                    quiet()
+                } else {
+                    asked()
+                }
+            })),
+        };
+        (keys, calls)
+    }
+
+    #[test]
+    fn a_granted_helper_answers_without_a_dialog() {
+        let (keys, calls) = faked(direct(), helper_key, || panic!("asked with a dialog"));
+        assert_eq!(
+            keys.get(KEY_ACCOUNT).unwrap().unwrap().expose(),
+            "from-the-helper"
+        );
+        assert!(matches!(
+            keys.get_quiet(KEY_ACCOUNT).unwrap(),
+            QuietRead::Found(_)
+        ));
+        assert!(matches!(
+            keys.get_asking(KEY_ACCOUNT).unwrap(),
+            AskedRead::Found(_)
+        ));
+        assert_eq!(*calls.lock().unwrap(), [true, true, true]);
+    }
+
+    #[test]
+    fn a_build_granted_before_reads_its_own_key_before_the_helper_asks() {
+        let (keys, calls) = faked(
+            direct(),
+            || Said::NeedsPerson,
+            || panic!("asked with a dialog"),
+        );
+        assert_eq!(
+            keys.get(KEY_ACCOUNT).unwrap().unwrap().expose(),
+            key_item().expose()
+        );
+        assert!(matches!(
+            keys.get_quiet(KEY_ACCOUNT).unwrap(),
+            QuietRead::Found(_)
+        ));
+        assert_eq!(*calls.lock().unwrap(), [true, true]);
+    }
+
+    #[test]
+    fn the_migration_is_one_dialog_from_the_helper() {
+        let (keys, calls) = ungranted(|| Said::NeedsPerson, helper_key);
+        assert_eq!(
+            keys.get(KEY_ACCOUNT).unwrap().unwrap().expose(),
+            "from-the-helper"
+        );
+        assert_eq!(*calls.lock().unwrap(), [true, false]);
+        let (keys, _) = ungranted(|| Said::NeedsPerson, helper_key);
+        assert!(matches!(
+            keys.get_asking(KEY_ACCOUNT).unwrap(),
+            AskedRead::Found(_)
+        ));
+    }
+
+    #[test]
+    fn a_quiet_read_never_asks_and_says_a_person_is_needed() {
+        let (keys, calls) = ungranted(|| Said::NeedsPerson, || panic!("asked with a dialog"));
+        assert!(matches!(
+            keys.get_quiet(KEY_ACCOUNT).unwrap(),
+            QuietRead::NeedsPerson
+        ));
+        assert_eq!(*calls.lock().unwrap(), [true]);
+    }
+
+    #[test]
+    fn a_declined_dialog_is_final() {
+        let (keys, _) = ungranted(|| Said::NeedsPerson, || Said::Denied);
+        assert!(keys.get(KEY_ACCOUNT).is_err());
+        let (keys, _) = ungranted(|| Said::NeedsPerson, || Said::Denied);
+        assert!(matches!(
+            keys.get_asking(KEY_ACCOUNT).unwrap(),
+            AskedRead::Refused {
+                status: USER_CANCELED
+            }
+        ));
+    }
+
+    #[test]
+    fn no_one_to_ask_is_a_refusal_not_a_second_dialog() {
+        let (keys, _) = ungranted(|| Said::NeedsPerson, || Said::NeedsPerson);
+        assert!(matches!(
+            keys.get_asking(KEY_ACCOUNT).unwrap(),
+            AskedRead::Refused {
+                status: INTERACTION_NOT_ALLOWED
+            }
+        ));
+    }
+
+    #[test]
+    fn anything_else_from_the_helper_reads_directly() {
+        let (keys, _) = faked(direct(), || Said::Nothing, || panic!("asked with a dialog"));
+        assert_eq!(
+            keys.get(KEY_ACCOUNT).unwrap().unwrap().expose(),
+            key_item().expose()
+        );
+        assert!(matches!(
+            keys.get_quiet(KEY_ACCOUNT).unwrap(),
+            QuietRead::Found(_)
+        ));
+        assert!(matches!(
+            keys.get_asking(KEY_ACCOUNT).unwrap(),
+            AskedRead::Found(_)
+        ));
     }
 
     #[test]

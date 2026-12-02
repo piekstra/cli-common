@@ -22,8 +22,11 @@
 //! architecture), and installs it as it is, never re-signed: that signature
 //! is what lets the CLI read its vault key through `pk-keyread` without a
 //! dialog. A signed build that fails the check is an error. With no signed
-//! build yet, the CLI's own build is installed and re-signed with
-//! `pk-cli-codesign` as before, and macOS asks once per keychain item.
+//! build yet, or when it cannot be fetched (said so on stderr), the CLI's own
+//! build is installed and re-signed with `pk-cli-codesign` as before, and
+//! macOS asks once per keychain item. A CLI that is up to date but not
+//! release-signed is replaced by the release-signed build of its own
+//! version, when there is one.
 //!
 //! ## Private repos
 //!
@@ -177,10 +180,16 @@ impl Updater {
 
     fn install_from(&self, check: &UpdateCheck) -> Result<Source, CliError> {
         #[cfg(target_os = "macos")]
-        if let Some(binary) = self.signed_binary(&check.latest)? {
-            replace_self(&self.binary, &binary, false)?;
-            return Ok(Source::ReleaseSigned);
-        }
+        let fallback = match self.signed_binary(&check.latest)? {
+            Signed::Found(binary) => {
+                replace_self(&self.binary, &binary, false)?;
+                return Ok(Source::ReleaseSigned);
+            }
+            Signed::None => None,
+            Signed::Unreachable(why) => Some(why),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let fallback = None;
         let token = github_token();
         let url = self
             .find_asset(&check.release)
@@ -194,23 +203,58 @@ impl Updater {
         let archive = self.download(&url, token.as_deref())?;
         let binary = self.extract_binary(&archive)?;
         replace_self(&self.binary, &binary, true)?;
-        Ok(Source::Repository)
+        Ok(Source::Repository(fallback))
     }
 
-    /// The release-signed build of `version` for this platform, checked, or
-    /// `None` when there is none yet.
+    /// The release-signed build of `version` for this platform, checked. A
+    /// build that fails the check is an error, never a fallback.
     #[cfg(target_os = "macos")]
-    fn signed_binary(&self, version: &str) -> Result<Option<Vec<u8>>, CliError> {
+    fn signed_binary(&self, version: &str) -> Result<Signed, CliError> {
+        let binary = match self.fetch_signed(version) {
+            Ok(Some(binary)) => binary,
+            Ok(None) => return Ok(Signed::None),
+            Err(e) => return Ok(Signed::Unreachable(e.to_string())),
+        };
+        let dir = TempDir::new()?;
+        let path = dir.0.join(&self.binary);
+        std::fs::write(&path, &binary)
+            .map_err(|e| CliError::Other(format!("writing {}: {e}", path.display())))?;
+        pk_keyread::code::check_file(&path, &self.binary, pk_keyread::CALLER_LEAF_SHA1).map_err(
+            |why| {
+                CliError::Other(format!(
+                    "the release-signed build of v{version} failed its signature check ({why}); \
+                     nothing was installed"
+                ))
+            },
+        )?;
+        Ok(Signed::Found(binary))
+    }
+
+    /// The bytes of the release-signed build of `version`, unchecked; `None`
+    /// when cli-common has no such release or it has no asset for this
+    /// platform. With a token it is sent, and on a 401 or 403 the lookup is
+    /// made again without one: the release is public.
+    #[cfg(target_os = "macos")]
+    fn fetch_signed(&self, version: &str) -> Result<Option<Vec<u8>>, CliError> {
         let url = format!(
             "https://api.github.com/repos/{SIGNED_REPO}/releases/tags/{}",
             signed_tag(&self.binary, version)
         );
-        let resp = self
-            .http()?
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .map_err(|e| CliError::Upstream(e.to_string()))?;
+        let http = self.http()?;
+        let get = |token: Option<&str>| {
+            let mut req = http
+                .get(&url)
+                .header("Accept", "application/vnd.github+json");
+            if let Some(t) = token {
+                req = req.header("Authorization", format!("Bearer {t}"));
+            }
+            req.send().map_err(|e| CliError::Upstream(e.to_string()))
+        };
+        let token = github_token();
+        let mut resp = get(token.as_deref())?;
+        if token.is_some() && matches!(resp.status().as_u16(), 401 | 403) {
+            resp = get(None)?;
+        }
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }
@@ -229,21 +273,15 @@ impl Updater {
         else {
             return Ok(None);
         };
-        let binary = self.extract_binary(&self.download(&url, None)?)?;
-        let dir = tempfile_dir()?;
-        let path = dir.join(&self.binary);
-        std::fs::write(&path, &binary)
-            .map_err(|e| CliError::Other(format!("writing {}: {e}", path.display())))?;
-        let checked =
-            pk_keyread::code::check_file(&path, &self.binary, pk_keyread::CALLER_LEAF_SHA1);
-        let _ = std::fs::remove_dir_all(&dir);
-        checked.map_err(|why| {
-            CliError::Other(format!(
-                "the release-signed build of v{version} failed its signature check ({why}); \
-                 nothing was installed"
-            ))
-        })?;
-        Ok(Some(binary))
+        Ok(Some(self.extract_binary(&self.download(&url, None)?)?))
+    }
+
+    /// Whether the running binary is a release-signed build of this CLI.
+    #[cfg(target_os = "macos")]
+    fn running_release_signed(&self) -> bool {
+        std::env::current_exe().is_ok_and(|exe| {
+            pk_keyread::code::check_file(&exe, &self.binary, pk_keyread::CALLER_LEAF_SHA1).is_ok()
+        })
     }
 
     /// The full standard `self-update` command: check, report, and (unless
@@ -289,27 +327,69 @@ impl Updater {
             return Ok(());
         }
 
-        if !check.available {
-            if !quiet {
-                eprintln!("already up to date ({})", check.current);
+        #[cfg(target_os = "macos")]
+        let running_signed = check.available || self.running_release_signed();
+        #[cfg(not(target_os = "macos"))]
+        let running_signed = true;
+        match plan(check.available, running_signed) {
+            Plan::UpToDate => {
+                if !quiet {
+                    eprintln!("already up to date ({})", check.current);
+                }
+                if json_mode {
+                    output::json(&json!({ "updated": false, "version": check.current }));
+                }
+                return Ok(());
             }
-            if json_mode {
-                output::json(&json!({ "updated": false, "version": check.current }));
+            Plan::Update => {}
+            Plan::SignedOfCurrent => {
+                #[cfg(target_os = "macos")]
+                match self.signed_binary(&check.current)? {
+                    Signed::Found(binary) => {
+                        replace_self(&self.binary, &binary, false)?;
+                        if !quiet {
+                            eprintln!(
+                                "{}: replaced this build with the release-signed one of the \
+                                 same version",
+                                check.current
+                            );
+                        }
+                        if json_mode {
+                            output::json(&json!({ "updated": true, "version": check.current }));
+                        }
+                        return Ok(());
+                    }
+                    Signed::None | Signed::Unreachable(_) => {
+                        if !quiet {
+                            eprintln!("already up to date ({})", check.current);
+                        }
+                        if json_mode {
+                            output::json(&json!({ "updated": false, "version": check.current }));
+                        }
+                        return Ok(());
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                unreachable!("only macOS has release-signed builds");
             }
-            return Ok(());
         }
-
         if !quiet {
             eprintln!("downloading {} for {}…", check.latest, self.target);
         }
         let source = self.install_from(&check)?;
         if !quiet {
             eprintln!("{}", installed_message(&check.latest, note));
-            if cfg!(target_os = "macos") && source == Source::Repository {
+            if let (true, Source::Repository(why)) = (cfg!(target_os = "macos"), &source) {
+                let reason = match why {
+                    Some(why) => format!(
+                        "the release-signed build of v{} could not be fetched ({why})",
+                        check.latest
+                    ),
+                    None => format!("no release-signed build of v{} yet", check.latest),
+                };
                 eprintln!(
-                    "no release-signed build of v{} yet: installed the repository's own build, \
-                     so macOS asks once for each keychain item it reads",
-                    check.latest
+                    "{reason}: installed the repository's own build, so macOS asks once for \
+                     each keychain item it reads"
                 );
             }
         }
@@ -447,13 +527,42 @@ impl Updater {
 }
 
 /// Which build was installed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
     /// cli-common's release-signed build, installed as it is.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ReleaseSigned,
-    /// The repository's own release asset.
-    Repository,
+    /// The repository's own release asset; with why the release-signed one
+    /// could not be fetched, when it was not simply absent.
+    Repository(Option<String>),
+}
+
+/// The release-signed build of a version, as found.
+#[cfg(target_os = "macos")]
+enum Signed {
+    Found(Vec<u8>),
+    None,
+    /// The lookup or download failed: fall back, and say why.
+    Unreachable(String),
+}
+
+/// What `self-update` does.
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    UpToDate,
+    Update,
+    /// Nothing newer, and the running build is not release-signed: put the
+    /// release-signed build of the same version in its place, when there is
+    /// one, so its keychain reads stop asking.
+    SignedOfCurrent,
+}
+
+fn plan(available: bool, running_release_signed: bool) -> Plan {
+    match (available, running_release_signed) {
+        (true, _) => Plan::Update,
+        (false, true) => Plan::UpToDate,
+        (false, false) => Plan::SignedOfCurrent,
+    }
 }
 
 /// The cli-common repository whose releases hold the release-signed builds.
@@ -466,31 +575,33 @@ fn signed_tag(bin: &str, version: &str) -> String {
     format!("signed-{bin}-v{}", version.trim_start_matches('v'))
 }
 
-/// A new private directory for a downloaded build being checked.
+/// A new private directory for a downloaded build being checked, removed
+/// on drop.
 #[cfg(target_os = "macos")]
-fn tempfile_dir() -> Result<std::path::PathBuf, CliError> {
-    use std::os::unix::fs::DirBuilderExt;
-    let mut bytes = [0u8; 8];
-    unique_bytes(&mut bytes);
-    let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let dir = std::env::temp_dir().join(format!("pk-selfupdate-{name}"));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|e| CliError::Other(format!("creating {}: {e}", dir.display())))?;
-    Ok(dir)
+struct TempDir(std::path::PathBuf);
+
+#[cfg(target_os = "macos")]
+impl TempDir {
+    fn new() -> Result<TempDir, CliError> {
+        use std::os::unix::fs::DirBuilderExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("pk-selfupdate-{}-{nanos:x}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| CliError::Other(format!("creating {}: {e}", dir.display())))?;
+        Ok(TempDir(dir))
+    }
 }
 
-/// A unique name; not a secret, so the time and the pid do.
 #[cfg(target_os = "macos")]
-fn unique_bytes(out: &mut [u8]) {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-        ^ (u128::from(std::process::id()) << 64);
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = (nanos >> (i * 8)) as u8;
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -591,6 +702,14 @@ mod tests {
             installed_message("0.2.0", Some("restart the server")),
             "updated to 0.2.0\nrestart the server"
         );
+    }
+
+    #[test]
+    fn a_current_build_that_is_not_release_signed_is_replaced_by_one() {
+        assert_eq!(plan(true, false), Plan::Update);
+        assert_eq!(plan(true, true), Plan::Update);
+        assert_eq!(plan(false, true), Plan::UpToDate);
+        assert_eq!(plan(false, false), Plan::SignedOfCurrent);
     }
 
     #[test]

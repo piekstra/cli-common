@@ -7,7 +7,9 @@
 //! after an upgrade waits on a dialog nobody answers. A [`Vault`] keeps one
 //! item, [`KEY_ACCOUNT`], holding a random 256-bit key, and every secret in
 //! its own file encrypted with that key (XChaCha20-Poly1305), so a new binary
-//! asks once, whatever the number of secrets.
+//! asks once, whatever the number of secrets. A release-signed build asks not
+//! at all: [`Vault::for_binary`] reads the key through `pk-keyread`, which
+//! holds the grant for every vault ([`crate::keyread`]).
 //!
 //! - **Where.** `~/.config/<bin>/vault/` ([`Vault::for_binary`]), anchored
 //!   to the home directory alone, as [`RefreshLock`](crate::refresh_lock)

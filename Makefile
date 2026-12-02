@@ -89,7 +89,7 @@ wasm-host-check:
 # without a display.
 scripts-check:
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck scripts/*.sh scripts/test/*.sh; \
+		shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/test/*.sh; \
 	else echo "shellcheck not installed; skipping the lint half of scripts-check"; fi
 	bash scripts/test/self-view.test.sh
 

@@ -6,8 +6,15 @@
 # sign.yml on a GitHub-hosted Mac, in the release-signing environment, with
 # REPO, TAG, BIN, P12 (base64), P12_PASSWORD, GH_TOKEN and GITHUB_SHA set.
 #
+# Before the key is touched, the release must pass lib/sign-checks.sh: its
+# tag annotated and signed by a key in signing/allowed_signers, its commit on
+# the default branch, and every archive attested by the repository's own
+# release workflow for that tag and commit on a GitHub-hosted runner.
+#
 # The key goes into a keychain made for this run, with a random password,
-# never on the search list, deleted on exit. The binaries are never run.
+# deleted on exit. codesign finds an identity only in a keychain on the
+# search list, so the run's keychain is added to the runner's list and the
+# list put back on exit. The binaries are never run.
 set -euo pipefail
 
 SIGNED_REPO="piekstra/cli-common"
@@ -25,16 +32,27 @@ elif [[ "$BIN" == "pk-keyread" ]]; then
   fail "only cli-common may publish pk-keyread"
 fi
 SIGNED_TAG="signed-$BIN-$TAG"
-if gh release view "$SIGNED_TAG" -R "$SIGNED_REPO" --json tagName >/dev/null 2>&1; then
-  echo "sign-release: $SIGNED_TAG exists; nothing to do"
-  exit 0
+if draft=$(gh release view "$SIGNED_TAG" -R "$SIGNED_REPO" --json isDraft --jq .isDraft 2>/dev/null); then
+  if [[ "$draft" != "true" ]]; then
+    echo "sign-release: $SIGNED_TAG exists; nothing to do"
+    exit 0
+  fi
+  # A run that stopped before publishing; a draft is never installed.
+  echo "sign-release: deleting the leftover draft $SIGNED_TAG"
+  gh release delete "$SIGNED_TAG" -R "$SIGNED_REPO" --yes --cleanup-tag
 fi
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/lib/sign-checks.sh
+. "$ROOT/scripts/lib/sign-checks.sh"
 umask 077
 WORK=$(mktemp -d)
 KC="$WORK/sign.keychain-db"
+SEARCH=()
 cleanup() {
+  if ((${#SEARCH[@]} > 0)); then
+    security list-keychains -d user -s "${SEARCH[@]}" || true
+  fi
   security delete-keychain "$KC" 2>/dev/null || true
   rm -rf "$WORK"
 }
@@ -47,6 +65,21 @@ PINNED=$(sed -n 's/^pub const CALLER_LEAF_SHA1: &str = "\([0-9a-f]*\)";/\1/p' \
   "$ROOT/crates/pk-keyread/src/lib.rs")
 [[ -n "$LEAF" && "$LEAF" == "$PINNED" ]] || fail "signing/pk-cli-release.pem is not the pinned leaf"
 
+REQ="identifier \"$BIN\" and certificate leaf = H\"$LEAF\""
+
+COMMIT=$(verified_tag_commit "$REPO" "$TAG" "$ROOT" "$WORK/git") || exit 1
+declares_bin "$REPO" "$COMMIT" "$BIN" "$ROOT" || exit 1
+mkdir "$WORK/in" "$WORK/out"
+gh release download "$TAG" -R "$REPO" -D "$WORK/in" \
+  -p "$BIN-aarch64-apple-darwin.tar.gz*" -p "$BIN-x86_64-apple-darwin.tar.gz*"
+shopt -s nullglob
+archives=("$WORK"/in/*-apple-darwin.tar.gz)
+((${#archives[@]} > 0)) || fail "no macOS assets in $REPO $TAG"
+for archive in "${archives[@]}"; do
+  attested "$REPO" "$TAG" "$COMMIT" "$archive" || exit 1
+done
+echo "sign-release: $REPO $TAG: signed tag at $COMMIT on the default branch; archives attested"
+
 KCPW=$(/usr/bin/openssl rand -hex 24)
 security create-keychain -p "$KCPW" "$KC"
 security set-keychain-settings "$KC"
@@ -55,21 +88,18 @@ printf '%s' "$P12" | base64 -D >"$WORK/release.p12"
 security import "$WORK/release.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign >/dev/null
 rm -f "$WORK/release.p12"
 security set-key-partition-list -S apple-tool:,apple: -k "$KCPW" "$KC" >/dev/null
-REQ="identifier \"$BIN\" and certificate leaf = H\"$LEAF\""
-
-mkdir "$WORK/in" "$WORK/out"
-gh release download "$TAG" -R "$REPO" -D "$WORK/in" \
-  -p "$BIN-aarch64-apple-darwin.tar.gz*" -p "$BIN-x86_64-apple-darwin.tar.gz*"
-shopt -s nullglob
-archives=("$WORK"/in/*-apple-darwin.tar.gz)
-((${#archives[@]} > 0)) || fail "no macOS assets in $REPO $TAG"
+while IFS= read -r k; do
+  k=${k#"${k%%[![:space:]]*}"}
+  k=${k#\"}
+  SEARCH+=("${k%\"}")
+done < <(security list-keychains -d user)
+security list-keychains -d user -s "${SEARCH[@]}" "$KC"
 for archive in "${archives[@]}"; do
   name=$(basename "$archive")
-  if [[ -f "$archive.sha256" ]]; then
-    want=$(awk '{print $1; exit}' "$archive.sha256")
-    have=$(shasum -a 256 "$archive" | awk '{print $1}')
-    [[ "$want" == "$have" ]] || fail "$name does not match its .sha256"
-  fi
+  [[ -f "$archive.sha256" ]] || fail "$name has no .sha256"
+  want=$(awk '{print $1; exit}' "$archive.sha256")
+  have=$(shasum -a 256 "$archive" | awk '{print $1}')
+  [[ "$want" == "$have" ]] || fail "$name does not match its .sha256"
   dir="$WORK/x-$name"
   mkdir "$dir"
   tar -xzf "$archive" -C "$dir"

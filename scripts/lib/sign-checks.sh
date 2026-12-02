@@ -1,0 +1,84 @@
+# shellcheck shell=bash
+#
+# The checks a release passes before sign.yml signs its builds
+# (docs/keyread.md), sourced by sign-plan.sh and sign-release.sh. Each
+# prints why it refused on stderr and returns 1.
+
+# The workflow whose attestation a repository's macOS builds must carry.
+signer_workflow() {
+  if [[ "$1" == "piekstra/cli-common" ]]; then
+    echo "keyread-release.yml"
+  else
+    echo "release.yml"
+  fi
+}
+
+# The commit `tag` names in `repo`, printed when the tag is an annotated tag
+# signed by a key in signing/allowed_signers (never the key the tag
+# carries), and its commit is on the repository's default branch. `root` is
+# the cli-common checkout, `dir` a new directory for the fetch.
+verified_tag_commit() {
+  local repo=$1 tag=$2 root=$3 dir=$4 commit branch status
+  git init -q --bare "$dir"
+  if ! git -C "$dir" fetch -q --no-tags --depth=1 --filter=blob:none \
+    "https://github.com/$repo" "+refs/tags/$tag:refs/tags/$tag" 2>/dev/null; then
+    echo "refused $repo $tag: the tag cannot be fetched" >&2
+    return 1
+  fi
+  if [[ "$(git -C "$dir" cat-file -t "refs/tags/$tag")" != "tag" ]]; then
+    echo "refused $repo $tag: not an annotated tag" >&2
+    return 1
+  fi
+  if ! git -C "$dir" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$root/signing/allowed_signers" \
+    verify-tag "refs/tags/$tag" >/dev/null 2>&1; then
+    echo "refused $repo $tag: the tag is not signed by a key in signing/allowed_signers" >&2
+    return 1
+  fi
+  commit=$(git -C "$dir" rev-parse "refs/tags/$tag^{commit}")
+  branch=$(gh api "repos/$repo" --jq .default_branch)
+  status=$(gh api "repos/$repo/compare/$commit...$branch" --jq .status 2>/dev/null || true)
+  if [[ "$status" != "ahead" && "$status" != "identical" ]]; then
+    echo "refused $repo $tag: its commit $commit is not on $branch" >&2
+    return 1
+  fi
+  echo "$commit"
+}
+
+# Whether `file` carries a GitHub artifact attestation from `repo`'s own
+# release workflow, run on a GitHub-hosted runner for `tag` at `commit`.
+attested() {
+  local repo=$1 tag=$2 commit=$3 file=$4 workflow
+  workflow=$(signer_workflow "$repo")
+  if ! gh attestation verify "$file" --repo "$repo" \
+    --signer-workflow "$repo/.github/workflows/$workflow" \
+    --source-ref "refs/tags/$tag" --source-digest "$commit" \
+    --deny-self-hosted-runners >/dev/null 2>&1; then
+    echo "refused $repo $tag: $(basename "$file") has no attestation from $workflow at $tag ($commit)" >&2
+    return 1
+  fi
+}
+
+# Whether `bin` is a binary that `repo` declares at `commit`: a [[bin]] name
+# or a package name in its root Cargo.toml or a workspace member's, so a
+# release of one repository can never be signed as another's CLI.
+declares_bin() {
+  local repo=$1 commit=$2 bin=$3 root=$4 manifests member
+  manifest_at() {
+    gh api "repos/$repo/contents/$1?ref=$commit" --jq .content 2>/dev/null | base64 --decode
+  }
+  if ! manifests=$(manifest_at Cargo.toml); then
+    echo "refused $repo: no Cargo.toml at $commit" >&2
+    return 1
+  fi
+  while IFS= read -r member; do
+    [[ "$member" =~ ^[A-Za-z0-9_./-]+$ && "$member" != *..* ]] || continue
+    manifests+=$'\n\x1e\n'$(manifest_at "$member/Cargo.toml" || true)
+  done < <(printf '%s' "$manifests" | python3 -I -c '
+import sys, tomllib
+for m in tomllib.loads(sys.stdin.read()).get("workspace", {}).get("members", []):
+    print(m)' 2>/dev/null)
+  if ! printf '%s' "$manifests" | python3 -I "$root/scripts/lib/cargo_bins.py" | grep -qx -- "$bin"; then
+    echo "refused $repo: no binary named $bin in its Cargo manifests at $commit" >&2
+    return 1
+  fi
+}

@@ -1760,6 +1760,7 @@ name = "pk-keyread"
 version = "1.0.0"
 dependencies = [
  "core-foundation 0.10.1",
+ "libc",
  "security-framework 3.7.0",
  "zeroize",
 ]

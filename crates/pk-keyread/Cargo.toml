@@ -27,3 +27,4 @@ zeroize = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 core-foundation = "0.10"
+libc = { workspace = true }

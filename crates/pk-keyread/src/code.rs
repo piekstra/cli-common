@@ -1,5 +1,13 @@
-//! The code-signature checks: the helper's of its parent, and a CLI's of the
-//! helper it spawned.
+//! The code-signature checks, made on a process's audit token or on a file.
+//!
+//! A token names a pid and its pid version, which `exec` changes; macOS
+//! finds no code for a token whose version is gone (`errSecCSNoSuchCode`).
+//! The tokens checked are a Mach message's (`crate::mach`), as the sender
+//! had it when it sent, and a suspended child's ([`token_of`]), which cannot
+//! change until it runs.
+//!
+//! A Unix socket's peer token would not do: macOS gives the peer's token as
+//! it is when asked, not as it was when the peer connected or listened.
 
 use std::fmt;
 use std::path::Path;
@@ -20,12 +28,13 @@ use crate::{requirement, valid_identifier, HELPER_IDENTIFIER};
 const DYNAMIC_INFORMATION: u32 = 1 << 3;
 /// `kSecCodeSignatureAdhoc`, in the static flags.
 const ADHOC: i64 = 1 << 1;
-/// `CS_VALID` and `CS_RUNTIME`, in the running process's status.
+/// `CS_VALID` and `CS_RUNTIME`, in the running process's status; the code
+/// directory's runtime flag is the same bit.
 const CS_VALID: i64 = 0x1;
 const CS_RUNTIME: i64 = 0x1_0000;
-/// `TASK_AUDIT_TOKEN` and its size in `natural_t`s.
-const TASK_AUDIT_TOKEN: u32 = 15;
-const AUDIT_TOKEN_COUNT: u32 = 8;
+/// `TASK_AUDIT_TOKEN` and its count of `natural_t` (mach/task_info.h).
+const TASK_AUDIT_TOKEN: i32 = 15;
+const TASK_AUDIT_TOKEN_COUNT: u32 = 8;
 
 #[link(name = "Security", kind = "framework")]
 extern "C" {
@@ -45,19 +54,55 @@ extern "C" {
 extern "C" {
     static mach_task_self_: u32;
     fn task_name_for_pid(target: u32, pid: i32, name: *mut u32) -> i32;
-    fn task_info(task: u32, flavor: u32, out: *mut u32, count: *mut u32) -> i32;
+    fn task_info(task: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
     fn mach_port_deallocate(task: u32, name: u32) -> i32;
     fn getppid() -> i32;
 }
 
-/// Why a process was not answered.
+/// An `audit_token_t`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Token([u32; 8]);
+
+impl Token {
+    /// The pid it names.
+    pub fn pid(&self) -> u32 {
+        self.0[5]
+    }
+
+    pub(crate) fn from_words(words: [u32; 8]) -> Token {
+        Token(words)
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.0.iter().flat_map(|w| w.to_ne_bytes()).collect()
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Token(pid {}, version {})", self.0[5], self.0[7])
+    }
+}
+
+/// What a checked process must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// A family CLI: any [`valid_identifier`].
+    Cli,
+    /// The helper: [`HELPER_IDENTIFIER`].
+    Helper,
+}
+
+/// Why a process or file was not accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// The helper was not started by a process that still runs.
-    NoParent,
-    /// The parent's audit token could not be read (a Mach status).
+    /// macOS gave no token for the process (a `kern_return_t`).
     Token(i32),
-    /// macOS gave no code object for the process (an OSStatus).
+    /// The process is not the one it must be: not the helper's parent, or
+    /// not the child the CLI spawned.
+    WrongProcess,
+    /// macOS has no code for the token, as after the process exec'd (an
+    /// OSStatus).
     Guest(i32),
     Unsigned,
     AdHoc,
@@ -70,73 +115,74 @@ pub enum Refusal {
     Identifier(String),
     /// The signature does not satisfy the requirement (an OSStatus).
     Requirement(i32),
-    /// The parent exited while it was checked.
-    ParentChanged,
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Refusal::NoParent => f.write_str("no parent process to answer"),
-            Refusal::Token(kr) => write!(f, "the parent's audit token is unreadable (mach {kr})"),
-            Refusal::Guest(st) => write!(f, "macOS has no code object for the process ({st})"),
-            Refusal::Unsigned => f.write_str("the process is not signed"),
-            Refusal::AdHoc => f.write_str("the process is signed ad hoc"),
-            Refusal::NoRuntime => {
-                f.write_str("the process is not signed with the hardened runtime")
-            }
+            Refusal::Token(e) => write!(f, "macOS gave no token for the process ({e})"),
+            Refusal::WrongProcess => f.write_str("not the expected process"),
+            Refusal::Guest(st) => write!(f, "macOS has no code for the process ({st})"),
+            Refusal::Unsigned => f.write_str("not signed"),
+            Refusal::AdHoc => f.write_str("signed ad hoc"),
+            Refusal::NoRuntime => f.write_str("not signed with the hardened runtime"),
             Refusal::Invalid => f.write_str("the running code is not valid"),
             Refusal::Identifier(id) => write!(f, "the identifier {id:?} is not accepted"),
             Refusal::Requirement(st) => {
                 write!(f, "the signature does not satisfy the requirement ({st})")
             }
-            Refusal::ParentChanged => f.write_str("the parent process exited during the check"),
         }
     }
 }
 
-/// The helper's parent, as `(pid, identifier)`, when it passes: signed by
-/// `leaf_sha1` with the hardened runtime and a family CLI's identifier.
-///
-/// The parent is named by its audit token, which holds the pid's version as
-/// well as the pid, so the check is of that process and no other. The pid
-/// is read before the token, and the parent is checked to be the same after
-/// it: a process whose parent exits is moved to launchd, never back, so an
-/// unchanged parent pid means the token is the parent's.
-pub fn check_parent(leaf_sha1: &str) -> Result<(i32, String), Refusal> {
-    let pid = parent_pid();
-    if pid <= 1 {
-        return Err(Refusal::NoParent);
+/// The current audit token of process `pid`.
+pub fn token_of(pid: u32) -> Result<Token, Refusal> {
+    let pid = i32::try_from(pid).map_err(|_| Refusal::WrongProcess)?;
+    let mut name = 0u32;
+    let mut words = [0u32; 8];
+    let mut count = TASK_AUDIT_TOKEN_COUNT;
+    // SAFETY: `name` receives a send right this function releases; `words`
+    // holds the `count` words `task_info` may write.
+    unsafe {
+        let task = mach_task_self_;
+        let kr = task_name_for_pid(task, pid, &mut name);
+        if kr != 0 {
+            return Err(Refusal::Token(kr));
+        }
+        let kr = task_info(name, TASK_AUDIT_TOKEN, words.as_mut_ptr(), &mut count);
+        mach_port_deallocate(task, name);
+        if kr != 0 || count != TASK_AUDIT_TOKEN_COUNT {
+            return Err(Refusal::Token(kr));
+        }
     }
-    let token = audit_token(pid)?;
-    if parent_pid() != pid {
-        return Err(Refusal::ParentChanged);
+    let token = Token(words);
+    if token.pid() != pid as u32 {
+        return Err(Refusal::WrongProcess);
     }
-    let token = CFData::from_buffer(&token);
-    let mut attrs = GuestAttributes::new();
-    attrs.set_audit_token(token.as_concrete_TypeRef());
-    let code = SecCode::copy_guest_with_attribues(None, &attrs, Flags::NONE)
-        .map_err(|e| Refusal::Guest(e.code()))?;
-    let identifier = check_code(&code, None, leaf_sha1)?;
-    Ok((pid, identifier))
+    Ok(token)
 }
 
-/// The helper's parent pid now, to see it has not changed since the check.
-pub fn parent_pid() -> i32 {
+/// This process's parent pid.
+pub fn parent_pid() -> u32 {
     // SAFETY: no arguments, no failure.
-    unsafe { getppid() }
+    unsafe { getppid() as u32 }
 }
 
-/// A child the caller spawned and has not yet waited for, which is
-/// therefore the process `pid` names, when it is the helper: signed by
-/// `leaf_sha1` with the hardened runtime and [`HELPER_IDENTIFIER`].
-pub fn check_child(pid: u32, leaf_sha1: &str) -> Result<(), Refusal> {
-    let pid = i32::try_from(pid).map_err(|_| Refusal::NoParent)?;
+/// The process `token` names, when it is still that image and is signed by
+/// `leaf_sha1` with the hardened runtime and an identifier `expect` accepts:
+/// that identifier.
+pub fn check_token(token: &Token, expect: Expect, leaf_sha1: &str) -> Result<String, Refusal> {
+    let data = CFData::from_buffer(&token.bytes());
     let mut attrs = GuestAttributes::new();
-    attrs.set_pid(pid);
+    attrs.set_audit_token(data.as_concrete_TypeRef());
     let code = SecCode::copy_guest_with_attribues(None, &attrs, Flags::NONE)
         .map_err(|e| Refusal::Guest(e.code()))?;
-    check_code(&code, Some(HELPER_IDENTIFIER), leaf_sha1).map(drop)
+    let info = signing_information(code.as_CFTypeRef(), DYNAMIC_INFORMATION)?;
+    let identifier = judge(&info, expect, leaf_sha1)?;
+    let req = parsed(&identifier, leaf_sha1)?;
+    code.check_validity(Flags::NONE, &req)
+        .map_err(|e| Refusal::Requirement(e.code()))?;
+    Ok(identifier)
 }
 
 /// The file at `path`, before it is installed: signed as `identifier` by
@@ -145,25 +191,17 @@ pub fn check_child(pid: u32, leaf_sha1: &str) -> Result<(), Refusal> {
 pub fn check_file(path: &Path, identifier: &str, leaf_sha1: &str) -> Result<(), Refusal> {
     let url = CFURL::from_path(path, false).ok_or(Refusal::Unsigned)?;
     let code = SecStaticCode::from_path(&url, Flags::NONE).map_err(|e| Refusal::Guest(e.code()))?;
-    let info = signing_information(code.as_CFTypeRef(), 0)?;
-    let Some(found) = info.identifier else {
-        return Err(Refusal::Unsigned);
-    };
-    if info.flags & ADHOC != 0 {
-        return Err(Refusal::AdHoc);
-    }
-    // The code directory's runtime flag is the same bit as the process's.
-    if info.flags & CS_RUNTIME == 0 {
-        return Err(Refusal::NoRuntime);
-    }
+    let mut info = signing_information(code.as_CFTypeRef(), 0)?;
+    // A file has no running status; its code directory carries the flag.
+    info.status = CS_VALID | (info.flags & CS_RUNTIME);
+    let found = judge(&info, Expect::Cli, leaf_sha1).or_else(|e| match e {
+        Refusal::Identifier(id) if id == HELPER_IDENTIFIER => Ok(id),
+        e => Err(e),
+    })?;
     if found != identifier {
         return Err(Refusal::Identifier(found));
     }
-    let text =
-        requirement(identifier, leaf_sha1).ok_or_else(|| Refusal::Identifier(identifier.into()))?;
-    let req: SecRequirement = text
-        .parse()
-        .map_err(|e: security_framework::base::Error| Refusal::Requirement(e.code()))?;
+    let req = parsed(identifier, leaf_sha1)?;
     code.check_validity(
         Flags::STRICT_VALIDATE | Flags::CHECK_ALL_ARCHITECTURES,
         &req,
@@ -171,9 +209,10 @@ pub fn check_file(path: &Path, identifier: &str, leaf_sha1: &str) -> Result<(), 
     .map_err(|e| Refusal::Requirement(e.code()))
 }
 
-fn check_code(code: &SecCode, expected: Option<&str>, leaf_sha1: &str) -> Result<String, Refusal> {
-    let info = signing_information(code.as_CFTypeRef(), DYNAMIC_INFORMATION)?;
-    let Some(identifier) = info.identifier else {
+/// The identifier, when the signature's flags and identifier pass. The
+/// requirement check that follows is what proves them.
+fn judge(info: &Information, expect: Expect, leaf_sha1: &str) -> Result<String, Refusal> {
+    let Some(identifier) = info.identifier.clone() else {
         return Err(Refusal::Unsigned);
     };
     if info.flags & ADHOC != 0 {
@@ -185,23 +224,21 @@ fn check_code(code: &SecCode, expected: Option<&str>, leaf_sha1: &str) -> Result
     if info.status & CS_RUNTIME == 0 {
         return Err(Refusal::NoRuntime);
     }
-    let accepted = match expected {
-        Some(expected) => identifier == expected,
-        None => valid_identifier(&identifier),
+    let accepted = match expect {
+        Expect::Helper => identifier == HELPER_IDENTIFIER,
+        Expect::Cli => valid_identifier(&identifier),
     };
-    if !accepted {
+    if !accepted || requirement(&identifier, leaf_sha1).is_none() {
         return Err(Refusal::Identifier(identifier));
     }
-    let text = requirement(&identifier, leaf_sha1)
-        .ok_or_else(|| Refusal::Identifier(identifier.clone()))?;
-    let req: SecRequirement = text
-        .parse()
-        .map_err(|e: security_framework::base::Error| Refusal::Requirement(e.code()))?;
-    // The running code, against its file and the requirement: the
-    // identifier and flags above were only what decided which requirement.
-    code.check_validity(Flags::NONE, &req)
-        .map_err(|e| Refusal::Requirement(e.code()))?;
     Ok(identifier)
+}
+
+fn parsed(identifier: &str, leaf_sha1: &str) -> Result<SecRequirement, Refusal> {
+    let text =
+        requirement(identifier, leaf_sha1).ok_or_else(|| Refusal::Identifier(identifier.into()))?;
+    text.parse()
+        .map_err(|e: security_framework::base::Error| Refusal::Requirement(e.code()))
 }
 
 struct Information {
@@ -251,59 +288,35 @@ fn signing_information(
     })
 }
 
-/// The audit token of the process `pid`, as the bytes of an
-/// `audit_token_t`.
-fn audit_token(pid: i32) -> Result<Vec<u8>, Refusal> {
-    let mut name = 0u32;
-    // SAFETY: `name` is written alone; the task port is this process's.
-    let kr = unsafe { task_name_for_pid(mach_task_self_, pid, &mut name) };
-    if kr != 0 {
-        return Err(Refusal::Token(kr));
-    }
-    let mut token = [0u32; AUDIT_TOKEN_COUNT as usize];
-    let mut count = AUDIT_TOKEN_COUNT;
-    // SAFETY: `token` holds `count` natural_t's, as TASK_AUDIT_TOKEN writes.
-    let kr = unsafe { task_info(name, TASK_AUDIT_TOKEN, token.as_mut_ptr(), &mut count) };
-    // SAFETY: the name port was given to this process above.
-    unsafe { mach_port_deallocate(mach_task_self_, name) };
-    if kr != 0 || count != AUDIT_TOKEN_COUNT {
-        return Err(Refusal::Token(kr));
-    }
-    Ok(token.iter().flat_map(|w| w.to_ne_bytes()).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `cargo test` runs this binary ad hoc signed, and its parent is cargo,
-    /// ad hoc signed too: neither passes, and nothing is read.
+    /// `cargo test` runs this binary ad hoc signed: it passes as neither a CLI
+    /// nor the helper.
+    /// `cargo test` runs this binary ad hoc signed: it passes as neither a CLI
+    /// nor the helper.
     #[test]
-    fn an_ad_hoc_parent_is_refused() {
-        let refusal = check_parent(crate::CALLER_LEAF_SHA1).unwrap_err();
-        assert!(
-            matches!(
-                refusal,
-                Refusal::AdHoc | Refusal::Unsigned | Refusal::NoRuntime
-            ),
-            "{refusal:?}"
-        );
+    fn an_ad_hoc_process_is_refused() {
+        let me = token_of(std::process::id()).unwrap();
+        assert_eq!(me.pid(), std::process::id());
+        for expect in [Expect::Cli, Expect::Helper] {
+            let refusal = check_token(&me, expect, crate::CALLER_LEAF_SHA1).unwrap_err();
+            assert!(
+                matches!(refusal, Refusal::AdHoc | Refusal::NoRuntime),
+                "{refusal:?}"
+            );
+        }
     }
 
+    #[test]
+    fn no_process_no_token() {
+        assert!(token_of(0x7fff_fff0).is_err());
+    }
     #[test]
     fn the_test_binary_is_no_release_build() {
         let me = std::env::current_exe().unwrap();
         let refusal = check_file(&me, "medrec", crate::CALLER_LEAF_SHA1).unwrap_err();
         assert!(matches!(refusal, Refusal::AdHoc), "{refusal:?}");
-    }
-
-    #[test]
-    fn this_process_is_not_the_helper() {
-        let me = std::process::id();
-        let refusal = check_child(me, crate::CALLER_LEAF_SHA1).unwrap_err();
-        assert!(
-            matches!(refusal, Refusal::AdHoc | Refusal::NoRuntime),
-            "{refusal:?}"
-        );
     }
 }

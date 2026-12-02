@@ -3,21 +3,22 @@
 //!
 //! A family CLI signed by a certificate with no Apple team ID needs a
 //! `cdhash:` entry in its keychain item's partition list for every build,
-//! so every release raises one dialog per CLI. `pk-keyread` is built and
-//! granted once. A CLI spawns it, and it hands the CLI its own vault key
-//! over the CLI's pipe, after checking the CLI's running code signature:
+//! so every release used to raise one dialog per CLI. `pk-keyread` is built
+//! and granted once, and hands each release-signed CLI its own vault key:
 //!
-//! - **Who asks.** The helper's parent, read from its audit token
-//!   ([`code::check_parent`]). It must be signed by the certificate whose
-//!   SHA-1 is [`CALLER_LEAF_SHA1`], with the hardened runtime, and an
-//!   identifier that names a family CLI ([`valid_identifier`]).
+//! - **The channel.** Mach messages between the CLI and the helper it
+//!   spawns ([`client::ask`], [`mach`]). Each message carries the audit
+//!   token its sender had when it sent it, so each side checks the image
+//!   that sent, which no later `exec` changes.
+//! - **Who asks.** The helper's parent, whose request's token must pass
+//!   [`code::check_token`]: signed by the leaf whose SHA-1 is
+//!   [`CALLER_LEAF_SHA1`], with the hardened runtime, and an identifier that
+//!   names a family CLI ([`valid_identifier`]).
 //! - **What it gets.** Only the item [`service_for`] its identifier names, at
 //!   [`KEY_ACCOUNT`]. A CLI cannot ask for another's.
-//! - **Where it goes.** The helper's stdout, which must be a pipe or socket,
-//!   so the key never lands in a file or on a terminal.
-//! - **Who answers.** The CLI checks the helper the same way before it reads
-//!   a byte ([`code::check_child`]), so a program put at the helper's path
-//!   cannot hand a CLI a key of its choosing.
+//! - **Who answers.** The CLI checks the helper while it is suspended from
+//!   its spawn, and every message from it, so a program put at the helper's
+//!   path never runs and cannot hand a CLI a key of its choosing.
 //!
 //! `docs/keyread.md` has the threat model.
 
@@ -44,8 +45,8 @@ pub fn helper_path(home: &Path) -> PathBuf {
     home.join(HELPER_PATH_IN_HOME)
 }
 
-/// How the helper ends, as its exit status. Only [`Answer::Found`] writes
-/// anything to stdout: the key item's bytes, nothing else.
+/// What the helper answers: the first byte it sends, and its exit status.
+/// Only [`Answer::Found`] is followed by anything: the key item's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Found,
@@ -56,7 +57,7 @@ pub enum Answer {
     /// (`quiet`), or the keychain is locked.
     NeedsPerson,
     /// The caller did not pass the signature check, or is not the helper's
-    /// parent any more, or stdout is not a pipe. Nothing was read.
+    /// parent. Nothing was read, or nothing was sent.
     Refused,
     /// The person declined the dialog.
     Denied,
@@ -124,7 +125,11 @@ pub fn requirement(identifier: &str, leaf_sha1: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+pub mod client;
+#[cfg(target_os = "macos")]
 pub mod code;
+#[cfg(target_os = "macos")]
+pub mod mach;
 
 #[cfg(test)]
 mod tests {
