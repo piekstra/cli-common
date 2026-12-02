@@ -198,10 +198,13 @@ refuses `--json` has no result to carry it.
 ```
 
 On macOS an up-to-date build that is not release-signed adds
-`"release_signed_available": true` when cli-common has a release-signed build of its
-version; `self-update -y` then puts that build in its place and reports
-`{"updated": true, "version": <the same>, "release_signed": true}`. Without `-y` nothing
-is replaced. An install's result carries `release_signed` (`docs/keyread.md`).
+`release_signed_available` (`true` or `false`: whether cli-common has a release-signed
+build of its version) to `--check --json` and to `self-update --json`'s result, and
+`"release_signed_lookup": "failed"` when that lookup failed. On a terminal `self-update`
+asks before putting that build in place; `-y` puts it in place without asking;
+otherwise, `--json` included, nothing is replaced. A replacement reports
+`{"updated": true, "version": <the same>, "release_signed": true}`. An install's result
+carries `release_signed` (`docs/keyread.md`).
 
 ### 1.5 Exit codes
 

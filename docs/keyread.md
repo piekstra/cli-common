@@ -200,7 +200,9 @@ row compares what it could do before pk-keyread with what it can do now.
   and the owner is an admin; a same-user process can use either token, since `gh` and
   `cr` read theirs from the keychain with their own grants. `.github/CODEOWNERS` names
   the owner for the signing paths (the two workflows, the `sign-*` scripts and their
-  library, `signing/`, `crates/pk-keyread/` and `crates/pk-cli-selfupdate/`). Turning on
+  library, `signing/`, `crates/pk-keyread/`, `crates/pk-cli-selfupdate/`,
+  `crates/pk-cli-auth/src/keyread.rs`, and the workspace `Cargo.toml` and `Cargo.lock`,
+  which decide the helper's dependencies). Turning on
   code-owner review for `main` would take the bot's approval out of that route. Nothing
   in GitHub's settings stops a process that drives the owner's own admin session: that
   session can change the settings too. What remains is that every change is a commit on

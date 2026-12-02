@@ -106,7 +106,10 @@ is declared in the repository's Cargo manifests, and its archives carry an
 attestation from the repository's own `release.yml`
 (`actions/attest-build-provenance`); a new CLI is added to `signing/family-clis`.
 Tag a release with `git tag -s`. The helper has its own tag,
-`pk-keyread-v<its crate version>`: never move it with cli-common's `v*`.
+`pk-keyread-v<its crate version>`: never move it with cli-common's `v*`. Before signing
+that tag, read what changed in the helper and what it is built from since the last one:
+`git diff pk-keyread-v<previous>..HEAD -- crates/pk-keyread Cargo.toml Cargo.lock` and
+`cargo tree -p pk-keyread --locked -e normal`. The tag vouches for all of it.
 Those read the key without a dialog once the helper is granted; a local
 build still asks. A helper release costs one dialog per vault: change
 `crates/pk-keyread` only when it must, and say so in the CHANGELOG.

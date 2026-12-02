@@ -11,3 +11,7 @@
 /signing/                               @piekstra
 /crates/pk-keyread/                     @piekstra
 /crates/pk-cli-selfupdate/              @piekstra
+/crates/pk-cli-auth/src/keyread.rs      @piekstra
+# The helper's dependencies and any [patch] or source override.
+/Cargo.toml                             @piekstra
+/Cargo.lock                             @piekstra

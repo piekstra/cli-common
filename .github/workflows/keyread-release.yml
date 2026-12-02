@@ -48,6 +48,13 @@ jobs:
           if [ "$GITHUB_REF_NAME" != "$want" ]; then
             echo "the tag $GITHUB_REF_NAME is not the crate's version ($want)" >&2; exit 1
           fi
+          # What the helper was built from, kept on the run.
+          {
+            echo "### pk-keyread's dependencies"
+            echo '```'
+            cargo tree -p pk-keyread --locked -e normal --target all
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           mkdir dist
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked -p pk-keyread --target "$t"
