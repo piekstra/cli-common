@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.42.0 — unreleased
+## v0.42.0 — 2026-12-02
 
 - `pk-cli-auth`: `otp::ZmailMailbox`, a second `Mailbox`: a Zoho Mail mailbox read through `zmail`
   (piekstra/zoho-mail-cli). One look is one call, `zmail code --json --allow-none --max 5 --digits
