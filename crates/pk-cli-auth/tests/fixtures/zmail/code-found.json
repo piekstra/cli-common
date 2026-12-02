@@ -1,0 +1,9 @@
+{
+  "schema": "mail-code/v1",
+  "found": true,
+  "code": "482917",
+  "message": "1000000000000000001",
+  "received_at": "2027-01-15T08:01:00Z",
+  "from": "no-reply@example.com",
+  "subject": "Your verification code"
+}

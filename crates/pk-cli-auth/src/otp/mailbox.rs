@@ -1,8 +1,11 @@
 //! Reading the code out of the mailbox it was sent to, so a login with an
 //! email second factor can finish unattended.
 //!
-//! The family reads Gmail through `gro` (the read-only Google CLI);
-//! [`GroMailbox`] drives it as a subprocess. Agents reach the same mailbox
+//! The family reads Gmail through `gro` (the read-only Google CLI) and a
+//! Zoho Mail mailbox through `zmail` (zoho-mail-cli); [`GroMailbox`] and
+//! [`ZmailMailbox`] drive each as a subprocess. Both take the same
+//! [`MailQuery`]: zmail translates Gmail's `from:`, `subject:` and `after:`
+//! into Zoho's search. Agents reach the same mailbox
 //! through the `gmail_search` MCP tool, which a compiled CLI cannot call, so
 //! the MCP route stays with the agent: it reads the code and passes it to
 //! `auth login --code -`.
@@ -29,7 +32,8 @@ use pk_cli_core::CliError;
 
 use super::code::{extract_code, CodeShape, OtpCode};
 
-/// Which emails carry the provider's code, in Gmail search syntax.
+/// Which emails carry the provider's code, in Gmail search syntax (which
+/// zmail also takes for a Zoho mailbox).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailQuery {
     query: String,
@@ -302,6 +306,127 @@ impl Mailbox for GroMailbox {
     }
 }
 
+/// A Zoho Mail mailbox, read through `zmail` (zoho-mail-cli) as a
+/// [`Mailbox`].
+///
+/// One look is one call: `zmail code --json --allow-none --max 5 --digits
+/// <min>-<max> [--account <id>] -- "<query> after:<t>"`. zmail searches,
+/// reads the code from the subject and Zoho's preview of each hit, newest
+/// first, and from the newest hit's body when no preview carries one, and
+/// answers `mail-code/v1`: `found` and, when found, `code`. The code comes back
+/// on zmail's stdout, never on an argv. zmail reads its sign-in from its own
+/// Keychain vault, so the same one-failure rule as [`GroMailbox`] holds: an
+/// error or a hang stops the reading.
+pub struct ZmailMailbox {
+    program: String,
+    account: Option<String>,
+    timeout: Duration,
+    runner: Box<dyn Runner>,
+}
+
+impl Default for ZmailMailbox {
+    fn default() -> Self {
+        ZmailMailbox::new()
+    }
+}
+
+impl ZmailMailbox {
+    /// `zmail` from `PATH`, its default account, a 30-second limit per call.
+    pub fn new() -> Self {
+        ZmailMailbox {
+            program: "zmail".into(),
+            account: None,
+            timeout: Duration::from_secs(30),
+            runner: Box::new(ProcessRunner),
+        }
+    }
+
+    /// Run a different binary (a full path, or a renamed install).
+    pub fn program(mut self, program: impl Into<String>) -> Self {
+        self.program = program.into();
+        self
+    }
+
+    /// Read a specific mail account of zmail's sign-in: its Zoho account id
+    /// or its address, for the account the provider mails rather than
+    /// zmail's default one.
+    pub fn account(mut self, account: impl Into<String>) -> Result<Self, CliError> {
+        let a = account.into();
+        if a.trim().is_empty()
+            || a.starts_with('-')
+            || a.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(CliError::Usage(format!(
+                "`{a}` is not a zmail account (its id or its address)"
+            )));
+        }
+        self.account = Some(a);
+        Ok(self)
+    }
+
+    /// The limit on each `zmail` call. A call that runs past it is killed and
+    /// the mailbox is not read again in this login.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_runner(mut self, runner: impl Runner + 'static) -> Self {
+        self.runner = Box::new(runner);
+        self
+    }
+
+    fn args(&self, query: &MailQuery, since_unix: u64) -> Vec<String> {
+        let (min, max) = query.shape().bounds();
+        let mut args: Vec<String> = [
+            "code",
+            "--json",
+            "--allow-none",
+            "--max",
+            &MAX_HITS.to_string(),
+            "--digits",
+            &format!("{min}-{max}"),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if let Some(a) = &self.account {
+            args.push("--account".into());
+            args.push(a.clone());
+        }
+        // `--` ends zmail's flags, so the query is never read as an option.
+        args.push("--".into());
+        args.push(query.after(since_unix));
+        args
+    }
+}
+
+impl Mailbox for ZmailMailbox {
+    fn find_code(&self, query: &MailQuery, since_unix: u64) -> Result<Option<OtpCode>, CliError> {
+        let args = self.args(query, since_unix);
+        let out = self.runner.run(&self.program, &args, &[], self.timeout)?;
+        parse_zmail_code(&out)
+    }
+}
+
+/// `zmail code --json --allow-none`'s answer: `{"schema": "mail-code/v1",
+/// "found": false}` or `{…, "found": true, "code": "…"}`. Anything else is a
+/// changed zmail, an error rather than "no mail yet".
+fn parse_zmail_code(out: &str) -> Result<Option<OtpCode>, CliError> {
+    let changed =
+        || CliError::Upstream("`zmail code` answered something other than mail-code/v1".into());
+    let v: serde_json::Value = serde_json::from_str(out).map_err(|_| changed())?;
+    if v["schema"] != "mail-code/v1" {
+        return Err(changed());
+    }
+    match (v["found"].as_bool(), v["code"].as_str()) {
+        (Some(false), _) => Ok(None),
+        (Some(true), Some(code)) => OtpCode::parse(code).map(Some).map_err(|_| changed()),
+        _ => Err(changed()),
+    }
+}
+
 /// One `gro mail search` hit.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Hit {
@@ -393,7 +518,7 @@ mod tests {
             env: &[(String, String)],
             _t: Duration,
         ) -> Result<String, CliError> {
-            assert_eq!(program, "gro");
+            assert!(matches!(program, "gro" | "zmail"));
             self.calls.borrow_mut().push(args.to_vec());
             self.envs.borrow_mut().push(env.to_vec());
             self.outputs.borrow_mut().remove(0)
@@ -570,5 +695,79 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("token expired"), "{err}");
+    }
+
+    const ZMAIL_FOUND: &str = include_str!("../../tests/fixtures/zmail/code-found.json");
+    const ZMAIL_NONE: &str = include_str!("../../tests/fixtures/zmail/code-none.json");
+
+    #[test]
+    fn zmail_reads_the_code_in_one_call_with_the_query_after_its_flags() {
+        let runner = Canned::new(vec![Ok(ZMAIL_FOUND)]);
+        let mb = ZmailMailbox::new().with_runner(runner.clone());
+        let q = query().code_shape(CodeShape::digits(6, 8));
+        let code = mb.find_code(&q, 1_800_000_000).unwrap().unwrap();
+        assert_eq!(code.expose(), "482917");
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0],
+            vec![
+                "code",
+                "--json",
+                "--allow-none",
+                "--max",
+                "5",
+                "--digits",
+                "6-8",
+                "--",
+                r#"from:no-reply@example.com subject:"verification code" after:1800000000"#,
+            ]
+        );
+        assert_eq!(*runner.envs.borrow(), vec![Env::new()]);
+    }
+
+    #[test]
+    fn zmail_with_no_match_yet_is_none() {
+        let runner = Canned::new(vec![Ok(ZMAIL_NONE)]);
+        let mb = ZmailMailbox::new().with_runner(runner);
+        assert_eq!(mb.find_code(&query(), 1).unwrap(), None);
+    }
+
+    #[test]
+    fn zmail_names_the_account_before_the_query() {
+        let runner = Canned::new(vec![Ok(ZMAIL_NONE)]);
+        let mb = ZmailMailbox::new()
+            .account("pat@example.com")
+            .unwrap()
+            .with_runner(runner.clone());
+        mb.find_code(&query(), 1).unwrap();
+        let call = runner.calls.borrow()[0].clone();
+        let at = call.iter().position(|a| a == "--account").unwrap();
+        assert_eq!(call[at + 1], "pat@example.com");
+        assert!(at < call.iter().position(|a| a == "--").unwrap());
+        for bad in ["", "-x", "a b", "a\nb"] {
+            assert!(ZmailMailbox::new().account(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_zmail_failure_or_a_changed_answer_is_an_error() {
+        let runner = Canned::new(vec![Err(CliError::Upstream("`zmail` failed".into()))]);
+        let mb = ZmailMailbox::new().with_runner(runner);
+        assert_eq!(mb.find_code(&query(), 1).unwrap_err().exit_code(), 5);
+        for changed in [
+            "",
+            "not json",
+            r#"{"schema": "mail-code/v2", "found": false}"#,
+            r#"{"schema": "mail-code/v1"}"#,
+            r#"{"schema": "mail-code/v1", "found": true}"#,
+            r#"{"schema": "mail-code/v1", "found": true, "code": "12"}"#,
+        ] {
+            assert_eq!(
+                parse_zmail_code(changed).unwrap_err().exit_code(),
+                5,
+                "{changed}"
+            );
+        }
     }
 }

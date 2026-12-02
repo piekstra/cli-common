@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.42.0 — unreleased
+
+- `pk-cli-auth`: `otp::ZmailMailbox`, a second `Mailbox`: a Zoho Mail mailbox read through `zmail`
+  (piekstra/zoho-mail-cli). One look is one call, `zmail code --json --allow-none --max 5 --digits
+  <min>-<max> [--account <id>] -- "<query> after:<t>"`, taking the same Gmail-style `MailQuery` as
+  `GroMailbox`; the code comes back on zmail's stdout. `found: false` is no mail yet; any failure or
+  an answer that is not `mail-code/v1` stops the reading, as for gro. `CodeShape::bounds` gives a
+  shape's lengths. Additive: `GroMailbox` is unchanged.
+
 ## v0.41.0 — 2026-12-02
 
 - `pk-keyread` (new, its own version 1.0.0): the one program holding the Keychain grant for every

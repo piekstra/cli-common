@@ -113,6 +113,11 @@ impl CodeShape {
             max_digits: max,
         }
     }
+
+    /// The shortest and longest length, in digits.
+    pub fn bounds(&self) -> (usize, usize) {
+        (self.min_digits, self.max_digits)
+    }
 }
 
 impl Default for CodeShape {
