@@ -29,7 +29,40 @@ use std::path::PathBuf;
 use pk_cli_core::CliError;
 use pk_cli_secrets::{AskedRead, QuietRead, Secret};
 
+use serde::{Deserialize, Serialize};
+
 use crate::vault::{KeyStore, KEY_ACCOUNT};
+
+/// What `pk-keyread` did with a read of the vault key: `helper` in
+/// `auth-key/v1`, a closed vocabulary a driver can branch on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HelperAnswer {
+    /// It gave the key.
+    Answered,
+    /// No helper at `~/.local/libexec/pk-keyread`.
+    NotInstalled,
+    /// It refused this build: not release-signed as this CLI.
+    Refused,
+    /// It failed the CLI's check, or the exchange broke.
+    Unavailable,
+    /// The item is there and the helper is not yet granted it.
+    NotGranted,
+    /// The person declined the helper's dialog.
+    Declined,
+    /// No such item.
+    Absent,
+    /// Any other answer.
+    Failed,
+}
+
+/// [`HelperAnswer`], with the reason in words (`helper_detail`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperReport {
+    pub answer: HelperAnswer,
+    pub detail: String,
+}
 
 /// `errSecUserCanceled`: what a declined dialog reports.
 const USER_CANCELED: i32 = -128;
@@ -46,18 +79,25 @@ enum Said {
     /// The person declined the helper's dialog.
     Denied,
     /// Anything else, and why: read directly, as before.
-    Nothing(String),
+    Nothing(HelperAnswer, String),
 }
 
 impl Said {
     /// What `auth key` reports of it.
-    fn report(&self) -> String {
-        match self {
-            Said::Key(_) => "answered with the key".into(),
-            Said::NeedsPerson => "the item needs a person: not yet granted to the helper".into(),
-            Said::Denied => "the helper's dialog was declined".into(),
-            Said::Nothing(why) => why.clone(),
-        }
+    fn report(&self) -> HelperReport {
+        let (answer, detail) = match self {
+            Said::Key(_) => (HelperAnswer::Answered, "answered with the key".into()),
+            Said::NeedsPerson => (
+                HelperAnswer::NotGranted,
+                "the item needs a person: not yet granted to the helper".into(),
+            ),
+            Said::Denied => (
+                HelperAnswer::Declined,
+                "the helper's dialog was declined".into(),
+            ),
+            Said::Nothing(answer, why) => (*answer, why.clone()),
+        };
+        HelperReport { answer, detail }
     }
 }
 
@@ -68,7 +108,7 @@ pub struct ViaHelper<K> {
     direct: K,
     asker: Option<Asker>,
     /// What the helper said to the last read of the key, for `auth key`.
-    last: std::sync::Mutex<Option<String>>,
+    last: std::sync::Mutex<Option<HelperReport>>,
 }
 
 impl<K: KeyStore> ViaHelper<K> {
@@ -94,14 +134,14 @@ impl<K: KeyStore> ViaHelper<K> {
 
     fn ask(&self, account: &str, quiet: bool) -> Said {
         if account != KEY_ACCOUNT {
-            return Said::Nothing("not the vault key".into());
+            return Said::Nothing(HelperAnswer::Failed, "not the vault key".into());
         }
         let said = match &self.asker {
             Some(asker) => asker(quiet),
-            None => Said::Nothing(format!(
-                "not installed at ~/{}",
-                pk_keyread::HELPER_PATH_IN_HOME
-            )),
+            None => Said::Nothing(
+                HelperAnswer::NotInstalled,
+                format!("not installed at ~/{}", pk_keyread::HELPER_PATH_IN_HOME),
+            ),
         };
         *self
             .last
@@ -125,7 +165,7 @@ impl<K: KeyStore> ViaHelper<K> {
     fn asking(&self, account: &str) -> Result<Said, CliError> {
         Ok(match self.quietly(account)? {
             Said::NeedsPerson => match self.ask(account, false) {
-                Said::Nothing(_) => Said::NeedsPerson,
+                Said::Nothing(..) => Said::NeedsPerson,
                 said => said,
             },
             said => said,
@@ -140,22 +180,25 @@ fn ask_helper(helper: &std::path::Path, quiet: bool, leaf: &str) -> Said {
     match ask(helper, quiet, leaf, &[]) {
         Reply::Key(bytes) => match std::str::from_utf8(&bytes) {
             Ok(text) => Said::Key(Secret::new(text)),
-            Err(_) => Said::Nothing("the key it gave is not text".into()),
+            Err(_) => Said::Nothing(HelperAnswer::Failed, "the key it gave is not text".into()),
         },
         Reply::Answer(Answer::NeedsPerson) => Said::NeedsPerson,
         Reply::Answer(Answer::Denied) => Said::Denied,
         Reply::Answer(Answer::Refused) => Said::Nothing(
+            HelperAnswer::Refused,
             "refused this build: not signed by the release certificate as this CLI".into(),
         ),
-        Reply::Answer(Answer::Absent) => Said::Nothing("no such item".into()),
-        Reply::Answer(other) => Said::Nothing(format!("answered {other:?}")),
-        Reply::Unavailable(why) => Said::Nothing(format!("not used: {why}")),
+        Reply::Answer(Answer::Absent) => Said::Nothing(HelperAnswer::Absent, "no such item".into()),
+        Reply::Answer(other) => Said::Nothing(HelperAnswer::Failed, format!("answered {other:?}")),
+        Reply::Unavailable(why) => {
+            Said::Nothing(HelperAnswer::Unavailable, format!("not used: {why}"))
+        }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 fn ask_helper(_helper: &std::path::Path, _quiet: bool, _leaf: &str) -> Said {
-    Said::Nothing("macOS only".into())
+    Said::Nothing(HelperAnswer::Unavailable, "macOS only".into())
 }
 
 fn declined() -> CliError {
@@ -168,7 +211,7 @@ impl<K: KeyStore> KeyStore for ViaHelper<K> {
             Said::Key(key) => Ok(Some(key)),
             Said::Denied => Err(declined()),
             // Locked, or no one to ask: the direct read reports it as before.
-            Said::NeedsPerson | Said::Nothing(_) => self.direct.get(account),
+            Said::NeedsPerson | Said::Nothing(..) => self.direct.get(account),
         }
     }
 
@@ -184,7 +227,7 @@ impl<K: KeyStore> KeyStore for ViaHelper<K> {
         match self.quietly(account)? {
             Said::Key(key) => Ok(QuietRead::Found(key)),
             Said::NeedsPerson => Ok(QuietRead::NeedsPerson),
-            Said::Denied | Said::Nothing(_) => self.direct.get_quiet(account),
+            Said::Denied | Said::Nothing(..) => self.direct.get_quiet(account),
         }
     }
 
@@ -197,7 +240,7 @@ impl<K: KeyStore> KeyStore for ViaHelper<K> {
             Said::NeedsPerson => Ok(AskedRead::Refused {
                 status: INTERACTION_NOT_ALLOWED,
             }),
-            Said::Nothing(_) => self.direct.get_asking(account),
+            Said::Nothing(..) => self.direct.get_asking(account),
         }
     }
 
@@ -205,7 +248,7 @@ impl<K: KeyStore> KeyStore for ViaHelper<K> {
         self.direct.keychain_service()
     }
 
-    fn helper(&self) -> Option<String> {
+    fn helper(&self) -> Option<HelperReport> {
         self.last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -293,7 +336,7 @@ mod tests {
             Some(impostor(dir.path())),
             pk_keyread::CALLER_LEAF_SHA1,
         );
-        assert!(matches!(keys.ask("session", false), Said::Nothing(_)));
+        assert!(matches!(keys.ask("session", false), Said::Nothing(..)));
         assert_eq!(keys.get("session").unwrap().unwrap().expose(), "s");
     }
 
@@ -302,17 +345,32 @@ mod tests {
         let keys = ViaHelper::with_helper(direct(), None, pk_keyread::CALLER_LEAF_SHA1);
         assert_eq!(keys.helper(), None, "nothing asked yet");
         keys.get(KEY_ACCOUNT).unwrap();
-        assert!(keys.helper().unwrap().starts_with("not installed"));
+        let report = keys.helper().unwrap();
+        assert_eq!(report.answer, HelperAnswer::NotInstalled);
+        assert!(report.detail.starts_with("not installed"), "{report:?}");
         let (keys, _) = faked(
             direct(),
-            || Said::Nothing("not used: signed ad hoc".into()),
+            || Said::Nothing(HelperAnswer::Unavailable, "not used: signed ad hoc".into()),
             || panic!("asked with a dialog"),
         );
         keys.get_quiet(KEY_ACCOUNT).unwrap();
-        assert_eq!(keys.helper().as_deref(), Some("not used: signed ad hoc"));
+        assert_eq!(
+            keys.helper(),
+            Some(HelperReport {
+                answer: HelperAnswer::Unavailable,
+                detail: "not used: signed ad hoc".into()
+            })
+        );
         let (keys, _) = faked(direct(), helper_key, || panic!("asked with a dialog"));
         keys.get(KEY_ACCOUNT).unwrap();
-        assert_eq!(keys.helper().as_deref(), Some("answered with the key"));
+        assert_eq!(
+            keys.helper().map(|r| r.answer),
+            Some(HelperAnswer::Answered)
+        );
+        assert_eq!(
+            serde_json::to_value(HelperAnswer::NotGranted).unwrap(),
+            serde_json::json!("not_granted")
+        );
     }
 
     #[test]
@@ -488,7 +546,7 @@ mod tests {
     fn anything_else_from_the_helper_reads_directly() {
         let (keys, _) = faked(
             direct(),
-            || Said::Nothing("unavailable".into()),
+            || Said::Nothing(HelperAnswer::Unavailable, "unavailable".into()),
             || panic!("asked with a dialog"),
         );
         assert_eq!(

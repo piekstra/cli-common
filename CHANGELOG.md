@@ -35,10 +35,14 @@
   is one, after checking it against the requirement the helper pins, and never re-signs it. With none,
   or when it cannot be fetched, it installs the repository's own build, re-signed as before, and says
   why and that macOS will ask. An up-to-date build that is not release-signed is told when a
-  release-signed build of its version exists (`release_signed_available` in `self-update/v1`), and
-  `self-update -y` replaces it; `--json` adds `release_signed` to an install's result.
-- `pk-cli-auth`: `auth key` says what `pk-keyread` answered, or why it was not used (`helper` in
-  `auth-key/v1`, a `pk-keyread:` line in text).
+  release-signed build of its version exists (`release_signed_available` in `self-update/v1`, true or
+  false; `release_signed_lookup: "failed"` when it could not be looked up). On a terminal
+  `self-update` asks before replacing it; `-y` replaces it without asking; otherwise it is only
+  offered. `--json` adds `release_signed` to an install's result.
+- `sign.yml`: every refusal is a warning annotation and a line in the run's summary.
+- `pk-cli-auth`: `auth key` says what `pk-keyread` did with the read: `helper` in `auth-key/v1` from a
+  closed set (`answered`, `not_installed`, `refused`, `unavailable`, `not_granted`, `declined`,
+  `absent`, `failed`), the reason in `helper_detail` and a `pk-keyread:` line in text.
 - CI: every action pinned to a commit, and checkouts without persisted credentials.
 
 ## v0.40.0 — 2026-11-29

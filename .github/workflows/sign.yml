@@ -48,7 +48,11 @@ jobs:
           REPO: ${{ inputs.repo }}
           TAG: ${{ inputs.tag }}
         run: |
-          work=$(scripts/sign-plan.sh)
+          status=0
+          work=$(scripts/sign-plan.sh 2>"$RUNNER_TEMP/plan.log") || status=$?
+          cat "$RUNNER_TEMP/plan.log" >&2
+          scripts/sign-report.sh "$RUNNER_TEMP/plan.log"
+          if [[ $status != 0 ]]; then exit "$status"; fi
           echo "$work"
           echo "work=$work" >> "$GITHUB_OUTPUT"
 

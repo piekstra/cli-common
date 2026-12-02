@@ -147,7 +147,7 @@ pub trait KeyStore: Send + Sync {
 
     /// What `pk-keyread` said to the last read of the vault key through it,
     /// for `auth key` to report; `None` when no read went to it.
-    fn helper(&self) -> Option<String> {
+    fn helper(&self) -> Option<crate::keyread::HelperReport> {
         None
     }
 }
@@ -260,7 +260,7 @@ impl<K: KeyStore + ?Sized> KeyStore for std::sync::Arc<K> {
         (**self).keychain_service()
     }
 
-    fn helper(&self) -> Option<String> {
+    fn helper(&self) -> Option<crate::keyread::HelperReport> {
         (**self).helper()
     }
 }

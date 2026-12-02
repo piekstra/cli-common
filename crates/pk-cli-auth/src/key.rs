@@ -125,11 +125,13 @@ pub struct KeyCheck {
     /// The running binary's signature, on macOS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<Signing>,
-    /// What `pk-keyread` said to this read: the key, or why it was not used
-    /// (not installed, this build refused, failed its check). Absent when the
-    /// read did not go to it.
+    /// What `pk-keyread` did with this read. Absent when the read did not go
+    /// to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub helper: Option<String>,
+    pub helper: Option<crate::keyread::HelperAnswer>,
+    /// `helper`'s reason in words, for a person: not a contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_detail: Option<String>,
     /// Why the command fails, printed as `error` in JSON mode.
     #[serde(skip)]
     failure: Option<CliError>,
@@ -186,8 +188,8 @@ impl KeyCheck {
         if let Some(signing) = &self.signing {
             text.push_str(&format!("Signed:        {signing}\n"));
         }
-        if let Some(helper) = &self.helper {
-            text.push_str(&format!("pk-keyread:    {helper}\n"));
+        if let Some(detail) = &self.helper_detail {
+            text.push_str(&format!("pk-keyread:    {detail}\n"));
         }
         text
     }
@@ -269,6 +271,7 @@ pub fn check_item(
         End::Failed(e) => (KeyOutcome::Failed, Some(e)),
     };
     let read = outcome == KeyOutcome::Read;
+    let helper = keys.helper();
     Ok(KeyCheck {
         schema: "auth-key/v1".into(),
         read,
@@ -284,7 +287,8 @@ pub fn check_item(
         grant,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         signing: signing::running_binary(),
-        helper: keys.helper(),
+        helper: helper.as_ref().map(|r| r.answer),
+        helper_detail: helper.map(|r| r.detail),
         failure,
     })
 }

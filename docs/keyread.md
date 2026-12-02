@@ -110,7 +110,8 @@ and one dialog per vault.
   (`<bin>-<arch>-apple-darwin.tar.gz`), each with its `.sha256` and attestation; one
   still missing an architecture is refused, and a later run signs it.
   A dispatch whose release is refused fails the run; a lookup that fails for any reason
-  but a 404 is logged and the release skipped. `scripts/sign-release.sh` requires a
+  but a 404 is logged and the release skipped. Every refusal is a warning annotation on
+  the run and a line in its summary (`scripts/sign-report.sh`). `scripts/sign-release.sh` requires a
   `.sha256` for each archive and checks it, checks that the list names the binary for the
   repository, and replaces a draft left by a run that
   stopped before publishing. It signs the binary
@@ -132,10 +133,12 @@ and one dialog per vault.
   re-signed. A signed build that fails the check is an error, and nothing is installed.
   With no signed build yet, or when it cannot be fetched, it installs the repository's
   own build, re-signed with `pk-cli-codesign` as before, and says why and that macOS
-  will ask. A CLI already at the latest version but not release-signed is told that a
-  release-signed build of its version exists (`release_signed_available` in
-  `self-update --check --json`); `self-update -y` puts it in place. Without `-y` nothing
-  is replaced, since the running build may be a local one of the same version.
+  will ask. A CLI already at the latest version but not release-signed is told whether a
+  release-signed build of its version exists (`release_signed_available`, true or false,
+  in `self-update --check --json` and in `self-update --json`'s result;
+  `release_signed_lookup: "failed"` when the lookup failed). On a terminal `self-update`
+  asks before putting it in place; `-y` puts it in place without asking; otherwise
+  nothing is replaced, since the running build may be a local one of the same version.
 - A local build (`make install`, `cargo build`) is signed by `pk-cli-codesign`. The helper
   refuses it, so it reads the key directly and meets a dialog, as every build used to.
 
@@ -188,7 +191,21 @@ row compares what it could do before pk-keyread with what it can do now.
 
 ### What is left
 
-- **Getting code through the release pipeline.** A same-user process can read the
+- **Changing cli-common's `main`.** `sign.yml`, the scripts it runs and
+  `signing/family-clis` are read from cli-common's `main`, and every run there receives
+  the certificate's key. Whoever can change `main` decides what gets signed, with no
+  tag-signing key involved: a change that drops a check, lists another repository, or
+  prints the secret is signed with on the next hourly run. `main` takes a pull request
+  with one approval. The `piekstra-dev` bot has write access and its approval counts,
+  and the owner is an admin; a same-user process can use either token, since `gh` and
+  `cr` read theirs from the keychain with their own grants. `.github/CODEOWNERS` names
+  the owner for the signing paths (the two workflows, the `sign-*` scripts and their
+  library, `signing/`, `crates/pk-keyread/` and `crates/pk-cli-selfupdate/`). Turning on
+  code-owner review for `main` would take the bot's approval out of that route. Nothing
+  in GitHub's settings stops a process that drives the owner's own admin session: that
+  session can change the settings too. What remains is that every change is a commit on
+  `main`, and every signature a run in the public Actions log.
+- **Getting code through a family repository's release.** A same-user process can read the
   owner's GitHub credentials and the `piekstra-dev` bot's token (`gh` and `cr` read
   theirs from the keychain with their own grants). With those it can push to a family
   repository and publish a release, but `sign.yml` signs nothing without a tag signed by
@@ -196,7 +213,7 @@ row compares what it could do before pk-keyread with what it can do now.
   repository's own workflow. Its remaining route is to get code reviewed and merged to
   the default branch, then tag it with the owner's signing key. All of that is visible
   on GitHub and kept in its history.
-- **The tag-signing key is the barrier.** It is `~/.ssh/id_rsa` (`user.signingkey`). If a
+- **For a family repository, the tag-signing key is the barrier.** It is `~/.ssh/id_rsa` (`user.signingkey`). If a
   same-user process can use that key without a person, by reading an unencrypted file or
   through an agent that signs without asking, it can sign a tag itself. The check is then
   only as strong as the review that puts code on the default branch, and the bot's token

@@ -25,8 +25,11 @@
 //! build yet, or when it cannot be fetched (said so on stderr), the CLI's own
 //! build is installed and re-signed with `pk-cli-codesign` as before, and
 //! macOS asks once per keychain item. A CLI that is up to date but not
-//! release-signed is replaced by the release-signed build of its own
-//! version, when there is one.
+//! release-signed is told, by `--check` (`release_signed_available`) and by
+//! `self-update`, when a release-signed build of its version exists. On a
+//! terminal `self-update` asks before putting it in place; `-y` puts it in
+//! place without asking; otherwise nothing is replaced, since the running
+//! build may be a local one of the same version.
 //!
 //! ## Private repos
 //!
@@ -40,7 +43,7 @@
 //! no token, behavior is unchanged from a public-repo check. The token is
 //! never logged.
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::time::Duration;
 
 use pk_cli_core::{output, CliError};
@@ -52,7 +55,10 @@ pub struct SelfUpdateArgs {
     /// Only report whether a newer release exists; don't install it.
     #[arg(long)]
     pub check: bool,
-    /// Don't prompt for confirmation before replacing the binary.
+    /// Don't ask before replacing the binary. Only one replacement asks: an
+    /// up-to-date build that is not release-signed by the release-signed
+    /// build of the same version. Without a terminal and without `-y`, that
+    /// one is only offered.
     #[arg(short = 'y', long)]
     pub yes: bool,
     /// Emit the result as JSON (also implied by a global --json flag).
@@ -125,8 +131,11 @@ pub struct UpdateCheck {
     pub release_url: Option<String>,
     /// On macOS, when nothing newer exists and this build is not
     /// release-signed: whether a release-signed build of this version
-    /// exists, which `self-update -y` puts in its place. `None` otherwise.
+    /// exists, which `self-update -y` puts in its place. `None` otherwise,
+    /// and when the lookup failed.
     pub release_signed_available: Option<bool>,
+    /// That lookup failed (`"release_signed_lookup": "failed"`).
+    pub release_signed_lookup_failed: bool,
     release: Value,
 }
 
@@ -140,11 +149,19 @@ impl UpdateCheck {
             "update_available": self.available,
             "release_url": self.release_url,
         });
+        self.add_same_version(&mut out);
+        out
+    }
+
+    /// The optional, additive `/v1` fields about a release-signed build of
+    /// the running version.
+    fn add_same_version(&self, out: &mut Value) {
         if let Some(signed) = self.release_signed_available {
-            // Optional and additive within `/v1`.
             out["release_signed_available"] = json!(signed);
         }
-        out
+        if self.release_signed_lookup_failed {
+            out["release_signed_lookup"] = json!("failed");
+        }
     }
 }
 
@@ -176,6 +193,7 @@ impl Updater {
                 .and_then(|v| v.as_str())
                 .map(String::from),
             release_signed_available: None,
+            release_signed_lookup_failed: false,
             latest,
             release,
         })
@@ -347,8 +365,11 @@ impl Updater {
         let json_mode = json_mode || args.json;
         let mut check = self.check()?;
         let same = self.same_version_signed(&check);
-        if same == SameVersion::Exists {
-            check.release_signed_available = Some(true);
+        match &same {
+            SameVersion::Exists => check.release_signed_available = Some(true),
+            SameVersion::Absent => check.release_signed_available = Some(false),
+            SameVersion::Unreachable(_) => check.release_signed_lookup_failed = true,
+            SameVersion::NotApplicable => {}
         }
         let say = |line: String| {
             if !quiet {
@@ -383,15 +404,35 @@ impl Updater {
             return Ok(());
         }
 
-        let planned = plan(check.available, same == SameVersion::Exists, args.yes);
+        let interactive = !json_mode && std::io::stdin().is_terminal();
+        let mut planned = plan(
+            check.available,
+            same == SameVersion::Exists,
+            args.yes,
+            interactive,
+        );
+        if planned == Plan::AskSigned {
+            let asked = format!(
+                "{} {} is not release-signed, so macOS asks before it reads the keychain. Replace \
+                 it with the release-signed build of {}?",
+                self.binary, check.current, check.current
+            );
+            planned = if pk_cli_core::confirm::ask(&asked)? {
+                Plan::SignedOfCurrent
+            } else {
+                Plan::OfferSigned
+            };
+        }
         match planned {
-            Plan::UpToDate | Plan::OfferSigned => {
+            Plan::UpToDate | Plan::OfferSigned | Plan::AskSigned => {
                 say(format!("already up to date ({})", check.current));
                 if planned == Plan::OfferSigned {
                     say(offer);
                 }
                 if json_mode {
-                    output::json(&json!({ "updated": false, "version": check.current }));
+                    let mut out = json!({ "updated": false, "version": check.current });
+                    check.add_same_version(&mut out);
+                    output::json(&out);
                 }
                 return Ok(());
             }
@@ -608,6 +649,7 @@ enum Signed {
 
 /// For an up-to-date CLI, the release-signed build of its own version.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum SameVersion {
     /// Something newer exists, the running build is release-signed, or this
     /// is not macOS.
@@ -623,20 +665,24 @@ enum Plan {
     UpToDate,
     Update,
     /// Nothing newer, the running build is not release-signed, and a
-    /// release-signed build of its version exists: say so, and that `-y`
-    /// installs it. It may be a local build of the same version, so it is
-    /// never replaced without being asked.
+    /// release-signed build of its version exists, with no terminal to ask
+    /// on: say so, and that `-y` installs it. It may be a local build of the
+    /// same version, so it is never replaced without being asked.
     OfferSigned,
-    /// As above, with `-y`: put the release-signed build in its place.
+    /// As above, on a terminal: ask.
+    AskSigned,
+    /// As above, with `-y` or a yes: put the release-signed build in its
+    /// place.
     SignedOfCurrent,
 }
 
-fn plan(available: bool, same_version_signed: bool, yes: bool) -> Plan {
-    match (available, same_version_signed, yes) {
-        (true, _, _) => Plan::Update,
-        (false, false, _) => Plan::UpToDate,
-        (false, true, false) => Plan::OfferSigned,
-        (false, true, true) => Plan::SignedOfCurrent,
+fn plan(available: bool, same_version_signed: bool, yes: bool, interactive: bool) -> Plan {
+    match (available, same_version_signed, yes, interactive) {
+        (true, ..) => Plan::Update,
+        (false, false, ..) => Plan::UpToDate,
+        (false, true, true, _) => Plan::SignedOfCurrent,
+        (false, true, false, true) => Plan::AskSigned,
+        (false, true, false, false) => Plan::OfferSigned,
     }
 }
 
@@ -803,11 +849,13 @@ mod tests {
 
     #[test]
     fn a_same_version_signed_build_replaces_this_one_only_when_asked() {
-        assert_eq!(plan(true, false, false), Plan::Update);
-        assert_eq!(plan(true, true, true), Plan::Update);
-        assert_eq!(plan(false, false, true), Plan::UpToDate);
-        assert_eq!(plan(false, true, false), Plan::OfferSigned);
-        assert_eq!(plan(false, true, true), Plan::SignedOfCurrent);
+        assert_eq!(plan(true, false, false, false), Plan::Update);
+        assert_eq!(plan(true, true, true, true), Plan::Update);
+        assert_eq!(plan(false, false, true, true), Plan::UpToDate);
+        assert_eq!(plan(false, true, false, false), Plan::OfferSigned);
+        assert_eq!(plan(false, true, false, true), Plan::AskSigned);
+        assert_eq!(plan(false, true, true, false), Plan::SignedOfCurrent);
+        assert_eq!(plan(false, true, true, true), Plan::SignedOfCurrent);
     }
 
     #[test]
@@ -838,11 +886,18 @@ mod tests {
             available: false,
             release_url: None,
             release_signed_available: None,
+            release_signed_lookup_failed: false,
             release: Value::Null,
         };
         assert!(check.to_json().get("release_signed_available").is_none());
+        assert!(check.to_json().get("release_signed_lookup").is_none());
         check.release_signed_available = Some(true);
         assert_eq!(check.to_json()["release_signed_available"], json!(true));
+        check.release_signed_available = Some(false);
+        assert_eq!(check.to_json()["release_signed_available"], json!(false));
+        check.release_signed_available = None;
+        check.release_signed_lookup_failed = true;
+        assert_eq!(check.to_json()["release_signed_lookup"], json!("failed"));
     }
 
     #[test]
@@ -868,6 +923,7 @@ mod tests {
             available: true,
             release_url: Some("https://example.invalid/rel".into()),
             release_signed_available: None,
+            release_signed_lookup_failed: false,
             release: Value::Null,
         };
         let v = check.to_json();
