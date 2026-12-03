@@ -51,8 +51,9 @@ pub const NO_CLIENT: Reason = Reason::Provider("no_client");
 /// Drive would not list who may open an item. Exit 3.
 pub const PERMISSIONS_HIDDEN: Reason = Reason::Provider("permissions_hidden");
 
-/// An export named an item that is not one of Google's own documents: a
-/// folder, or a file with bytes of its own, which is read as it is. Exit 2.
+/// An export named an item with nothing to export: a folder, a shortcut
+/// named by its own id, a Google type Drive exports in no format (a Form),
+/// or a file with bytes of its own, which is read as it is. Exit 2.
 pub const NOT_EXPORTABLE: Reason = Reason::Provider("not_exportable");
 
 /// The document does not offer the export format asked for (a Sheet as
