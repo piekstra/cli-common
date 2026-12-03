@@ -1326,8 +1326,9 @@ impl Drive {
     /// The file at `rel`, or by the spec's own id any file, downloaded to
     /// `dest` (owner-only) with its md5 checked: the way to read one of two
     /// files that share a name. Its metadata; `None` when nothing is at a
-    /// path, and a wrong id is exit 4. A folder is exit 2, and one of
-    /// Google's own documents exit 2 with reason `google_document`.
+    /// path, and a wrong or trashed id is exit 4. A folder or a shortcut is
+    /// exit 2, reason `not_a_file`; one of Google's own documents is exit 2,
+    /// reason `google_document`.
     pub fn read_file(&self, rel: &str, dest: &Path) -> Result<Option<DriveFile>, CliError> {
         let Some(f) = self.file_at(rel)? else {
             return Ok(None);
@@ -1345,8 +1346,8 @@ impl Drive {
 
     /// Move the file at `rel`, or by the spec's own id any file (one of
     /// Google's documents too), to the trash, and read back that it is
-    /// there. `false` when nothing is at a path; a wrong id is exit 4, a
-    /// folder exit 2.
+    /// there. `false` when nothing is at a path; a wrong or trashed id is
+    /// exit 4; a folder or a shortcut is exit 2, reason `not_a_file`.
     pub fn trash_file(&self, rel: &str) -> Result<bool, CliError> {
         let Some(f) = self.file_at(rel)? else {
             return Ok(false);
@@ -1393,11 +1394,12 @@ impl Drive {
 
     /// The Google document at `rel` (Docs, Sheets, Slides …) converted to
     /// `format`, or by the spec's own id any document. `None` when nothing
-    /// is at a path; a wrong id is exit 4. Drive keeps no md5 of an export,
-    /// so the bytes are not checked as a download's are.
+    /// is at a path; a wrong or trashed id is exit 4. Drive keeps no md5 of
+    /// an export, so the bytes are not checked as a download's are.
     ///
-    /// A folder or a file with bytes of its own is exit 2, reason
-    /// `not_exportable`; a format the document does not offer is exit 2,
+    /// A folder, a shortcut named by its own id, a Google type Drive exports
+    /// in no format (a Form), or a file with bytes of its own is exit 2,
+    /// reason `not_exportable`; a format the document does not offer is exit 2,
     /// reason `export_format`, naming the ones it does; one larger than
     /// Drive's 10 MB export limit is reason `export_too_large`.
     pub fn export(&self, rel: &str, format: ExportFormat) -> Result<Option<Exported>, CliError> {
