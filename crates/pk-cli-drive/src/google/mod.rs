@@ -39,6 +39,7 @@ mod commands;
 mod drive;
 mod endpoints;
 mod error;
+mod export;
 mod files;
 mod pool;
 mod profiles;
@@ -59,6 +60,7 @@ pub use drive::{
     Listing, TreeCopy, MAX_TRANSFERS, SPEC_PREFIX,
 };
 pub use endpoints::Endpoints;
+pub use export::{ExportFormat, Exported};
 pub use files::{md5_file, About, DriveFile, ShortcutDetails, RESUMABLE_ABOVE};
 pub use profiles::{client_entry, token_entry, DriveProfile, ProfileStore};
 pub use sharing::{ItemDetails, Permission, Sharing};

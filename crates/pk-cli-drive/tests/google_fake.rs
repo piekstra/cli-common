@@ -13,8 +13,9 @@ use pk_cli_core::{CliError, Reason};
 use pk_cli_drive::google::fake::{FakeDrive, When, ACCOUNT, MY_DRIVE, ROOT_ID};
 use pk_cli_drive::google::{
     client_entry, token_entry, ClientCommand, Drive, DriveCli, DriveCommand, DriveProfile,
-    DriveSpec, Duplicate, Existing, FolderCommand, ItemKind, Listing, LoginArgs, LogoutArgs,
-    Permission, ProfileStore, ProfilesCommand, Retry, Scope, Sharing, StatusArgs, MAX_TRANSFERS,
+    DriveSpec, Duplicate, Existing, ExportFormat, FolderCommand, ItemKind, Listing, LoginArgs,
+    LogoutArgs, Permission, ProfileStore, ProfilesCommand, Retry, Scope, Sharing, StatusArgs,
+    MAX_TRANSFERS,
 };
 use pk_cli_drive::{reason, Backend, CachePolicy, CachedRemote, RemoteRead, RemoteStore};
 
@@ -2480,4 +2481,82 @@ fn an_item_not_shared_by_this_account_may_hide_who_can_open_it() {
     // And the details still say so.
     let got = h.drive().details("f.txt").unwrap().unwrap();
     assert!(!got.can_share && got.owned_by_me == Some(false));
+}
+
+#[test]
+fn a_google_document_is_exported_in_a_format_it_offers() {
+    let h = Harness::new();
+    h.signed_in();
+    let docs = h.fake.add_folder(ROOT_ID, "docs");
+    let doc = h
+        .fake
+        .add_google(&docs, "Notes", "document", "synthetic text\n");
+    h.fake.add_google(&docs, "Sums", "spreadsheet", "1,2\n");
+    h.fake.add_file(&docs, "a.txt", b"bytes");
+    let d = h.drive();
+
+    let got = d.export("docs/Notes", ExportFormat::Md).unwrap().unwrap();
+    assert_eq!(
+        (got.id.as_str(), got.name.as_str(), got.kind.as_str()),
+        (doc.as_str(), "Notes", "document")
+    );
+    assert_eq!(got.format, ExportFormat::Md);
+    assert_eq!(got.bytes, b"exported as text/markdown\nsynthetic text\n");
+    let got = d.export("docs/Sums", ExportFormat::Csv).unwrap().unwrap();
+    assert_eq!(got.bytes, b"exported as text/csv\n1,2\n");
+    // The spec's own id names a document, with no folder needed.
+    let by_id = DriveSpec::new(ProfileName::parse(PROFILE).unwrap(), &doc).unwrap();
+    let got = h
+        .drive_at(&by_id)
+        .export("", ExportFormat::Docx)
+        .unwrap()
+        .unwrap();
+    assert!(got
+        .bytes
+        .starts_with(b"exported as application/vnd.openxmlformats"));
+
+    // A format the document does not offer names the ones it does.
+    let e = d.export("docs/Sums", ExportFormat::Md).unwrap_err();
+    assert_eq!(
+        (e.exit_code(), e.reason()),
+        (2, Some(reason::EXPORT_FORMAT))
+    );
+    assert_eq!(e.remedy(), Some("export it as one of: pdf, xlsx, csv"));
+    // A file with bytes, or a folder, is read as it is.
+    for rel in ["docs/a.txt", "docs"] {
+        let e = d.export(rel, ExportFormat::Txt).unwrap_err();
+        assert_eq!(
+            (e.exit_code(), e.reason()),
+            (2, Some(reason::NOT_EXPORTABLE)),
+            "{rel}"
+        );
+    }
+    // Nothing there; a wrong id.
+    assert!(d.export("docs/none", ExportFormat::Txt).unwrap().is_none());
+    let missing = DriveSpec::new(ProfileName::parse(PROFILE).unwrap(), "1Nothing_here").unwrap();
+    let e = h
+        .drive_at(&missing)
+        .export("", ExportFormat::Txt)
+        .unwrap_err();
+    assert_eq!(e.exit_code(), 4, "{e}");
+    // Drive's 10 MB limit.
+    h.fake.too_large_to_export(&doc);
+    let e = d.export("docs/Notes", ExportFormat::Pdf).unwrap_err();
+    assert_eq!(
+        (e.exit_code(), e.reason()),
+        (1, Some(reason::EXPORT_TOO_LARGE))
+    );
+    assert!(e.remedy().unwrap().contains("File → Download"), "{e}");
+}
+
+#[test]
+fn an_export_is_retried_like_any_read() {
+    let h = Harness::new();
+    h.signed_in();
+    h.fake.add_google(ROOT_ID, "Notes", "document", "x");
+    let d = h.drive();
+    h.fake
+        .fail_next("/export", 503, "backendError", 2, When::Before);
+    let got = d.export("Notes", ExportFormat::Txt).unwrap().unwrap();
+    assert_eq!(got.bytes, b"exported as text/plain\nx");
 }

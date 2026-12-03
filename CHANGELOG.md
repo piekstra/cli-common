@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.43.0 — 2026-12-03
+
+- `pk-cli-drive`: `Drive::export(rel, format)` converts one of Google's own documents (Docs, Sheets,
+  Slides) with `files.export`, by path or by the spec's own id, and returns `Exported` (id, name,
+  Google type, format, bytes). `ExportFormat` is `txt`, `md`, `html`, `pdf`, `docx`, `xlsx`, `csv`
+  or `pptx`; a format the document's `exportLinks` do not offer is exit 2, reason `export_format`,
+  naming the ones it does. A folder or a file with bytes is exit 2, reason `not_exportable`. Drive
+  keeps no md5 of an export, so it is not checked, and Drive's 10 MB export limit is exit 1, reason
+  `export_too_large`. The fake serves `files.export` and `exportLinks` (`FakeDrive::add_google`,
+  `too_large_to_export`). Additive.
+
 ## v0.42.0 — 2026-12-02
 
 - `pk-cli-auth`: `otp::ZmailMailbox`, a second `Mailbox`: a Zoho Mail mailbox read through `zmail`
