@@ -2559,6 +2559,43 @@ fn an_export_is_retried_like_any_read() {
         .fail_next("/export", 503, "backendError", 2, When::Before);
     let got = d.export("Notes", ExportFormat::Txt).unwrap().unwrap();
     assert_eq!(got.bytes, b"exported as text/plain\nx");
+    // A rate-limit 403 is retried, though the export reads its own 403s.
+    h.fake
+        .fail_next("/export", 403, "userRateLimitExceeded", 2, When::Before);
+    let got = d.export("Notes", ExportFormat::Txt).unwrap().unwrap();
+    assert_eq!(got.bytes, b"exported as text/plain\nx");
+}
+
+#[test]
+fn a_shortcut_a_form_or_a_trashed_document_is_not_exported() {
+    let h = Harness::new();
+    h.signed_in();
+    let doc = h.fake.add_google(ROOT_ID, "Notes", "document", "x");
+    let link = h.fake.add_shortcut(ROOT_ID, "Link", &doc);
+    let form = h.fake.add_google(ROOT_ID, "Survey", "form", "");
+    let at =
+        |id: &str| h.drive_at(&DriveSpec::new(ProfileName::parse(PROFILE).unwrap(), id).unwrap());
+    // Through a path a shortcut is followed to its document; its own id
+    // names the shortcut, which holds nothing to export.
+    let whole = h.drive().listing(Listing::Whole);
+    let got = whole.export("Link", ExportFormat::Txt).unwrap().unwrap();
+    assert_eq!(got.id, doc);
+    for id in [&link, &form] {
+        let e = at(id).export("", ExportFormat::Pdf).unwrap_err();
+        assert_eq!(
+            (e.exit_code(), e.reason()),
+            (2, Some(reason::NOT_EXPORTABLE)),
+            "{e}"
+        );
+        assert!(!e.message().contains("  "), "{e}");
+    }
+    let e = at(&link)
+        .read_file("", &h.tmp.path().join("x"))
+        .unwrap_err();
+    assert_eq!((e.exit_code(), e.reason()), (2, Some(reason::NOT_A_FILE)));
+    h.fake.trash(&doc);
+    let e = at(&doc).export("", ExportFormat::Txt).unwrap_err();
+    assert_eq!(e.exit_code(), 4, "{e}");
 }
 
 #[test]

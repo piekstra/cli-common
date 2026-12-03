@@ -61,3 +61,7 @@ pub const EXPORT_FORMAT: Reason = Reason::Provider("export_format");
 
 /// Google Drive exports at most 10 MB of a document. Exit 1.
 pub const EXPORT_TOO_LARGE: Reason = Reason::Provider("export_too_large");
+
+/// `Drive::read_file` or `Drive::trash_file` named a folder or a shortcut,
+/// not a file. Exit 2.
+pub const NOT_A_FILE: Reason = Reason::Provider("not_a_file");

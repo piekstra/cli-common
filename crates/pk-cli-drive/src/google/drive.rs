@@ -1385,7 +1385,8 @@ impl Drive {
                 } else {
                     "folder"
                 }
-            )));
+            ))
+            .because(crate::reason::NOT_A_FILE));
         }
         Ok(Some(f))
     }
@@ -1404,7 +1405,7 @@ impl Drive {
             return Ok(None);
         };
         let what = format!("exporting {} as {format}", self.shown(&self.abs(rel)));
-        let Some(info) = self.api.export_info(&what, &id)? else {
+        let Some(info) = self.api.export_info(&what, &id)?.filter(|i| !i.trashed) else {
             if Self::segments(rel)?.is_empty() {
                 return Err(self.unknown_item(&what));
             }
@@ -1418,12 +1419,25 @@ impl Drive {
                 ))
                 .because(crate::reason::NOT_EXPORTABLE))
             }
+            Some("shortcut") => {
+                return Err(CliError::Usage(format!(
+                    "{shown} is a shortcut; only one of Google's own documents is exported"
+                ))
+                .because(crate::reason::NOT_EXPORTABLE)
+                .with_remedy("export the document it points at, by its own id"))
+            }
+            Some(kind) if info.export_links.is_empty() => {
+                return Err(CliError::Usage(format!(
+                    "{shown} is a Google {kind}, which Google Drive does not export"
+                ))
+                .because(crate::reason::NOT_EXPORTABLE))
+            }
             Some(kind) => kind.to_string(),
             None => {
                 return Err(CliError::Usage(format!(
-                    "{shown} is a file with bytes of its own ({}); it is read as it is, not                      exported",
-                    info.mime_type
-                ))
+                "{shown} is a file with bytes of its own ({}); it is read as it is, not exported",
+                info.mime_type
+            ))
                 .because(crate::reason::NOT_EXPORTABLE)
                 .with_remedy("read or copy it without the export format"))
             }

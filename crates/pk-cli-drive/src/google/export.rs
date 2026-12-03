@@ -129,6 +129,9 @@ pub(crate) struct ExportInfo {
     pub mime_type: String,
     #[serde(default)]
     pub export_links: BTreeMap<String, String>,
+    /// A trashed document is not exported: it is as gone as a 404.
+    #[serde(default)]
+    pub trashed: bool,
 }
 
 impl ExportInfo {
@@ -154,7 +157,7 @@ impl Api {
         let url = format!("{}/files/{}", self.endpoints.api, id);
         let answer = self.call(what, true, &[404], &|http| {
             http.get(&url)
-                .query(&[("fields", "id,name,mimeType,exportLinks")])
+                .query(&[("fields", "id,name,mimeType,exportLinks,trashed")])
         })?;
         if answer.status == 404 {
             return Ok(None);
