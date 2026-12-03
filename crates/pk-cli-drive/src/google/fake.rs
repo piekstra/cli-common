@@ -172,6 +172,8 @@ struct State {
     hidden_parents: std::collections::HashSet<String>,
     /// Items whose grants Drive refuses to list.
     unlistable: std::collections::HashSet<String>,
+    /// Google items over Drive's export size limit.
+    too_large: std::collections::HashSet<String>,
     /// Whether a grant carries `permissionDetails`.
     grant_details: bool,
     /// How long each Drive request waits before it is answered.
@@ -243,6 +245,7 @@ impl FakeDrive {
             others: Default::default(),
             hidden_parents: Default::default(),
             unlistable: Default::default(),
+            too_large: Default::default(),
             grant_details: false,
             latency: std::time::Duration::ZERO,
             in_flight: 0,
@@ -434,6 +437,19 @@ impl FakeDrive {
         )
     }
 
+    /// Add one of Google's own items of `kind` (`document`, `spreadsheet`,
+    /// `presentation`, …) holding `text`. It lists no bytes and no md5, as
+    /// Drive's do; an export answers with the text, marked with the format
+    /// asked for, so a test can tell what came back.
+    pub fn add_google(&self, parent: &str, name: &str, kind: &str, text: &str) -> String {
+        self.add(
+            parent,
+            name,
+            &format!("application/vnd.google-apps.{kind}"),
+            text.as_bytes().to_vec(),
+        )
+    }
+
     /// Add a shortcut under `parent` to the item `target`; its id. The
     /// target's mime type is taken now, as Drive records it.
     pub fn add_shortcut(&self, parent: &str, name: &str, target: &str) -> String {
@@ -538,6 +554,11 @@ impl FakeDrive {
     /// Refuse to list who may open the item `id` (403).
     pub fn unlistable(&self, id: &str) {
         self.state().unlistable.insert(id.to_string());
+    }
+
+    /// Refuse to export the item, as Drive does one over 10 MB.
+    pub fn too_large_to_export(&self, id: &str) {
+        self.state().too_large.insert(id.to_string());
     }
 
     /// Answer `permissions.list` with `permissionDetails`.
@@ -1044,6 +1065,18 @@ fn route(req: &Request, addr: SocketAddr, s: &mut State) -> Response {
             _ => Response::error(405, "badMethod", "method"),
         };
     }
+    if let Some(id) = path
+        .strip_prefix("/drive/v3/files/")
+        .and_then(|rest| rest.strip_suffix("/export"))
+    {
+        let Some(file) = s.files.get(id).filter(|f| !f.trashed).cloned() else {
+            return Response::error(404, "notFound", &format!("File not found: {id}."));
+        };
+        return match req.method.as_str() {
+            "GET" => export(req, s, &file),
+            _ => Response::error(405, "badMethod", "method"),
+        };
+    }
     if let Some(id) = path.strip_prefix("/drive/v3/files/") {
         // `root` is My Drive's alias wherever a file id goes. Drive answers
         // it with My Drive's own id, which is also what its children name
@@ -1110,9 +1143,79 @@ fn route(req: &Request, addr: SocketAddr, s: &mut State) -> Response {
     Response::error(404, "notFound", "no such endpoint")
 }
 
+/// The MIME types Drive exports a Google item of `mime` as, as its
+/// `exportLinks` list them (a subset: the ones the family uses, and one it
+/// does not, RTF).
+fn export_mimes(mime: &str) -> Vec<&'static str> {
+    const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    const PPTX: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    match mime.strip_prefix("application/vnd.google-apps.") {
+        Some("document") => vec![
+            "text/plain",
+            "text/markdown",
+            "text/html",
+            "application/pdf",
+            DOCX,
+            "application/rtf",
+        ],
+        Some("spreadsheet") => vec![XLSX, "text/csv", "application/pdf"],
+        Some("presentation") => vec![PPTX, "application/pdf", "text/plain"],
+        _ => Vec::new(),
+    }
+}
+
+/// `files.export`: the item's text after a line naming the format, or
+/// Drive's refusals (a file with bytes, a format it does not offer, an
+/// item over the size limit).
+fn export(req: &Request, s: &State, f: &FakeFile) -> Response {
+    let mime = req.param("mimeType").unwrap_or("");
+    if f.is_blob() || f.mime == FOLDER_MIME {
+        return Response::error(
+            403,
+            "fileNotExportable",
+            "Export only supports Docs Editors files.",
+        );
+    }
+    if !export_mimes(&f.mime).contains(&mime) {
+        return Response::error(
+            400,
+            "badRequest",
+            "The requested conversion is not supported.",
+        );
+    }
+    if s.too_large.contains(&f.id) {
+        return Response::error(
+            403,
+            "exportSizeLimitExceeded",
+            "This file is too large to be exported.",
+        );
+    }
+    let mut body = format!("exported as {mime}\n").into_bytes();
+    body.extend_from_slice(&f.content);
+    Response {
+        status: 200,
+        headers: vec![("Content-Type".into(), mime.to_string())],
+        body,
+    }
+}
+
 /// A file's metadata, with the fields a metadata read adds to a listing's.
 fn details(s: &State, f: &FakeFile) -> Value {
     let mut v = f.to_json();
+    let offers = export_mimes(&f.mime);
+    if !offers.is_empty() {
+        let links: serde_json::Map<String, Value> = offers
+            .iter()
+            .map(|m| {
+                (
+                    m.to_string(),
+                    json!(format!("https://docs.example.test/export?id={}", f.id)),
+                )
+            })
+            .collect();
+        v["exportLinks"] = Value::Object(links);
+    }
     let shared = reached(s, &f.id).len() > 1;
     let mine = !s.others.contains(&f.id);
     v["trashed"] = json!(f.trashed);

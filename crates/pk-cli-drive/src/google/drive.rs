@@ -12,6 +12,7 @@ use pk_cli_config::profile::ProfileName;
 use pk_cli_core::CliError;
 
 use super::api::Api;
+use super::export::{ExportFormat, Exported};
 use super::files::{md5_file, quote, About, DriveFile, Source, Target};
 use super::sharing::{refused, ItemDetails, Sharing};
 use crate::backend::{check_deletable, occupied, FileEntry};
@@ -1320,6 +1321,151 @@ impl Drive {
             return Err(self.unknown_item(&what));
         }
         Ok(item)
+    }
+
+    /// The file at `rel`, or by the spec's own id any file, downloaded to
+    /// `dest` (owner-only) with its md5 checked: the way to read one of two
+    /// files that share a name. Its metadata; `None` when nothing is at a
+    /// path, and a wrong id is exit 4. A folder is exit 2, and one of
+    /// Google's own documents exit 2 with reason `google_document`.
+    pub fn read_file(&self, rel: &str, dest: &Path) -> Result<Option<DriveFile>, CliError> {
+        let Some(f) = self.file_at(rel)? else {
+            return Ok(None);
+        };
+        if !f.is_blob() {
+            return Err(CliError::Usage(format!(
+                "{} is one of Google's own documents, with no bytes of its own; export it instead",
+                self.shown(&self.abs(rel))
+            ))
+            .because(crate::reason::GOOGLE_DOCUMENT));
+        }
+        self.download_to(&self.abs(rel), &f, dest)?;
+        Ok(Some(f))
+    }
+
+    /// Move the file at `rel`, or by the spec's own id any file (one of
+    /// Google's documents too), to the trash, and read back that it is
+    /// there. `false` when nothing is at a path; a wrong id is exit 4, a
+    /// folder exit 2.
+    pub fn trash_file(&self, rel: &str) -> Result<bool, CliError> {
+        let Some(f) = self.file_at(rel)? else {
+            return Ok(false);
+        };
+        let what = format!("trashing {}", self.shown(&self.abs(rel)));
+        if !self.api.trash(&what, &f.id)? {
+            return Ok(false);
+        }
+        self.forget(&self.abs(rel));
+        match self.api.get_meta(&what, &f.id)? {
+            Some(after) if !after.trashed => Err(CliError::Upstream(format!(
+                "{what}: Google Drive accepted the trash but still lists the file"
+            ))),
+            _ => Ok(true),
+        }
+    }
+
+    /// The file (not a folder) at `rel`, or the spec's own id's.
+    fn file_at(&self, rel: &str) -> Result<Option<DriveFile>, CliError> {
+        let Some((id, _)) = self.locate(rel)? else {
+            return Ok(None);
+        };
+        let what = self.reading(rel);
+        let Some(f) = self.api.get_meta(&what, &id)?.filter(|f| !f.trashed) else {
+            if Self::segments(rel)?.is_empty() {
+                return Err(self.unknown_item(&what));
+            }
+            return Ok(None);
+        };
+        if f.is_folder_or_points_at_one() || f.is_shortcut() {
+            return Err(CliError::Usage(format!(
+                "{} is a {}, not a file",
+                self.shown(&self.abs(rel)),
+                if f.is_shortcut() {
+                    "shortcut"
+                } else {
+                    "folder"
+                }
+            ))
+            .because(crate::reason::NOT_A_FILE));
+        }
+        Ok(Some(f))
+    }
+
+    /// The Google document at `rel` (Docs, Sheets, Slides …) converted to
+    /// `format`, or by the spec's own id any document. `None` when nothing
+    /// is at a path; a wrong id is exit 4. Drive keeps no md5 of an export,
+    /// so the bytes are not checked as a download's are.
+    ///
+    /// A folder or a file with bytes of its own is exit 2, reason
+    /// `not_exportable`; a format the document does not offer is exit 2,
+    /// reason `export_format`, naming the ones it does; one larger than
+    /// Drive's 10 MB export limit is reason `export_too_large`.
+    pub fn export(&self, rel: &str, format: ExportFormat) -> Result<Option<Exported>, CliError> {
+        let Some((id, _)) = self.locate(rel)? else {
+            return Ok(None);
+        };
+        let what = format!("exporting {} as {format}", self.shown(&self.abs(rel)));
+        let Some(info) = self.api.export_info(&what, &id)?.filter(|i| !i.trashed) else {
+            if Self::segments(rel)?.is_empty() {
+                return Err(self.unknown_item(&what));
+            }
+            return Ok(None);
+        };
+        let shown = self.shown(&self.abs(rel));
+        let kind = match info.google_kind() {
+            Some("folder") => {
+                return Err(CliError::Usage(format!(
+                    "{shown} is a folder; only one of Google's own documents is exported"
+                ))
+                .because(crate::reason::NOT_EXPORTABLE))
+            }
+            Some("shortcut") => {
+                return Err(CliError::Usage(format!(
+                    "{shown} is a shortcut; only one of Google's own documents is exported"
+                ))
+                .because(crate::reason::NOT_EXPORTABLE)
+                .with_remedy("export the document it points at, by its own id"))
+            }
+            Some(kind) if info.export_links.is_empty() => {
+                return Err(CliError::Usage(format!(
+                    "{shown} is a Google {kind}, which Google Drive does not export"
+                ))
+                .because(crate::reason::NOT_EXPORTABLE))
+            }
+            Some(kind) => kind.to_string(),
+            None => {
+                return Err(CliError::Usage(format!(
+                "{shown} is a file with bytes of its own ({}); it is read as it is, not exported",
+                info.mime_type
+            ))
+                .because(crate::reason::NOT_EXPORTABLE)
+                .with_remedy("read or copy it without the export format"))
+            }
+        };
+        let offered = info.offered();
+        if !offered.contains(&format) {
+            let list = offered.iter().map(|f| f.name()).collect::<Vec<_>>();
+            return Err(CliError::Usage(format!(
+                "{shown} is a Google {kind}, which Google Drive does not export as {format}"
+            ))
+            .because(crate::reason::EXPORT_FORMAT)
+            .with_remedy(if list.is_empty() {
+                format!(
+                    "Google Drive offers none of {} for it",
+                    ExportFormat::names()
+                )
+            } else {
+                format!("export it as one of: {}", list.join(", "))
+            }));
+        }
+        let bytes = self.api.export(&what, &info.id, format)?;
+        Ok(Some(Exported {
+            id: info.id,
+            name: info.name,
+            kind,
+            format,
+            bytes,
+        }))
     }
 
     /// Everyone who may open the item at `rel`, and where each grant comes

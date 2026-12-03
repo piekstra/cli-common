@@ -200,7 +200,12 @@ impl Api {
                             continue;
                         }
                     };
-                    if (200..300).contains(&status) || accept.contains(&status) {
+                    // A rate limit is retried even where the caller takes
+                    // that status as an answer (a 403 it reads itself).
+                    let throttled = status == 403
+                        && accept.contains(&status)
+                        && GoogleError::parse(status, &body).is_rate_limit();
+                    if (200..300).contains(&status) || (accept.contains(&status) && !throttled) {
                         return Ok(Answer {
                             status,
                             headers,

@@ -50,3 +50,18 @@ pub const NO_CLIENT: Reason = Reason::Provider("no_client");
 
 /// Drive would not list who may open an item. Exit 3.
 pub const PERMISSIONS_HIDDEN: Reason = Reason::Provider("permissions_hidden");
+
+/// An export named an item that is not one of Google's own documents: a
+/// folder, or a file with bytes of its own, which is read as it is. Exit 2.
+pub const NOT_EXPORTABLE: Reason = Reason::Provider("not_exportable");
+
+/// The document does not offer the export format asked for (a Sheet as
+/// Markdown); the error lists the formats it does offer. Exit 2.
+pub const EXPORT_FORMAT: Reason = Reason::Provider("export_format");
+
+/// Google Drive exports at most 10 MB of a document. Exit 1.
+pub const EXPORT_TOO_LARGE: Reason = Reason::Provider("export_too_large");
+
+/// `Drive::read_file` or `Drive::trash_file` named a folder or a shortcut,
+/// not a file. Exit 2.
+pub const NOT_A_FILE: Reason = Reason::Provider("not_a_file");

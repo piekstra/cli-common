@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.43.0 — 2026-12-03
+
+- `pk-cli-drive`: `Drive::export(rel, format)` converts one of Google's own documents (Docs, Sheets,
+  Slides) with `files.export`, by path or by the spec's own id, and returns `Exported` (id, name,
+  Google type, format, bytes). `ExportFormat` is `txt`, `md`, `html`, `pdf`, `docx`, `xlsx`, `csv`
+  or `pptx`; a format the document's `exportLinks` do not offer is exit 2, reason `export_format`,
+  naming the ones it does. A folder, a shortcut by its own id, a type with no export (a Form) or a
+  file with bytes is exit 2, reason `not_exportable`; a trashed document is exit 4. Drive
+  keeps no md5 of an export, so it is not checked, and Drive's 10 MB export limit is exit 1, reason
+  `export_too_large`. The fake serves `files.export` and `exportLinks` (`FakeDrive::add_google`,
+  `too_large_to_export`). Additive.
+- `pk-cli-drive`: `Drive::read_file(rel, dest)` and `Drive::trash_file(rel)` reach a file by the
+  spec's own id as well as by path, so one of two files that share a name can be read or trashed.
+  `read_file` downloads owner-only with the md5 checked; `trash_file` reads back that the file is
+  gone. A folder or shortcut is exit 2, reason `not_a_file`; a wrong or trashed id exit 4. Additive.
+- `pk-cli-drive`: a call that reads a 403 itself (as an export does) still retries one that is a
+  rate limit.
+
 ## v0.42.0 — 2026-12-02
 
 - `pk-cli-auth`: `otp::ZmailMailbox`, a second `Mailbox`: a Zoho Mail mailbox read through `zmail`
