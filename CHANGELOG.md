@@ -10,6 +10,10 @@
   keeps no md5 of an export, so it is not checked, and Drive's 10 MB export limit is exit 1, reason
   `export_too_large`. The fake serves `files.export` and `exportLinks` (`FakeDrive::add_google`,
   `too_large_to_export`). Additive.
+- `pk-cli-drive`: `Drive::read_file(rel, dest)` and `Drive::trash_file(rel)` reach a file by the
+  spec's own id as well as by path, so one of two files that share a name can be read or trashed.
+  `read_file` downloads owner-only with the md5 checked; `trash_file` reads back that the file is
+  gone. A folder or shortcut is exit 2, a wrong or trashed id exit 4. Additive.
 
 ## v0.42.0 — 2026-12-02
 

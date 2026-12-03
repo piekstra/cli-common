@@ -1323,6 +1323,73 @@ impl Drive {
         Ok(item)
     }
 
+    /// The file at `rel`, or by the spec's own id any file, downloaded to
+    /// `dest` (owner-only) with its md5 checked: the way to read one of two
+    /// files that share a name. Its metadata; `None` when nothing is at a
+    /// path, and a wrong id is exit 4. A folder is exit 2, and one of
+    /// Google's own documents exit 2 with reason `google_document`.
+    pub fn read_file(&self, rel: &str, dest: &Path) -> Result<Option<DriveFile>, CliError> {
+        let Some(f) = self.file_at(rel)? else {
+            return Ok(None);
+        };
+        if !f.is_blob() {
+            return Err(CliError::Usage(format!(
+                "{} is one of Google's own documents, with no bytes of its own; export it instead",
+                self.shown(&self.abs(rel))
+            ))
+            .because(crate::reason::GOOGLE_DOCUMENT));
+        }
+        self.download_to(&self.abs(rel), &f, dest)?;
+        Ok(Some(f))
+    }
+
+    /// Move the file at `rel`, or by the spec's own id any file (one of
+    /// Google's documents too), to the trash, and read back that it is
+    /// there. `false` when nothing is at a path; a wrong id is exit 4, a
+    /// folder exit 2.
+    pub fn trash_file(&self, rel: &str) -> Result<bool, CliError> {
+        let Some(f) = self.file_at(rel)? else {
+            return Ok(false);
+        };
+        let what = format!("trashing {}", self.shown(&self.abs(rel)));
+        if !self.api.trash(&what, &f.id)? {
+            return Ok(false);
+        }
+        self.forget(&self.abs(rel));
+        match self.api.get_meta(&what, &f.id)? {
+            Some(after) if !after.trashed => Err(CliError::Upstream(format!(
+                "{what}: Google Drive accepted the trash but still lists the file"
+            ))),
+            _ => Ok(true),
+        }
+    }
+
+    /// The file (not a folder) at `rel`, or the spec's own id's.
+    fn file_at(&self, rel: &str) -> Result<Option<DriveFile>, CliError> {
+        let Some((id, _)) = self.locate(rel)? else {
+            return Ok(None);
+        };
+        let what = self.reading(rel);
+        let Some(f) = self.api.get_meta(&what, &id)?.filter(|f| !f.trashed) else {
+            if Self::segments(rel)?.is_empty() {
+                return Err(self.unknown_item(&what));
+            }
+            return Ok(None);
+        };
+        if f.is_folder_or_points_at_one() || f.is_shortcut() {
+            return Err(CliError::Usage(format!(
+                "{} is a {}, not a file",
+                self.shown(&self.abs(rel)),
+                if f.is_shortcut() {
+                    "shortcut"
+                } else {
+                    "folder"
+                }
+            )));
+        }
+        Ok(Some(f))
+    }
+
     /// The Google document at `rel` (Docs, Sheets, Slides …) converted to
     /// `format`, or by the spec's own id any document. `None` when nothing
     /// is at a path; a wrong id is exit 4. Drive keeps no md5 of an export,

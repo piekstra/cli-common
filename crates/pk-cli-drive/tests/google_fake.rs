@@ -2560,3 +2560,47 @@ fn an_export_is_retried_like_any_read() {
     let got = d.export("Notes", ExportFormat::Txt).unwrap().unwrap();
     assert_eq!(got.bytes, b"exported as text/plain\nx");
 }
+
+#[test]
+fn a_file_named_by_its_own_id_is_read_and_trashed_when_its_name_is_shared() {
+    let h = Harness::new();
+    h.signed_in();
+    let one = h.fake.add_file(ROOT_ID, "same.md", b"first");
+    let two = h.fake.add_file(ROOT_ID, "same.md", b"second");
+    let d = h.drive();
+    // The path names two files, so it is refused, never guessed.
+    let e = d.read_file("same.md", &h.tmp.path().join("x")).unwrap_err();
+    assert_eq!(e.reason(), Some(reason::DUPLICATE_NAME), "{e}");
+
+    let by_id =
+        |id: &str| h.drive_at(&DriveSpec::new(ProfileName::parse(PROFILE).unwrap(), id).unwrap());
+    let out = h.tmp.path().join("two.md");
+    let f = by_id(&two).read_file("", &out).unwrap().unwrap();
+    assert_eq!(
+        (f.id.as_str(), std::fs::read(&out).unwrap()),
+        (two.as_str(), b"second".to_vec())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    assert!(by_id(&one).trash_file("").unwrap());
+    assert!(h.fake.is_trashed(&one) && !h.fake.is_trashed(&two));
+    // One is left, so the path names one file again.
+    assert_eq!(d.cat("same.md").unwrap().as_deref(), Some("second"));
+    // Trashed already, or never there: exit 4 by id, `false` by path.
+    assert_eq!(by_id(&one).trash_file("").unwrap_err().exit_code(), 4);
+    assert!(!h.drive().trash_file("none.md").unwrap());
+
+    // A folder is not a file; a Google document is trashed but not read.
+    let dir = h.fake.add_folder(ROOT_ID, "dir");
+    assert_eq!(by_id(&dir).trash_file("").unwrap_err().exit_code(), 2);
+    assert_eq!(by_id(&dir).read_file("", &out).unwrap_err().exit_code(), 2);
+    let doc = h.fake.add_google_doc(ROOT_ID, "Notes");
+    let e = by_id(&doc).read_file("", &out).unwrap_err();
+    assert_eq!(e.reason(), Some(reason::GOOGLE_DOCUMENT));
+    assert!(by_id(&doc).trash_file("").unwrap());
+}
