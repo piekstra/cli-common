@@ -2194,24 +2194,44 @@ fn threads_resolving_one_folder_share_its_lookups_failure_and_the_next_read_look
     h.signed_in();
     let rental = h.fake.add_folder(ROOT_ID, "rental");
     h.fake.add_file(&rental, "a.json", b"{}");
+    let bad_lookup = || {
+        h.fake
+            .fail_next("q=name = 'rental'", 400, "badRequest", 1, When::Before)
+    };
     let d = h.drive();
     // The store's folder is checked before the threads start, so the
     // folder's lookup is the one request they race to.
     assert!(d.exists("").unwrap());
     h.fake.latency(std::time::Duration::from_millis(100));
-    h.fake
-        .fail_next("q=name = 'rental'", 400, "badRequest", 1, When::Before);
+    bad_lookup();
     h.fake.clear_requests();
     let n = 8;
-    for listed in at_once(n, || d.list_here("rental")) {
-        let err = listed.unwrap_err();
+    let answers = at_once(n, || d.list_here("rental"));
+    let log = h.fake.requests();
+    // A thread that asked while the failed lookup was under way got its
+    // error. One that asked only after it ended looks again, as nothing
+    // was kept, and that second lookup succeeds; with 100 ms a request
+    // there is none, but the counts below hold either way.
+    let late = answers.iter().filter(|a| a.is_ok()).count();
+    assert!(late < n, "the first lookup failed: {log:#?}");
+    for err in answers.iter().filter_map(|a| a.as_ref().err()) {
         assert_eq!(err.exit_code(), 5, "{err}");
         assert!(err.to_string().contains("looking up"), "{err}");
     }
-    assert_eq!(lookups_of(&h.fake.requests(), "rental"), 1);
+    assert_eq!(
+        lookups_of(&log, "rental"),
+        if late == 0 { 1 } else { 2 },
+        "{late} thread(s) late: {log:#?}"
+    );
 
-    // The failure was not kept: the next read looks the folder up again.
+    // The failure is not kept: the next read on the same store looks the
+    // folder up again.
     h.fake.latency(std::time::Duration::ZERO);
+    let d = h.drive();
+    assert!(d.exists("").unwrap());
+    bad_lookup();
+    h.fake.clear_requests();
+    assert_eq!(d.list_here("rental").unwrap_err().exit_code(), 5);
     assert_eq!(d.list_here("rental").unwrap().len(), 1);
     assert_eq!(lookups_of(&h.fake.requests(), "rental"), 2);
 }
