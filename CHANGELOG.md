@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.43.1 — 2026-12-07
+
+- `pk-cli-drive`: threads resolving one folder of a `Drive` at once share one lookup. The first
+  sends the request; the others wait for its answer, a failure included, and a failure is not kept,
+  so the next read looks again. Before, each thread that found the folder missing from the path map
+  sent its own lookup, so N threads reading one folder made N requests for it. This covers the
+  folders under the store, the parts of a spec's own path, and the check of the spec's folder.
+
 ## v0.43.0 — 2026-12-03
 
 - `pk-cli-drive`: `Drive::export(rel, format)` converts one of Google's own documents (Docs, Sheets,

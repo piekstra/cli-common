@@ -14,6 +14,7 @@ use pk_cli_core::CliError;
 use super::api::Api;
 use super::export::{ExportFormat, Exported};
 use super::files::{md5_file, quote, About, DriveFile, Source, Target};
+use super::flight::Flights;
 use super::sharing::{refused, ItemDetails, Sharing};
 use crate::backend::{check_deletable, occupied, FileEntry};
 use crate::remote::{RemoteRead, RemoteStore};
@@ -247,7 +248,8 @@ struct Tree {
 /// A folder in one Google account, addressed by store-relative paths.
 ///
 /// Paths resolve to file ids through a map cached for the life of this
-/// value; a listing fills it in bulk. Two children of one folder with the
+/// value; a listing fills it in bulk. Threads resolving one folder at once
+/// share one lookup. Two children of one folder with the
 /// same name (Drive allows it) are an error naming both, never a guess.
 /// Deletes go to Drive's trash. Every upload is checked against the md5
 /// Drive computes. Requests retry on 429, rate-limit 403s and 5xx.
@@ -257,6 +259,9 @@ pub struct Drive {
     temp_prefix: String,
     listing: Listing,
     nodes: Mutex<HashMap<String, Node>>,
+    /// The folder lookups under way, by path (`""` for the spec's folder),
+    /// so threads resolving one folder at once send one request.
+    lookups: Flights<Option<Node>>,
     /// The spec's folder's own id, once checked: the spec's id, or for an
     /// alias (`root`, My Drive) the id Drive answered it with, which is the
     /// one its children name in `parents`.
@@ -328,6 +333,7 @@ impl Drive {
             temp_prefix: crate::rclone::DEFAULT_TEMP_PREFIX.into(),
             listing: Listing::default(),
             nodes: Mutex::new(nodes),
+            lookups: Flights::new(),
             root_checked: std::sync::OnceLock::new(),
             base: std::sync::OnceLock::new(),
             transfers: MAX_TRANSFERS,
@@ -595,31 +601,87 @@ impl Drive {
     /// `parents`, so the store works on that id from here on: a listing
     /// that matched children to `root` would find none.
     fn check_root(&self) -> Result<String, CliError> {
-        if let Some(id) = self.root_checked.get() {
-            return Ok(id.clone());
-        }
-        let what = format!("opening {}", self.spec_text());
-        let found = self.api.get_meta(&what, &self.spec.folder)?;
-        let problem = match &found {
-            None => Some("Google Drive has no folder with that id that this sign-in may see"),
-            Some(f) if f.trashed => Some("that folder is in the Google Drive trash"),
-            Some(f) if !f.is_folder() => Some("that id is a file, not a folder"),
-            Some(_) => None,
+        let root = self.folder_at("", || {
+            let what = format!("opening {}", self.spec_text());
+            let found = self.api.get_meta(&what, &self.spec.folder)?;
+            let problem = match &found {
+                None => Some("Google Drive has no folder with that id that this sign-in may see"),
+                Some(f) if f.trashed => Some("that folder is in the Google Drive trash"),
+                Some(f) if !f.is_folder() => Some("that id is a file, not a folder"),
+                Some(_) => None,
+            };
+            if let Some(problem) = problem {
+                return Err(
+                    CliError::NotFound(format!("{what}: {problem}")).with_remedy(
+                        "check the folder id in the CLI's settings; under the drive.file scope a \
+                         folder is visible only when this app's OAuth client created it",
+                    ),
+                );
+            }
+            let own = found.map(|f| f.id).filter(|id| check_folder_id(id).is_ok());
+            let id = own.unwrap_or_else(|| self.spec.folder.clone());
+            let _ = self.root_checked.set(id);
+            let id = self.root_checked.get().expect("set above").clone();
+            self.remember("", &id, true, false);
+            Ok(Some(Node {
+                id,
+                folder: true,
+                via: false,
+            }))
+        })?;
+        Ok(root.expect("the store's folder is checked or an error").id)
+    }
+
+    /// The folder at `rel` (a path from [`Drive::abs`], `""` for the spec's
+    /// folder) when this value knows it; otherwise `look`'s answer, which
+    /// remembers a folder it finds. Threads asking for `rel` while `look`
+    /// runs wait for its answer, success or error, rather than send a
+    /// request of their own. A missing folder and an error are not kept:
+    /// the next thread to ask looks again.
+    fn folder_at(
+        &self,
+        rel: &str,
+        look: impl FnOnce() -> Result<Option<Node>, CliError>,
+    ) -> Result<Option<Node>, CliError> {
+        let known = || {
+            if rel.is_empty() {
+                // The map starts with the spec's id at `""`, before it is
+                // checked.
+                self.root_checked.get().map(|id| {
+                    Some(Node {
+                        id: id.clone(),
+                        folder: true,
+                        via: false,
+                    })
+                })
+            } else {
+                self.cached(rel).filter(|n| n.folder).map(Some)
+            }
         };
-        if let Some(problem) = problem {
-            return Err(
-                CliError::NotFound(format!("{what}: {problem}")).with_remedy(
-                    "check the folder id in the CLI's settings; under the drive.file scope a \
-                     folder is visible only when this app's OAuth client created it",
-                ),
-            );
-        }
-        let own = found.map(|f| f.id).filter(|id| check_folder_id(id).is_ok());
-        let id = own.unwrap_or_else(|| self.spec.folder.clone());
-        let _ = self.root_checked.set(id);
-        let id = self.root_checked.get().expect("set above").clone();
-        self.remember("", &id, true, false);
-        Ok(id)
+        self.lookups.share(rel, known, look)
+    }
+
+    /// Look up the folder `name` in the folder `parent_id` at `parent_rel`,
+    /// and remember it. `via` is whether the parent's path went through a
+    /// shortcut; `follow`, whether a shortcut to a folder counts as one.
+    fn look_up_folder(
+        &self,
+        parent_rel: &str,
+        parent_id: &str,
+        name: &str,
+        via: bool,
+        follow: bool,
+    ) -> Result<Option<Node>, CliError> {
+        let Some(f) = self.child(parent_rel, parent_id, name, true, follow)? else {
+            return Ok(None);
+        };
+        let node = Node {
+            id: f.file.id,
+            folder: true,
+            via: via || f.via,
+        };
+        self.remember(&Self::join(parent_rel, name), &node.id, true, node.via);
+        Ok(Some(node))
     }
 
     /// The id of the store's root, once per value: the spec's folder, or the
@@ -641,12 +703,14 @@ impl Drive {
         for part in Self::segments(&self.spec.path)? {
             let next = Self::join(&path, part);
             // The spec's own path never goes through a shortcut.
-            id = match self.child(&path, &id, part, true, false)? {
-                Some(f) => f.file.id,
+            let found = self.folder_at(&next, || {
+                self.look_up_folder(&path, &id, part, false, false)
+            })?;
+            id = match found {
+                Some(node) => node.id,
                 None if make => self.make_folder(&next, &id, part)?,
                 None => return Ok(None),
             };
-            self.remember(&next, &id, true, false);
             path = next;
         }
         let _ = self.base.set(id.clone());
@@ -685,25 +749,21 @@ impl Drive {
         let mut path = self.spec.path.clone();
         for part in below {
             let next = Self::join(&path, part);
-            match self.cached(&next) {
-                Some(node) if node.folder => {
+            let found = self.folder_at(&next, || {
+                self.look_up_folder(&path, &id, part, via, self.follows())
+            })?;
+            match found {
+                Some(node) => {
                     id = node.id;
                     via |= node.via;
                 }
-                _ => match self.child(&path, &id, part, true, self.follows())? {
-                    Some(f) => {
-                        via |= f.via;
-                        self.remember(&next, &f.file.id, true, via);
-                        id = f.file.id;
+                None if create => {
+                    if via {
+                        return Err(self.through_shortcut(&next));
                     }
-                    None if create => {
-                        if via {
-                            return Err(self.through_shortcut(&next));
-                        }
-                        id = self.make_folder(&next, &id, part)?;
-                    }
-                    None => return Ok(None),
-                },
+                    id = self.make_folder(&next, &id, part)?;
+                }
+                None => return Ok(None),
             }
             path = next;
         }

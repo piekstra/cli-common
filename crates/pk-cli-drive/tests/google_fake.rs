@@ -2125,6 +2125,97 @@ fn threads_writing_one_new_file_make_one_file() {
     assert!(last.starts_with("writer "), "{last}");
 }
 
+/// The requests that looked an item named `name` up in a folder.
+fn lookups_of(log: &[String], name: &str) -> usize {
+    let needle = format!("q=name = '{name}' and ");
+    log.iter().filter(|l| l.contains(&needle)).count()
+}
+
+/// The requests that read the metadata of the item `id`.
+fn metadata_reads(log: &[String], id: &str) -> usize {
+    let needle = format!("GET /drive/v3/files/{id}?");
+    log.iter().filter(|l| l.starts_with(&needle)).count()
+}
+
+/// Runs `read` on `threads` threads released at one moment, and gives each
+/// thread's answer.
+fn at_once<R: Send>(threads: usize, read: impl Fn() -> R + Sync) -> Vec<R> {
+    let start = std::sync::Barrier::new(threads);
+    std::thread::scope(|s| {
+        let running: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    start.wait();
+                    read()
+                })
+            })
+            .collect();
+        running.into_iter().map(|t| t.join().unwrap()).collect()
+    })
+}
+
+#[test]
+fn threads_resolving_one_folder_share_one_lookup() {
+    let h = Harness::new();
+    h.signed_in();
+    let rental = h.fake.add_folder(ROOT_ID, "rental");
+    h.fake.add_file(&rental, "a.json", b"{}");
+    let n = 8;
+    // Each request takes long enough that every thread asks while the
+    // first one's lookup is under way.
+    h.fake.latency(std::time::Duration::from_millis(100));
+    h.fake.clear_requests();
+    let d = h.drive();
+    for listed in at_once(n, || d.list_here("rental")) {
+        assert_eq!(listed.unwrap().len(), 1);
+    }
+    let log = h.fake.requests();
+    assert_eq!(lookups_of(&log, "rental"), 1, "{log:#?}");
+    assert_eq!(metadata_reads(&log, ROOT_ID), 1, "{log:#?}");
+
+    // A store whose spec names a path finds that path once too.
+    h.fake.clear_requests();
+    let spec = DriveSpec::new(ProfileName::parse(PROFILE).unwrap(), ROOT_ID)
+        .unwrap()
+        .join("rental")
+        .unwrap();
+    let d = h.drive_at(&spec);
+    for read in at_once(n, || d.cat("a.json")) {
+        assert_eq!(read.unwrap().as_deref(), Some("{}"));
+    }
+    let log = h.fake.requests();
+    assert_eq!(lookups_of(&log, "rental"), 1, "{log:#?}");
+    assert_eq!(metadata_reads(&log, ROOT_ID), 1, "{log:#?}");
+}
+
+#[test]
+fn threads_resolving_one_folder_share_its_lookups_failure_and_the_next_read_looks_again() {
+    let h = Harness::new();
+    h.signed_in();
+    let rental = h.fake.add_folder(ROOT_ID, "rental");
+    h.fake.add_file(&rental, "a.json", b"{}");
+    let d = h.drive();
+    // The store's folder is checked before the threads start, so the
+    // folder's lookup is the one request they race to.
+    assert!(d.exists("").unwrap());
+    h.fake.latency(std::time::Duration::from_millis(100));
+    h.fake
+        .fail_next("q=name = 'rental'", 400, "badRequest", 1, When::Before);
+    h.fake.clear_requests();
+    let n = 8;
+    for listed in at_once(n, || d.list_here("rental")) {
+        let err = listed.unwrap_err();
+        assert_eq!(err.exit_code(), 5, "{err}");
+        assert!(err.to_string().contains("looking up"), "{err}");
+    }
+    assert_eq!(lookups_of(&h.fake.requests(), "rental"), 1);
+
+    // The failure was not kept: the next read looks the folder up again.
+    h.fake.latency(std::time::Duration::ZERO);
+    assert_eq!(d.list_here("rental").unwrap().len(), 1);
+    assert_eq!(lookups_of(&h.fake.requests(), "rental"), 2);
+}
+
 // ── parents and grants ──────────────────────────────────────────────────
 
 fn sharing(d: &Drive, rel: &str) -> Sharing {

@@ -41,6 +41,7 @@ mod endpoints;
 mod error;
 mod export;
 mod files;
+mod flight;
 mod pool;
 mod profiles;
 mod sharing;
