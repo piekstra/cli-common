@@ -267,6 +267,44 @@ fn an_unreachable_keychain_is_never_a_lost_key_and_removes_nothing() {
 /// A store whose reads answer "absent" while it says it cannot be reached:
 /// the vault asks before calling the key missing, whatever the store's reads
 /// answer.
+/// A wrapper around the OS keychain that does not forward `reach` still
+/// gets an answer: the vault asks the keychain itself. A store that is not
+/// a keychain's, or that answers, is taken at its word.
+#[test]
+fn a_keychain_store_that_cannot_say_its_reach_is_asked_of_the_keychain() {
+    struct Wrapper(Option<&'static str>, Reach);
+    impl KeyStore for Wrapper {
+        fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<bool, CliError> {
+            Ok(false)
+        }
+        fn keychain_service(&self) -> Option<&str> {
+            self.0
+        }
+        fn reach(&self) -> Reach {
+            self.1.clone()
+        }
+    }
+    let cut = || Reach::Unreachable("status -50".into());
+    let unasked = || -> Reach { panic!("the keychain asked when the store answered") };
+    let keychain = Some("piekstra.wrapper.hermetic-tests");
+    assert_eq!(reach_of(&Wrapper(keychain, Reach::Unknown), cut), cut());
+    assert_eq!(
+        reach_of(&Wrapper(None, Reach::Unknown), unasked),
+        Reach::Unknown
+    );
+    assert_eq!(
+        reach_of(&Wrapper(keychain, Reach::Reachable), unasked),
+        Reach::Reachable
+    );
+    assert_eq!(reach_of(&Wrapper(keychain, cut()), unasked), cut());
+}
+
 #[test]
 fn a_store_that_answers_absent_while_out_of_reach_is_not_believed() {
     struct Blind;

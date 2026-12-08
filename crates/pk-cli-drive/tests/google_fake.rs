@@ -625,6 +625,7 @@ fn importing_another_client_needs_overwrite_and_drops_the_sign_in() {
                 stdin: false,
                 from_profile: None,
                 from_cli: None,
+                cli_profile: None,
                 overwrite,
             }),
             Some(PROFILE),
@@ -651,6 +652,7 @@ fn a_client_is_copied_from_another_profile_without_its_sign_in() {
                 stdin: false,
                 from_profile: Some(from.into()),
                 from_cli: None,
+                cli_profile: None,
                 overwrite: false,
             }),
             Some(into),
@@ -739,6 +741,16 @@ fn from_profile_excludes_a_file_and_stdin() {
             ..
         })
     ));
+    assert!(matches!(
+        parse(&["c", "import", "--from-cli", "gdrv", "--cli-profile", "home"]),
+        Ok(ClientCommand::Import {
+            from_cli: Some(_),
+            cli_profile: Some(_),
+            from_profile: None,
+            ..
+        })
+    ));
+    // One flag, one meaning: this CLI's profile, or the other CLI's.
     assert!(parse(&[
         "c",
         "import",
@@ -747,7 +759,16 @@ fn from_profile_excludes_a_file_and_stdin() {
         "--from-profile",
         "home"
     ])
-    .is_ok());
+    .is_err());
+    assert!(parse(&[
+        "c",
+        "import",
+        "--from-profile",
+        "home",
+        "--cli-profile",
+        "x"
+    ])
+    .is_err());
     assert!(parse(&["c", "import", "--from-cli", "gdrv", "--file", "x.json"]).is_err());
     assert!(parse(&["c", "import", "--from-cli", "gdrv", "--stdin"]).is_err());
 }
@@ -766,8 +787,9 @@ fn import_from_cli(
         &DriveCommand::Client(ClientCommand::Import {
             file: None,
             stdin: false,
-            from_profile: from.map(str::to_string),
+            from_profile: None,
             from_cli: Some(bin.into()),
+            cli_profile: from.map(str::to_string),
             overwrite: false,
         }),
         Some(into),
@@ -890,11 +912,9 @@ fn a_sign_in_that_cannot_see_a_required_folder_stores_nothing() {
     let file = h.fake.add_file(ROOT_ID, "notes.txt", b"x");
     let trashed = h.fake.add_folder(ROOT_ID, "Old");
     h.fake.trash(&trashed);
-    // The fake answers a trashed id as unknown, where Drive gives it marked
-    // trashed: either is refused.
     for (id, said) in [
         ("1NoSuchFolderAnyoneCanSee000", "cannot see the data root"),
-        (trashed.as_str(), "the data root (folder id"),
+        (trashed.as_str(), "in the trash"),
         (file.as_str(), "a file, not the data root"),
     ] {
         let err = h
@@ -978,6 +998,54 @@ fn a_new_profile_without_a_client_names_the_one_another_profile_holds() {
     assert!(!err.remedy().unwrap_or_default().contains("--from-profile"));
 }
 
+/// At a terminal, a profile with no client is offered the one other
+/// profile's, by name: yes signs it in with that client, no stops with the
+/// commands that copy it.
+#[test]
+fn a_person_at_the_terminal_is_offered_the_only_other_client() {
+    let h = Harness::new();
+    h.signed_in();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let login = |take: bool| {
+        let asked = Arc::clone(&asked);
+        h.cli()
+            .with_answer(move |question| {
+                asked.lock().unwrap().push(question.to_string());
+                Ok(take)
+            })
+            .run(
+                &DriveCommand::Login(LoginArgs {
+                    wait: 1,
+                    ..LoginArgs::default()
+                }),
+                Some("second"),
+                true,
+                true,
+            )
+    };
+    let second = ProfileName::parse("second").unwrap();
+
+    let err = login(false).unwrap_err();
+    assert_eq!(reason(&err), Some(reason::NO_CLIENT), "{err}");
+    assert!(
+        err.remedy()
+            .unwrap_or_default()
+            .contains("--from-profile adult1"),
+        "{err}"
+    );
+    assert!(!h.vault().contains(&client_entry(&second)).unwrap());
+
+    login(true).expect("signed in with the other profile's client");
+    assert!(h.vault().contains(&client_entry(&second)).unwrap());
+    assert!(h.vault().contains(&token_entry(&second)).unwrap());
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked[0].contains("`second`") && asked[0].contains("`adult1`"),
+        "{asked:?}"
+    );
+}
+
 /// Another family CLI's sign-ins, in a vault and `drive.json` of their own.
 struct Elsewhere {
     keys: Arc<MemoryKeys>,
@@ -1026,10 +1094,10 @@ impl Elsewhere {
         let (keys, dir) = (Arc::clone(&self.keys), self.dir.clone());
         h.cli().with_other_cli(move |bin| {
             assert_eq!(bin, "othercli", "only the CLI named is opened");
-            Ok(OtherCli {
-                vault: Vault::new(Arc::clone(&keys), dir.join("vault")),
-                profiles: ProfileStore::at(dir.join("drive.json")),
-            })
+            Ok(OtherCli::new(
+                Vault::new(Arc::clone(&keys), dir.join("vault")),
+                ProfileStore::at(dir.join("drive.json")),
+            ))
         })
     }
 }
@@ -1078,6 +1146,7 @@ fn a_copy_from_another_cli_names_what_it_cannot_choose() {
     let err = import_from_cli(two.cli_on(&h), PROFILE, "othercli", None).unwrap_err();
     assert_eq!(err.exit_code(), 2, "{err}");
     assert!(err.to_string().contains("personal, work"), "{err}");
+    assert!(err.to_string().contains("--cli-profile <NAME>"), "{err}");
     let err = import_from_cli(two.cli_on(&h), PROFILE, "othercli", Some("nobody")).unwrap_err();
     assert_eq!(reason(&err), Some(reason::NO_CLIENT), "{err}");
     nothing_written();

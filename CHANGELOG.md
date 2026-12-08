@@ -14,9 +14,11 @@
   missing. `reach::login_session` runs `launchctl managername` (bounded to 5 s) and says whether the
   process's session has ended, for a `doctor` row.
 - `pk-cli-core`: `Reason::KeychainUnreachable` (`keychain_unreachable`). Additive.
-- `pk-cli-auth`: the vault tells a keychain it cannot reach from a lost key. `KeyStore::reach`
-  (default `Unknown`, treated as reachable) is forwarded by `CredentialStore`, `keyread::ViaHelper`
-  and `Arc`; a CLI's own store around a `CredentialStore` should forward it too. While the keychain
+- `pk-cli-auth`: the vault tells a keychain it cannot reach from a lost key. `KeyStore::reach` is
+  forwarded by `CredentialStore`, `keyread::ViaHelper` and `Arc`. **Upgrade:** a CLI's own store
+  around a `CredentialStore` should forward it too. One that does not answers `Unknown`, and the
+  vault then asks the keychain itself when the store's `keychain_service` names one, so it still
+  refuses; a store with no keychain service that answers `Unknown` is treated as reachable. While the keychain
   is unreachable, `Vault::delete` and `Vault::clear` remove nothing, `load_key` and
   `load_key_quietly` fail instead of answering `Missing`, and no read calls the key missing: each is
   exit 5, `keychain_unreachable`. A key that is missing from a keychain this process reaches, or is
@@ -28,13 +30,14 @@
   --profile <NAME> --client-file <PATH>`, or `client import --from-cli <CLI>` first
   (`Account::in_commands`). An unreachable keychain's error never names a logout, and `logout`,
   `profiles remove` and `client import` remove nothing while it lasts.
-- `pk-cli-drive`: `client import --from-cli <CLI> [--from-profile <NAME>]` copies the OAuth client
+- `pk-cli-drive`: `client import --from-cli <CLI> [--cli-profile <NAME>]` copies the OAuth client
   another family CLI's Drive profile holds, from that CLI's vault into this one, never printed
-  (`from_cli` in `drive-client/v1`). Its profile is that CLI's only one holding a client unless
-  `--from-profile` names it. Reading another CLI's vault raises one keychain dialog for its key.
-  `DriveCli::with_other_cli` opens that CLI's sign-ins another way (`OtherCli`), for tests and a
-  CLI's test mode. **Breaking:** `ClientCommand::Import` gains the field `from_cli`, so a struct
-  literal of it needs `from_cli: None`.
+  (`from_cli` and `cli_profile` in `drive-client/v1`). Its profile is that CLI's only one holding a
+  client unless `--cli-profile` names it; `--from-profile` stays this CLI's own profile and is
+  refused beside `--from-cli`. Reading another CLI's vault raises one keychain dialog for its key.
+  `DriveCli::with_other_cli` opens that CLI's sign-ins another way (`OtherCli::new(vault,
+  profiles)`), for tests and a CLI's test mode. **Breaking:** `ClientCommand::Import` gains the
+  fields `from_cli` and `cli_profile`, so a struct literal of it needs both as `None`.
 - `pk-cli-drive`: `login` says which account a profile keeps its sign-in for when it was signed in
   before, and names `--account <EMAIL>` to choose another; a refusal of another account names the
   command that moves the profile to it. `DriveCli::require_folder(profile, id, what)` names a folder
@@ -42,7 +45,9 @@
   cannot see it, or sees it in the trash, before anything is stored (exit 3, reason
   `folder_not_visible`). A `login` on a profile with no client names each profile it could copy one
   from (`client import --from-profile`), and when one profile holds a client and someone is at the
-  terminal, offers to sign in with it.
+  terminal, offers to sign in with it (`DriveCli::with_answer` answers that offer in a test).
+- `pk-cli-drive`: the fake Drive answers a trashed item's metadata marked `trashed`, as Drive
+  does, rather than as unknown; its content is still not served.
 - `pk-cli-mcp`: a tool error with reason `keychain_unreachable` tells the model to have the user
   restart the server from their current session, and not to ask for a sign-out or sign-in.
 

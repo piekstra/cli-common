@@ -260,17 +260,30 @@ mod tests {
         assert!(Reach::Unknown.failure().is_none());
     }
 
-    /// The search list is read on the machine running the tests: no item,
-    /// no dialog. A desktop session reaches it; a CI runner's may not be one.
+    /// The keychain is asked on the machine running the tests, in whatever
+    /// session that is: no item, no dialog. It answers a desktop session
+    /// with this user's `HOME`, never one that has ended, and always names
+    /// why it does not answer.
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_search_list_reads_in_a_desktop_session() {
-        if login_session()
-            == (Session::Live {
-                manager: "Aqua".into(),
-            })
-        {
-            assert_eq!(keychain(), Reach::Reachable);
+    fn the_keychain_answers_a_desktop_session_and_not_an_ended_one() {
+        let reach = keychain();
+        if let Reach::Unreachable(why) = &reach {
+            assert!(why.contains("status"), "{why}");
+        }
+        let home_is_mine = std::env::var_os("HOME").is_some_and(|home| {
+            std::path::Path::new(&home)
+                .join("Library/Keychains")
+                .is_dir()
+        });
+        match login_session() {
+            Session::Live { manager } if manager == "Aqua" && home_is_mine => {
+                assert_eq!(reach, Reach::Reachable)
+            }
+            Session::Ended { why } => {
+                assert!(matches!(reach, Reach::Unreachable(_)), "{why}: {reach:?}")
+            }
+            session => eprintln!("{session:?}: the keychain answered {reach:?}"),
         }
     }
 

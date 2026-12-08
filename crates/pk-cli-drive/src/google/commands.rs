@@ -178,17 +178,26 @@ pub enum ClientCommand {
         /// Read the JSON from stdin.
         #[arg(long, alias = "client-stdin", conflicts_with_all = ["from_profile", "from_cli"])]
         stdin: bool,
-        /// Copy the client another Drive profile on this machine already holds.
-        /// It stays sealed in the vault; a second account through one app's
-        /// client needs no file. With `--from-cli`, the profile is that CLI's.
-        #[arg(long, value_name = "NAME")]
+        /// Copy the client another Drive profile of this CLI on this machine
+        /// already holds. It stays sealed in the vault; a second account
+        /// through one app's client needs no file.
+        #[arg(long, value_name = "NAME", conflicts_with = "from_cli")]
         from_profile: Option<String>,
         /// Copy the client from another family CLI's Drive profile (`gdrv`):
         /// read from that CLI's vault, sealed into this one, never printed.
         /// Reading another CLI's vault raises one keychain dialog for its key.
-        /// Its profile is `--from-profile`, else the only one holding a client.
+        /// Its profile is `--cli-profile`, else the only one holding a client.
         #[arg(long, value_name = "CLI", conflicts_with = "file")]
         from_cli: Option<String>,
+        /// With `--from-cli`: that CLI's Drive profile to copy the client
+        /// from, when more than one of its profiles holds one.
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "from_cli",
+            conflicts_with = "from_profile"
+        )]
+        cli_profile: Option<String>,
         /// Replace a different client already stored; its sign-in is removed.
         #[arg(long)]
         overwrite: bool,
@@ -201,28 +210,36 @@ struct ClientSource<'a> {
     stdin: bool,
     from_profile: Option<&'a str>,
     from_cli: Option<&'a str>,
+    cli_profile: Option<&'a str>,
 }
 
 /// Another family CLI's Drive sign-ins, for `client import --from-cli`: its
 /// vault and its `drive.json`.
 pub struct OtherCli {
-    pub vault: Vault,
-    pub profiles: ProfileStore,
+    vault: Vault,
+    profiles: ProfileStore,
 }
 
 impl OtherCli {
+    /// The sign-ins in `vault`, with the profiles `profiles` records: a
+    /// test's, or a CLI's test mode ([`DriveCli::with_other_cli`]).
+    pub fn new(vault: Vault, profiles: ProfileStore) -> Self {
+        OtherCli { vault, profiles }
+    }
+
     /// `bin`'s own: the vault [`Vault::for_binary`] opens (its keychain
     /// service `piekstra.<bin>`, or `<PREFIX>_KEYCHAIN_SERVICE`) and its
     /// `drive.json`.
     pub fn for_binary(bin: &str) -> Result<Self, CliError> {
-        Ok(OtherCli {
-            vault: Vault::for_binary(bin)?,
-            profiles: ProfileStore::for_binary(bin)?,
-        })
+        Ok(OtherCli::new(
+            Vault::for_binary(bin)?,
+            ProfileStore::for_binary(bin)?,
+        ))
     }
 }
 
 type OtherOpener = Box<dyn Fn(&str) -> Result<OtherCli, CliError>>;
+type Answer = Box<dyn Fn(&str) -> Result<bool, CliError>>;
 
 /// A folder a sign-in must see before it is stored
 /// ([`DriveCli::require_folder`]).
@@ -263,6 +280,7 @@ pub struct DriveCli {
     retry: Retry,
     other_cli: OtherOpener,
     required: Vec<RequiredFolder>,
+    answer: Answer,
 }
 
 impl DriveCli {
@@ -287,6 +305,7 @@ impl DriveCli {
             retry: Retry::DEFAULT,
             other_cli: Box::new(OtherCli::for_binary),
             required: Vec::new(),
+            answer: Box::new(confirm::ask),
         })
     }
 
@@ -356,6 +375,17 @@ impl DriveCli {
         open: impl Fn(&str) -> Result<OtherCli, CliError> + 'static,
     ) -> Self {
         self.other_cli = Box::new(open);
+        self
+    }
+
+    /// Answer the question `login` asks before it signs a profile in with
+    /// the client another profile holds with `answer`, instead of asking on
+    /// the terminal: a test's.
+    pub fn with_answer(
+        mut self,
+        answer: impl Fn(&str) -> Result<bool, CliError> + 'static,
+    ) -> Self {
+        self.answer = Box::new(answer);
         self
     }
 
@@ -473,6 +503,7 @@ impl DriveCli {
                 stdin,
                 from_profile,
                 from_cli,
+                cli_profile,
                 overwrite,
             }) => self.import_client(
                 profile,
@@ -481,6 +512,7 @@ impl DriveCli {
                     stdin: *stdin,
                     from_profile: from_profile.as_deref(),
                     from_cli: from_cli.as_deref(),
+                    cli_profile: cli_profile.as_deref(),
                 },
                 *overwrite,
                 json_mode,
@@ -795,7 +827,7 @@ impl DriveCli {
         if let [(from, id)] = holders.as_slice() {
             if interactive {
                 let hint = id.as_deref().map(id_hint).unwrap_or_default();
-                let take = confirm::ask(&format!(
+                let take = (self.answer)(&format!(
                     "Drive profile `{name}` has no OAuth client. Sign it in with the one profile \
                      `{from}` uses ({hint})?"
                 ))?;
@@ -1054,8 +1086,13 @@ impl DriveCli {
     }
 
     /// The client a Drive profile of another family CLI holds, read from that
-    /// CLI's vault: `from`, else the only profile there holding one.
-    fn other_cli_client(&self, bin: &str, from: Option<&str>) -> Result<DesktopClient, CliError> {
+    /// CLI's vault, and that profile: `from`, else the only profile there
+    /// holding one.
+    fn other_cli_client(
+        &self,
+        bin: &str,
+        from: Option<&str>,
+    ) -> Result<(DesktopClient, ProfileName), CliError> {
         let valid = !bin.is_empty()
             && bin
                 .chars()
@@ -1068,7 +1105,7 @@ impl DriveCli {
         if bin == self.bin {
             return Err(CliError::Usage(format!(
                 "`--from-cli {bin}` names this CLI; copy from one of its own profiles with \
-                 `--from-profile <NAME>`"
+                 `--from-profile <NAME>` instead"
             )));
         }
         let other = (self.other_cli)(bin)?;
@@ -1106,13 +1143,13 @@ impl DriveCli {
             (None, _) => {
                 return Err(CliError::Usage(format!(
                     "{bin} has several Drive profiles holding an OAuth client ({}); name one \
-                     with `--from-profile <NAME>`",
+                     with `--cli-profile <NAME>`",
                     shown.join(", ")
                 )))
             }
         };
         match other.vault.get_json::<StoredClient>(&client_entry(&from))? {
-            Some(stored) => Ok(DesktopClient::from_stored(&stored)),
+            Some(stored) => Ok((DesktopClient::from_stored(&stored), from)),
             None => Err(CliError::Usage(format!(
                 "{bin}'s Drive profile `{from}` has no OAuth client to copy"
             ))
@@ -1161,8 +1198,13 @@ impl DriveCli {
         json_mode: bool,
     ) -> Result<(), CliError> {
         let name = self.new_name(given)?;
+        let mut copied_from = None;
         let client = match (source.from_cli, source.from_profile) {
-            (Some(bin), from) => self.other_cli_client(bin, from)?,
+            (Some(bin), _) => {
+                let (client, from) = self.other_cli_client(bin, source.cli_profile)?;
+                copied_from = Some(from);
+                client
+            }
             (None, Some(from)) => self.profile_client(from, &name)?,
             (None, None) => self
                 .read_client(source.file, source.stdin)?
@@ -1217,6 +1259,9 @@ impl DriveCli {
         }
         if let Some(bin) = source.from_cli {
             payload["from_cli"] = json!(bin);
+        }
+        if let Some(from) = &copied_from {
+            payload["cli_profile"] = json!(from.as_str());
         }
         output::emit(json_mode, "drive-client", payload, |_| {
             println!(

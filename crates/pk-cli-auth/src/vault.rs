@@ -171,7 +171,10 @@ pub trait KeyStore: Send + Sync {
     /// Whether this process can reach the store at all
     /// ([`CredentialStore::reach`]). The vault asks before it calls its key
     /// missing and before it removes anything. It must read no item. By
-    /// default [`Reach::Unknown`], which the vault treats as reachable.
+    /// default [`Reach::Unknown`]: the vault then asks the OS keychain
+    /// itself when [`keychain_service`](Self::keychain_service) names one,
+    /// so a wrapper around a [`CredentialStore`] that does not forward this
+    /// still refuses, and treats any other store as reachable.
     fn reach(&self) -> Reach {
         Reach::Unknown
     }
@@ -1104,10 +1107,15 @@ impl Vault {
         Ok(fresh)
     }
 
+    /// Whether the key store reaches its keychain ([`reach_of`]).
+    fn reach(&self) -> Reach {
+        reach_of(self.keys.as_ref(), pk_cli_secrets::reach::keychain)
+    }
+
     /// Exit 5 when the store says it cannot be reached
     /// ([`KeyStore::reach`]), before anything is called missing or removed.
     fn refuse_unreachable(&self) -> Result<(), CliError> {
-        match self.keys.reach().failure() {
+        match self.reach().failure() {
             Some(unreachable) => Err(unreachable),
             None => Ok(()),
         }
@@ -1117,7 +1125,7 @@ impl Vault {
     /// entries: [`KEY_UNUSABLE`], or exit 5 when the keychain cannot be
     /// reached at all, since then it only looks missing.
     fn lost_key(&self) -> CliError {
-        match self.keys.reach().failure() {
+        match self.reach().failure() {
             Some(unreachable) => unreachable,
             None => key_lost(&self.dir),
         }
@@ -1343,6 +1351,18 @@ fn waiting_for_keychain() -> CliError {
         "answer the keychain dialog, choosing Always Allow so it does not ask again, then try \
          again",
     )
+}
+
+/// What `keys` says of its reach; when it cannot say and it keeps its
+/// items in the OS keychain (a CLI's wrapper around a [`CredentialStore`]
+/// that does not forward [`KeyStore::reach`]), what `keychain` says. A
+/// guard against removing what is stored must not pass for want of an
+/// answer.
+fn reach_of(keys: &dyn KeyStore, keychain: impl FnOnce() -> Reach) -> Reach {
+    match keys.reach() {
+        Reach::Unknown if keys.keychain_service().is_some() => keychain(),
+        known => known,
+    }
 }
 
 fn key_lost(dir: &Path) -> CliError {

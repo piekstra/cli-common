@@ -1095,10 +1095,13 @@ fn route(req: &Request, addr: SocketAddr, s: &mut State) -> Response {
                 _ => Response::error(403, "insufficientFilePermissions", "My Drive"),
             };
         }
+        // Drive answers a trashed item's metadata, `trashed: true`; its
+        // content is not served.
+        let metadata = req.method == "GET" && req.param("alt") != Some("media");
         let Some(file) = s
             .files
             .get(id)
-            .filter(|f| !f.trashed || req.method == "PATCH")
+            .filter(|f| !f.trashed || req.method == "PATCH" || metadata)
             .cloned()
         else {
             return Response::error(404, "notFound", &format!("File not found: {id}."));
