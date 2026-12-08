@@ -1,5 +1,51 @@
 # Changelog
 
+## v0.44.0 — 2026-12-08
+
+- `pk-cli-secrets`: `reach`, whether this process can reach the keychain at all. A macOS process
+  that outlived its login session finds no keychain item, for items that are there, and
+  `SecKeychainCopySearchList` fails in it with `errSecParam`; a process whose `HOME` is not its
+  user's has no default keychain (`errSecNoDefaultKeychain`) and finds none of that user's items
+  either. `reach::keychain` reads the search list and asks for the default keychain (no item, so
+  no dialog). `CredentialStore`'s reads (`get`, `get_quiet`, `get_asking`) and
+  `delete` now believe "no such item", a refusal or a failure only while both answer; otherwise they
+  fail with `reach::unreachable`: exit 5, reason `keychain_unreachable`, with a remedy that says
+  nothing is lost and advises no sign-out. Before, such a process reported a stored credential as
+  missing. `reach::login_session` runs `launchctl managername` (bounded to 5 s) and says whether the
+  process's session has ended, for a `doctor` row.
+- `pk-cli-core`: `Reason::KeychainUnreachable` (`keychain_unreachable`). Additive.
+- `pk-cli-auth`: the vault tells a keychain it cannot reach from a lost key. `KeyStore::reach`
+  (default `Unknown`, treated as reachable) is forwarded by `CredentialStore`, `keyread::ViaHelper`
+  and `Arc`; a CLI's own store around a `CredentialStore` should forward it too. While the keychain
+  is unreachable, `Vault::delete` and `Vault::clear` remove nothing, `load_key` and
+  `load_key_quietly` fail instead of answering `Missing`, and no read calls the key missing: each is
+  exit 5, `keychain_unreachable`. A key that is missing from a keychain this process reaches, or is
+  not a key, now carries reason `vault_key_unusable` (`vault::KEY_UNUSABLE`) beside `REMEDY_CLEAR`,
+  so a CLI can name its own commands. `MemoryKeys::cut_off` and `reconnect` stand in for an
+  unreachable keychain in tests.
+- `pk-cli-drive`: a lost vault key's error names the exact recovery in the CLI's words: `<cli> drive
+  logout --profile <NAME> --forget` for each profile holding entries, then `<cli> drive login
+  --profile <NAME> --client-file <PATH>`, or `client import --from-cli <CLI>` first
+  (`Account::in_commands`). An unreachable keychain's error never names a logout, and `logout`,
+  `profiles remove` and `client import` remove nothing while it lasts.
+- `pk-cli-drive`: `client import --from-cli <CLI> [--from-profile <NAME>]` copies the OAuth client
+  another family CLI's Drive profile holds, from that CLI's vault into this one, never printed
+  (`from_cli` in `drive-client/v1`). Its profile is that CLI's only one holding a client unless
+  `--from-profile` names it. Reading another CLI's vault raises one keychain dialog for its key.
+  `DriveCli::with_other_cli` opens that CLI's sign-ins another way (`OtherCli`), for tests and a
+  CLI's test mode. **Breaking:** `ClientCommand::Import` gains the field `from_cli`, so a struct
+  literal of it needs `from_cli: None`.
+- `pk-cli-drive`: `login` says which account a profile keeps its sign-in for when it was signed in
+  before, and names `--account <EMAIL>` to choose another; a refusal of another account names the
+  command that moves the profile to it. `DriveCli::require_folder(profile, id, what)` names a folder
+  a sign-in must see: `login` asks Drive for it with the new token and refuses an account that
+  cannot see it, or sees it in the trash, before anything is stored (exit 3, reason
+  `folder_not_visible`). A `login` on a profile with no client names each profile it could copy one
+  from (`client import --from-profile`), and when one profile holds a client and someone is at the
+  terminal, offers to sign in with it.
+- `pk-cli-mcp`: a tool error with reason `keychain_unreachable` tells the model to have the user
+  restart the server from their current session, and not to ask for a sign-out or sign-in.
+
 ## v0.43.1 — 2026-12-07
 
 - `pk-cli-drive`: threads resolving one folder of a `Drive` at once share one lookup. The first

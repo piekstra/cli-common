@@ -13,6 +13,13 @@
 //! the person who refused; [`signing`] is the running binary's signature,
 //! which decides whether macOS asks.
 //!
+//! [`reach`] says whether this process can reach the keychain at all. A
+//! macOS process that outlived its login session finds no item, for items
+//! that are there, so every read here believes an absent item, a refusal or
+//! a failure only while the keychain is reachable, and otherwise fails with
+//! [`reach::unreachable`] (exit 5): a CLI then never reports a stored
+//! credential as missing, nor advises removing it.
+//!
 //! # One keychain item per credential set
 //!
 //! On macOS, every keychain item a freshly built binary reads is a permission
@@ -37,12 +44,14 @@
 
 pub mod ask;
 pub mod op;
+pub mod reach;
 pub mod resolve;
 pub mod signing;
 mod split;
 
 pub use ask::{AskedRead, QuietRead};
 pub use op::{OnePassword, OpArgs, OpRef};
+pub use reach::{Reach, Session};
 pub use resolve::{KeychainRead, Resolved, SecretResolver, SecretSpec, SourceKind, SourceOrder};
 pub use signing::{Signing, SigningKind};
 
@@ -218,6 +227,12 @@ impl CredentialStore {
         &self.service
     }
 
+    /// Whether this process can reach the keychain ([`reach::keychain`]).
+    /// It reads no item, so it never raises a dialog.
+    pub fn reach(&self) -> Reach {
+        reach::keychain()
+    }
+
     fn entry(&self, account: &str) -> Result<Entry, CliError> {
         Entry::new(&self.service, account)
             .map_err(|e| CliError::Keychain(format!("opening keychain entry: {e}")))
@@ -225,7 +240,8 @@ impl CredentialStore {
 
     /// Keychain only. `None` if no entry exists. On Windows, a value stored across
     /// several items reads back whole, and one that cannot be put back together is
-    /// an error naming the item.
+    /// an error naming the item. A keychain this process cannot reach is an error
+    /// ([`reach::unreachable`], exit 5), never `None`.
     pub fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
         split::get(&OsItems(self), account, split::ITEM_LIMIT)
     }
@@ -238,7 +254,8 @@ impl CredentialStore {
     }
 
     /// Delete a credential, and on Windows every item it was stored across. Returns
-    /// `true` if something was removed, `false` if there was nothing stored.
+    /// `true` if something was removed, `false` if there was nothing stored. A
+    /// keychain this process cannot reach is an error, never `false`.
     pub fn delete(&self, account: &str) -> Result<bool, CliError> {
         split::delete(&OsItems(self), account, split::ITEM_LIMIT)
     }
@@ -303,23 +320,41 @@ impl ItemStore for OsItems<'_> {
     fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
         match self.0.entry(account)?.get_password() {
             Ok(p) => Ok(Some(Secret::new(p))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(CliError::Keychain(format!("reading credential: {e}"))),
+            Err(keyring::Error::NoEntry) => believed(None),
+            Err(e) => Err(reached_or(CliError::Keychain(format!(
+                "reading credential: {e}"
+            )))),
         }
     }
     fn set(&self, account: &str, secret: &Secret) -> Result<(), CliError> {
         self.0
             .entry(account)?
             .set_password(secret.expose())
-            .map_err(|e| CliError::Keychain(format!("storing credential: {e}")))
+            .map_err(|e| reached_or(CliError::Keychain(format!("storing credential: {e}"))))
     }
     fn delete(&self, account: &str) -> Result<bool, CliError> {
         match self.0.entry(account)?.delete_credential() {
             Ok(()) => Ok(true),
-            Err(keyring::Error::NoEntry) => Ok(false),
-            Err(e) => Err(CliError::Keychain(format!("deleting credential: {e}"))),
+            Err(keyring::Error::NoEntry) => believed(false),
+            Err(e) => Err(reached_or(CliError::Keychain(format!(
+                "deleting credential: {e}"
+            )))),
         }
     }
+}
+
+/// "No such item", believed only while the keychain is reachable: a process
+/// whose login session ended is told so for items that are there.
+fn believed<T>(answer: T) -> Result<T, CliError> {
+    match reach::keychain().failure() {
+        Some(unreachable) => Err(unreachable),
+        None => Ok(answer),
+    }
+}
+
+/// `failure`, unless the keychain is unreachable, which is the error then.
+pub(crate) fn reached_or(failure: CliError) -> CliError {
+    reach::keychain().failure().unwrap_or(failure)
 }
 
 impl ItemStore for CredentialStore {

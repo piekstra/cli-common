@@ -45,9 +45,17 @@ covers what a CLI on this crate reads from Google and where it keeps it.
 5. For a second account through the same client, copy it from a profile that
    has it: `<cli> drive client import --profile <NEW> --from-profile <NAME>`.
    The client stays sealed in the vault, so no file is needed once the first
-   import deleted it. Under `drive.file` a folder is visible to every client of
+   import deleted it. A `login` on a profile with no client names each
+   profile it could copy one from, and offers the one there is when someone
+   is at the terminal. Under `drive.file` a folder is visible to every client of
    the Cloud project that made it, so a second sign-in that must see what a web
    app of the same project made needs that project's client, not another one.
+6. For the client another family CLI holds (two CLIs signing in through one
+   Cloud project's client): `<cli> drive client import --profile <NAME>
+   --from-cli <OTHER> [--from-profile <ITS PROFILE>]`. It reads the client from
+   that CLI's vault and seals it in this one; nothing is printed or written in
+   the clear. Reading the other CLI's vault raises one keychain dialog for its
+   key, since its item does not list this binary: answer Allow.
 
 The client JSON's `auth_uri` and `token_uri` are ignored: the endpoints are
 Google's, compiled in, so a planted file cannot send the client secret
@@ -67,8 +75,28 @@ A Drive profile is one Google account. There is no default profile.
 
 `drive.json` is owner-only and holds nothing secret. A profile's account is
 fixed by its first sign-in: a later sign-in that lands on another account is
-refused, and nothing is stored. `login --account <EMAIL>` sets it in
-advance and sends it to Google as `login_hint`.
+refused, and nothing is stored. A `logout` keeps the account, so the next
+`login` says which account it keeps the sign-in for and how to choose another,
+and a refusal names the command that moves the profile to the account signed
+in. `login --account <EMAIL>` sets the account (in advance, or to move the
+profile) and sends it to Google as `login_hint`.
+
+A CLI that reads a store names its folder with
+`DriveCli::require_folder(profile, folder_id, what)`. `login` then asks Drive
+for that folder with the new token, and refuses an account that cannot see
+it, or sees it in the trash, before anything is stored (exit 3, reason
+`folder_not_visible`), naming `--account <EMAIL>`. A sign-in to the wrong
+account fails there, not on the first read. Under `drive.file` the folder must
+be one the app's client made.
+
+### When the keychain cannot be read
+
+Two failures look alike and must not be confused:
+
+| What | Error | What to do |
+|---|---|---|
+| The key is gone from a keychain this process reaches (the item was deleted, the keychain reset) | exit 1, reason `vault_key_unusable` | Nothing in the vault can be read, and no new key is made while entries remain. The remedy names the commands, in the CLI's words: `<cli> drive logout --profile <NAME> --forget` for each profile holding entries, then `<cli> drive login --profile <NAME> --client-file <PATH>`, or `client import --from-cli <OTHER>` first when another family CLI holds the same client |
+| The keychain cannot be reached from this process (on macOS, a process that outlived its login session finds no item at all, and one whose `HOME` is not its user's has no default keychain) | exit 5, reason `keychain_unreachable` | Nothing is lost. Run the command from a terminal opened in the current session, with `HOME` the user's home. `logout`, `profiles remove` and `client import` remove and replace nothing meanwhile, and no error advises them |
 
 A vault reads its key from the keychain once and keeps it. On macOS, each
 newly built binary asks once before it may read the item. "Always Allow"
@@ -127,7 +155,7 @@ is `<PREFIX>_DRIVE_PROFILE`.
 | `status [--local]` | The stored sign-in, and one `about` call to Drive unless `--local` (which reads no keychain) | `auth-status/v1` plus `profile`, `scopes`, `client`, `signed_in_at` |
 | `logout [--revoke] [--forget]` | Removes the token set. `--revoke` also revokes the grant at Google, which ends every sign-in of that account through any client of the Cloud project (a web app's too), on every machine. `--forget` removes the profile and its client too | `drive-logout/v1` |
 | `about` | The account's email and storage quota (replaces `rclone about`) | `drive-about/v1` |
-| `client import --file <PATH> \| --stdin \| --from-profile <NAME> [--overwrite]` | Stores a Desktop client's JSON (`--client-file`, `--client-stdin` as on `login` work too), or copies the client another profile holds, without its sign-in (`from_profile` in the output). Replacing a different client needs `--overwrite` and drops the profile's sign-in | `drive-client/v1` |
+| `client import --file <PATH> \| --stdin \| --from-profile <NAME> \| --from-cli <CLI> [--from-profile <NAME>] [--overwrite]` | Stores a Desktop client's JSON (`--client-file`, `--client-stdin` as on `login` work too), or copies the client another profile holds, without its sign-in (`from_profile` in the output), or the one another family CLI's profile holds (`from_cli`; that CLI's only profile holding one unless `--from-profile` names it). Replacing a different client needs `--overwrite` and drops the profile's sign-in | `drive-client/v1` |
 | `folder create <NAME>` | Makes a folder at the top of My Drive for a store and prints its id and spec; one of that name already there (that this sign-in can see) is reused, two are an error. Under `drive.file` a store must be a folder the app's client made | `drive-folder/v1` |
 | `folder list` | The folders at the top of My Drive this sign-in can see | `drive-folder-list/v1` |
 | `profiles list` | The profiles, with account, scopes and whether signed in. Reads no keychain | `profile-list/v1` |
@@ -135,7 +163,8 @@ is `<PREFIX>_DRIVE_PROFILE`.
 
 A store opened on a profile that is not configured is exit 2 naming
 `<cli> drive login --profile <NAME>`. A profile with no client is exit 2
-naming `client import`. A refused refresh (revoked, or unused for six months)
+naming `client import`, and `--from-profile` for each profile it could copy
+one from. A refused refresh (revoked, or unused for six months)
 is exit 3 naming the sign-in.
 
 ## The store
