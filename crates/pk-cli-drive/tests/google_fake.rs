@@ -14,8 +14,8 @@ use pk_cli_drive::google::fake::{FakeDrive, When, ACCOUNT, MY_DRIVE, ROOT_ID};
 use pk_cli_drive::google::{
     client_entry, token_entry, ClientCommand, Drive, DriveCli, DriveCommand, DriveProfile,
     DriveSpec, Duplicate, Existing, ExportFormat, FolderCommand, ItemKind, Listing, LoginArgs,
-    LogoutArgs, Permission, ProfileStore, ProfilesCommand, Retry, Scope, Sharing, StatusArgs,
-    MAX_TRANSFERS,
+    LogoutArgs, OtherCli, Permission, ProfileStore, ProfilesCommand, Retry, Scope, Sharing,
+    StatusArgs, MAX_TRANSFERS,
 };
 use pk_cli_drive::{reason, Backend, CachePolicy, CachedRemote, RemoteRead, RemoteStore};
 
@@ -624,6 +624,8 @@ fn importing_another_client_needs_overwrite_and_drops_the_sign_in() {
                 file: Some(other.clone()),
                 stdin: false,
                 from_profile: None,
+                from_cli: None,
+                cli_profile: None,
                 overwrite,
             }),
             Some(PROFILE),
@@ -649,6 +651,8 @@ fn a_client_is_copied_from_another_profile_without_its_sign_in() {
                 file: None,
                 stdin: false,
                 from_profile: Some(from.into()),
+                from_cli: None,
+                cli_profile: None,
                 overwrite: false,
             }),
             Some(into),
@@ -727,6 +731,441 @@ fn from_profile_excludes_a_file_and_stdin() {
     assert!(parse(&["c", "import", "--from-profile", "home", "--file", "x.json"]).is_err());
     assert!(parse(&["c", "import", "--from-profile", "home", "--stdin"]).is_err());
     assert!(parse(&["c", "import"]).is_err());
+    assert!(matches!(
+        parse(&["c", "import", "--from-cli", "gdrv"]),
+        Ok(ClientCommand::Import {
+            from_cli: Some(_),
+            from_profile: None,
+            file: None,
+            stdin: false,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse(&["c", "import", "--from-cli", "gdrv", "--cli-profile", "home"]),
+        Ok(ClientCommand::Import {
+            from_cli: Some(_),
+            cli_profile: Some(_),
+            from_profile: None,
+            ..
+        })
+    ));
+    // One flag, one meaning: this CLI's profile, or the other CLI's.
+    assert!(parse(&[
+        "c",
+        "import",
+        "--from-cli",
+        "gdrv",
+        "--from-profile",
+        "home"
+    ])
+    .is_err());
+    assert!(parse(&[
+        "c",
+        "import",
+        "--from-profile",
+        "home",
+        "--cli-profile",
+        "x"
+    ])
+    .is_err());
+    assert!(parse(&["c", "import", "--from-cli", "gdrv", "--file", "x.json"]).is_err());
+    assert!(parse(&["c", "import", "--from-cli", "gdrv", "--stdin"]).is_err());
+}
+
+fn run(h: &Harness, command: DriveCommand, profile: &str) -> Result<(), CliError> {
+    h.cli().run(&command, Some(profile), true, false)
+}
+
+fn import_from_cli(
+    cli: DriveCli,
+    into: &str,
+    bin: &str,
+    from: Option<&str>,
+) -> Result<(), CliError> {
+    cli.run(
+        &DriveCommand::Client(ClientCommand::Import {
+            file: None,
+            stdin: false,
+            from_profile: None,
+            from_cli: Some(bin.into()),
+            cli_profile: from.map(str::to_string),
+            overwrite: false,
+        }),
+        Some(into),
+        true,
+        false,
+    )
+}
+
+/// The key gone from a keychain this process reaches: the error names each
+/// command that recovers, in this CLI's words, and following them works.
+#[test]
+fn a_lost_key_names_the_logouts_and_the_sign_in_that_recover_it() {
+    let h = Harness::new();
+    h.signed_in();
+    h.keys.forget();
+    let err = run(&h, DriveCommand::About, PROFILE).unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    assert_eq!(reason(&err), Some(pk_cli_auth::vault::KEY_UNUSABLE));
+    let remedy = err.remedy().unwrap_or_default().to_string();
+    for step in [
+        "`drivetest drive logout --profile adult1 --forget`",
+        "`drivetest drive login --profile adult1 --client-file <PATH>`",
+        "`drivetest drive client import --profile adult1 --from-cli <CLI>`",
+    ] {
+        assert!(remedy.contains(step), "{step} missing: {remedy}");
+    }
+    run(
+        &h,
+        DriveCommand::Logout(LogoutArgs {
+            revoke: false,
+            forget: true,
+        }),
+        PROFILE,
+    )
+    .expect("the logout needs no key");
+    h.signed_in();
+    run(&h, DriveCommand::About, PROFILE).expect("a new key and a new sign-in");
+}
+
+/// A keychain this process cannot reach (a macOS process left behind by a
+/// login session that ended): nothing reads, nothing is removed, and no
+/// error advises a logout. Once it answers again, the sign-in is intact.
+#[test]
+fn an_unreachable_keychain_removes_nothing_and_advises_no_logout() {
+    let h = Harness::new();
+    h.signed_in();
+    let name = ProfileName::parse(PROFILE).unwrap();
+    h.keys.cut_off();
+    let refused = [
+        run(&h, DriveCommand::About, PROFILE),
+        run(&h, DriveCommand::Status(StatusArgs::default()), PROFILE),
+        run(&h, DriveCommand::Logout(LogoutArgs::default()), PROFILE),
+        run(
+            &h,
+            DriveCommand::Logout(LogoutArgs {
+                revoke: false,
+                forget: true,
+            }),
+            PROFILE,
+        ),
+        run(
+            &h,
+            DriveCommand::Profiles(ProfilesCommand::Remove {
+                name: None,
+                force: true,
+            }),
+            PROFILE,
+        ),
+    ];
+    for err in refused.into_iter().map(Result::unwrap_err) {
+        assert_eq!(err.exit_code(), 5, "{err}");
+        assert_eq!(reason(&err), Some(Reason::KeychainUnreachable), "{err}");
+        let text = err.to_string();
+        assert!(!text.contains("logout"), "{text}");
+        assert!(!text.contains("vault-key"), "{text}");
+    }
+    assert!(h.vault().contains(&token_entry(&name)).unwrap());
+    assert!(h.vault().contains(&client_entry(&name)).unwrap());
+    assert!(
+        h.profiles().get(&name).unwrap().is_some(),
+        "the record stays"
+    );
+    h.keys.reconnect();
+    run(&h, DriveCommand::About, PROFILE).expect("the sign-in reads again");
+}
+
+#[test]
+fn a_profile_kept_for_one_account_names_how_to_move_it_to_another() {
+    let h = Harness::new();
+    h.signed_in();
+    run(&h, DriveCommand::Logout(LogoutArgs::default()), PROFILE).unwrap();
+    h.fake.sign_in_as("someone-else@example.test");
+    let again = |account: Option<&str>| {
+        h.login(LoginArgs {
+            account: account.map(str::to_string),
+            wait: 1,
+            ..LoginArgs::default()
+        })
+    };
+    let err = again(None).unwrap_err();
+    assert_eq!(err.exit_code(), 3, "{err}");
+    let remedy = err.remedy().unwrap_or_default().to_string();
+    assert!(
+        remedy.contains(
+            "`drivetest drive login --profile adult1 --account someone-else@example.test`"
+        ),
+        "{remedy}"
+    );
+    let name = ProfileName::parse(PROFILE).unwrap();
+    assert!(!h.vault().contains(&token_entry(&name)).unwrap());
+    again(Some("someone-else@example.test")).expect("--account moves the profile");
+    let record = h.profiles().get(&name).unwrap().unwrap();
+    assert_eq!(record.account.as_deref(), Some("someone-else@example.test"));
+}
+
+#[test]
+fn a_sign_in_that_cannot_see_a_required_folder_stores_nothing() {
+    let h = Harness::new();
+    let name = ProfileName::parse(PROFILE).unwrap();
+    let file = h.fake.add_file(ROOT_ID, "notes.txt", b"x");
+    let trashed = h.fake.add_folder(ROOT_ID, "Old");
+    h.fake.trash(&trashed);
+    for (id, said) in [
+        ("1NoSuchFolderAnyoneCanSee000", "cannot see the data root"),
+        (trashed.as_str(), "in the trash"),
+        (file.as_str(), "a file, not the data root"),
+    ] {
+        let err = h
+            .cli()
+            .require_folder(Some(name.clone()), id, "the data root")
+            .run(
+                &DriveCommand::Login(LoginArgs {
+                    client_file: Some(fixture("desktop-client.json")),
+                    wait: 1,
+                    ..LoginArgs::default()
+                }),
+                Some(PROFILE),
+                true,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 3, "{err}");
+        assert_eq!(reason(&err), Some(reason::FOLDER_NOT_VISIBLE), "{err}");
+        assert!(err.to_string().contains(said), "{said}: {err}");
+        assert!(err.to_string().contains(ACCOUNT), "{err}");
+        assert!(
+            err.remedy()
+                .unwrap_or_default()
+                .contains("--account <EMAIL>"),
+            "{err}"
+        );
+        assert!(!h.vault().contains(&token_entry(&name)).unwrap());
+        assert_eq!(h.profiles().get(&name).unwrap(), None);
+    }
+    // A folder required of another profile is not this one's to see.
+    let other = ProfileName::parse("other").unwrap();
+    h.cli()
+        .require_folder(Some(other), "1NoSuchFolderAnyoneCanSee000", "its store")
+        .require_folder(None, ROOT_ID, "the data root")
+        .run(
+            &DriveCommand::Login(LoginArgs {
+                client_file: Some(fixture("desktop-client.json")),
+                wait: 1,
+                ..LoginArgs::default()
+            }),
+            Some(PROFILE),
+            true,
+            false,
+        )
+        .expect("the folder it can see");
+    assert!(h.vault().contains(&token_entry(&name)).unwrap());
+}
+
+#[test]
+fn a_new_profile_without_a_client_names_the_one_another_profile_holds() {
+    let h = Harness::new();
+    h.signed_in();
+    let err = h
+        .cli()
+        .run(
+            &DriveCommand::Login(LoginArgs {
+                wait: 1,
+                ..LoginArgs::default()
+            }),
+            Some("second"),
+            true,
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert_eq!(reason(&err), Some(reason::NO_CLIENT));
+    let remedy = err.remedy().unwrap_or_default().to_string();
+    assert!(
+        remedy.contains("`drivetest drive client import --profile second --from-profile adult1`"),
+        "{remedy}"
+    );
+    assert!(remedy.contains("--file <PATH>"), "{remedy}");
+    // With no other profile holding one, the import alone is named.
+    let lone = Harness::new();
+    let err = lone
+        .login(LoginArgs {
+            wait: 1,
+            ..LoginArgs::default()
+        })
+        .unwrap_err();
+    assert!(!err.remedy().unwrap_or_default().contains("--from-profile"));
+}
+
+/// At a terminal, a profile with no client is offered the one other
+/// profile's, by name: yes signs it in with that client, no stops with the
+/// commands that copy it.
+#[test]
+fn a_person_at_the_terminal_is_offered_the_only_other_client() {
+    let h = Harness::new();
+    h.signed_in();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let login = |take: bool| {
+        let asked = Arc::clone(&asked);
+        h.cli()
+            .with_answer(move |question| {
+                asked.lock().unwrap().push(question.to_string());
+                Ok(take)
+            })
+            .run(
+                &DriveCommand::Login(LoginArgs {
+                    wait: 1,
+                    ..LoginArgs::default()
+                }),
+                Some("second"),
+                true,
+                true,
+            )
+    };
+    let second = ProfileName::parse("second").unwrap();
+
+    let err = login(false).unwrap_err();
+    assert_eq!(reason(&err), Some(reason::NO_CLIENT), "{err}");
+    assert!(
+        err.remedy()
+            .unwrap_or_default()
+            .contains("--from-profile adult1"),
+        "{err}"
+    );
+    assert!(!h.vault().contains(&client_entry(&second)).unwrap());
+
+    login(true).expect("signed in with the other profile's client");
+    assert!(h.vault().contains(&client_entry(&second)).unwrap());
+    assert!(h.vault().contains(&token_entry(&second)).unwrap());
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked[0].contains("`second`") && asked[0].contains("`adult1`"),
+        "{asked:?}"
+    );
+}
+
+/// Another family CLI's sign-ins, in a vault and `drive.json` of their own.
+struct Elsewhere {
+    keys: Arc<MemoryKeys>,
+    dir: PathBuf,
+}
+
+impl Elsewhere {
+    /// `profiles` signed in through the other CLI, against `h`'s fake.
+    fn signed_in(h: &Harness, profiles: &[&str]) -> Elsewhere {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = h.tmp.path().join(format!("othercli-{n}"));
+        let keys = Arc::new(MemoryKeys::default());
+        for profile in profiles {
+            DriveCli::new("othercli", "0.0.0", "othercli drive")
+                .unwrap()
+                .with_vault(Vault::new(Arc::clone(&keys), dir.join("vault")))
+                .with_profiles(ProfileStore::at(dir.join("drive.json")))
+                .with_lock(dir.join("refresh.lock"))
+                .with_endpoints(h.fake.endpoints())
+                .with_retry(Retry::IMMEDIATE)
+                .default_scopes(&[Scope::File])
+                .with_browser(|url| {
+                    let url = url.to_string();
+                    std::thread::spawn(move || {
+                        let _ = reqwest::blocking::get(url);
+                    });
+                    true
+                })
+                .run(
+                    &DriveCommand::Login(LoginArgs {
+                        client_file: Some(fixture("desktop-client.json")),
+                        wait: 1,
+                        ..LoginArgs::default()
+                    }),
+                    Some(profile),
+                    true,
+                    false,
+                )
+                .expect("the other CLI's sign-in");
+        }
+        Elsewhere { keys, dir }
+    }
+
+    fn cli_on(&self, h: &Harness) -> DriveCli {
+        let (keys, dir) = (Arc::clone(&self.keys), self.dir.clone());
+        h.cli().with_other_cli(move |bin| {
+            assert_eq!(bin, "othercli", "only the CLI named is opened");
+            Ok(OtherCli::new(
+                Vault::new(Arc::clone(&keys), dir.join("vault")),
+                ProfileStore::at(dir.join("drive.json")),
+            ))
+        })
+    }
+}
+
+#[test]
+fn a_client_is_copied_from_another_family_cli_and_sealed_here() {
+    let h = Harness::new();
+    let other = Elsewhere::signed_in(&h, &["personal"]);
+    import_from_cli(other.cli_on(&h), PROFILE, "othercli", None).expect("the only one");
+    let name = ProfileName::parse(PROFILE).unwrap();
+    assert!(h.vault().contains(&client_entry(&name)).unwrap());
+    assert!(
+        !h.vault().contains(&token_entry(&name)).unwrap(),
+        "no sign-in copied"
+    );
+    let copied = h.profiles().get(&name).unwrap().unwrap();
+    let theirs = ProfileStore::at(other.dir.join("drive.json"))
+        .get(&ProfileName::parse("personal").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(copied.client_id, theirs.client_id);
+    h.login(LoginArgs {
+        wait: 1,
+        ..LoginArgs::default()
+    })
+    .expect("the copied client signs in");
+}
+
+#[test]
+fn a_copy_from_another_cli_names_what_it_cannot_choose() {
+    let h = Harness::new();
+    let name = ProfileName::parse(PROFILE).unwrap();
+    let nothing_written = || {
+        assert_eq!(h.profiles().get(&name).unwrap(), None);
+        assert!(!h.vault().contains(&client_entry(&name)).unwrap());
+    };
+    let empty = Elsewhere {
+        keys: Arc::new(MemoryKeys::default()),
+        dir: h.tmp.path().join("nothing-here"),
+    };
+    let err = import_from_cli(empty.cli_on(&h), PROFILE, "othercli", None).unwrap_err();
+    assert_eq!(reason(&err), Some(reason::NO_CLIENT), "{err}");
+    nothing_written();
+
+    let two = Elsewhere::signed_in(&h, &["personal", "work"]);
+    let err = import_from_cli(two.cli_on(&h), PROFILE, "othercli", None).unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert!(err.to_string().contains("personal, work"), "{err}");
+    assert!(err.to_string().contains("--cli-profile <NAME>"), "{err}");
+    let err = import_from_cli(two.cli_on(&h), PROFILE, "othercli", Some("nobody")).unwrap_err();
+    assert_eq!(reason(&err), Some(reason::NO_CLIENT), "{err}");
+    nothing_written();
+    import_from_cli(two.cli_on(&h), PROFILE, "othercli", Some("work")).expect("named");
+
+    for bin in ["drivetest", "Other CLI", "", "../x"] {
+        let err = import_from_cli(h.cli(), "third", bin, None).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{bin}: {err}");
+    }
+
+    // A key the other CLI lost is that CLI's to recover: its error, no copy.
+    let lost = Elsewhere::signed_in(&h, &["personal"]);
+    lost.keys.forget();
+    let err = import_from_cli(lost.cli_on(&h), "fourth", "othercli", None).unwrap_err();
+    assert_eq!(
+        reason(&err),
+        Some(pk_cli_auth::vault::KEY_UNUSABLE),
+        "{err}"
+    );
 }
 
 #[test]

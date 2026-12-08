@@ -195,6 +195,162 @@ fn a_lost_key_is_an_error_and_never_replaced_while_entries_exist() {
 }
 
 #[test]
+fn a_lost_key_names_its_reason() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    tmp.vault_with(&keys).put("a", &secret("x")).unwrap();
+    keys.forget();
+    let vault = tmp.vault_with(&keys);
+    for err in [
+        vault.get("a").unwrap_err(),
+        vault.list().unwrap_err(),
+        vault.put("b", &secret("y")).unwrap_err(),
+        KeyLoad::Missing.failure().unwrap(),
+        QuietLoad::Missing.failure().unwrap(),
+    ] {
+        assert_eq!(err.exit_code(), 1, "{err}");
+        assert_eq!(err.reason(), Some(KEY_UNUSABLE), "{err}");
+    }
+    assert_eq!(
+        vault.load_key(Duration::from_secs(5)).unwrap(),
+        KeyLoad::Missing
+    );
+    assert_eq!(vault.load_key_quietly().unwrap(), QuietLoad::Missing);
+    keys.set(KEY_ACCOUNT, &secret("not a key")).unwrap();
+    let err = tmp.vault_with(&keys).get("a").unwrap_err();
+    assert_eq!(err.reason(), Some(KEY_UNUSABLE), "{err}");
+}
+
+/// What a macOS process that outlived its login session sees: the key item
+/// is there, and every keychain call fails. Nothing is called lost, nothing
+/// is removed, and once the keychain answers again every entry reads.
+#[test]
+fn an_unreachable_keychain_is_never_a_lost_key_and_removes_nothing() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let writer = tmp.vault_with(&keys);
+    writer.put("drive/p/client", &secret("client")).unwrap();
+    writer.put("drive/p/token", &secret("token")).unwrap();
+    keys.cut_off();
+    let vault = tmp.vault_with(&keys);
+    let unreachable = |err: CliError| {
+        assert_eq!(err.exit_code(), 5, "{err}");
+        assert_eq!(err.reason(), Some(Reason::KeychainUnreachable), "{err}");
+        assert_ne!(err.remedy(), Some(REMEDY_CLEAR), "{err}");
+        let text = err.to_string();
+        assert!(!text.contains(KEY_ACCOUNT), "not a missing key: {text}");
+    };
+    unreachable(vault.get("drive/p/token").unwrap_err());
+    unreachable(vault.list().unwrap_err());
+    unreachable(vault.load_key(Duration::from_secs(5)).unwrap_err());
+    unreachable(vault.load_key_quietly().unwrap_err());
+    unreachable(vault.put("drive/q/token", &secret("other")).unwrap_err());
+    unreachable(vault.delete("drive/p/token").unwrap_err());
+    unreachable(vault.clear().unwrap_err());
+    let check = vault.check_key(&KeyArgs::default()).unwrap();
+    unreachable(check.failure().cloned().unwrap());
+    // Nothing was removed or replaced: the entries and the key are as they
+    // were, and a deletion of an entry that is not there still answers.
+    assert!(vault.contains("drive/p/token").unwrap());
+    assert!(vault.contains("drive/p/client").unwrap());
+    assert!(!vault.delete("drive/q/token").unwrap());
+    assert_eq!(keys.writes(), 1, "no new key");
+    keys.reconnect();
+    let back = tmp.vault_with(&keys);
+    assert_eq!(
+        back.get("drive/p/token").unwrap().unwrap().expose(),
+        "token"
+    );
+    assert_eq!(back.names().unwrap(), ["drive/p/client", "drive/p/token"]);
+}
+
+/// A wrapper around the OS keychain that does not forward `reach` still
+/// gets an answer: the vault asks the keychain itself. A store that is not
+/// a keychain's, or that answers, is taken at its word.
+#[test]
+fn a_keychain_store_that_cannot_say_its_reach_is_asked_of_the_keychain() {
+    struct Wrapper(Option<&'static str>, Reach);
+    impl KeyStore for Wrapper {
+        fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<bool, CliError> {
+            Ok(false)
+        }
+        fn keychain_service(&self) -> Option<&str> {
+            self.0
+        }
+        fn reach(&self) -> Reach {
+            self.1.clone()
+        }
+    }
+    let cut = || Reach::Unreachable("status -50".into());
+    let unasked = || -> Reach { panic!("the keychain asked when the store answered") };
+    let keychain = Some("piekstra.wrapper.hermetic-tests");
+    assert_eq!(reach_of(&Wrapper(keychain, Reach::Unknown), cut), cut());
+    assert_eq!(
+        reach_of(&Wrapper(None, Reach::Unknown), unasked),
+        Reach::Unknown
+    );
+    assert_eq!(
+        reach_of(&Wrapper(keychain, Reach::Reachable), unasked),
+        Reach::Reachable
+    );
+    assert_eq!(reach_of(&Wrapper(keychain, cut()), unasked), cut());
+}
+
+/// A store whose reads answer "absent" while it says it cannot be reached:
+/// the vault asks before calling the key missing, whatever the store's reads
+/// answer.
+#[test]
+fn a_store_that_answers_absent_while_out_of_reach_is_not_believed() {
+    struct Blind;
+    impl KeyStore for Blind {
+        fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+            panic!("a key written to a keychain out of reach")
+        }
+        fn delete(&self, _: &str) -> Result<bool, CliError> {
+            panic!("a key deleted from a keychain out of reach")
+        }
+        fn get_quiet(&self, _: &str) -> Result<QuietRead, CliError> {
+            Ok(QuietRead::Absent)
+        }
+        fn reach(&self) -> Reach {
+            Reach::Unreachable("the keychain search list does not read: status -50".into())
+        }
+    }
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    tmp.vault_with(&keys).put("a", &secret("x")).unwrap();
+    let vault = Vault::new(Blind, tmp.0.join("vault"));
+    for err in [
+        vault.get("a").unwrap_err(),
+        vault.list().unwrap_err(),
+        vault.load_key(Duration::from_secs(5)).unwrap_err(),
+        vault.load_key_quietly().unwrap_err(),
+        vault.put("b", &secret("y")).unwrap_err(),
+        vault.delete("a").unwrap_err(),
+        vault.clear().unwrap_err(),
+    ] {
+        assert_eq!(err.exit_code(), 5, "{err}");
+        assert_eq!(err.reason(), Some(Reason::KeychainUnreachable), "{err}");
+    }
+    assert!(vault.contains("a").unwrap());
+    // An empty vault out of reach makes no key either.
+    let empty = TempDir::new();
+    let err = Vault::new(Blind, empty.0.join("vault"))
+        .put("a", &secret("x"))
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 5, "{err}");
+}
+
+#[test]
 fn clear_removes_every_entry_and_the_key() {
     let tmp = TempDir::new();
     let keys = Arc::new(MemoryKeys::new());

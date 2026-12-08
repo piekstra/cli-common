@@ -2,7 +2,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use super::*;
-use crate::vault::{KeyLoad, MemoryKeys, QuietLoad, Vault, KEY_ACCOUNT, REMEDY_CLEAR};
+use crate::vault::{
+    KeyLoad, MemoryKeys, QuietLoad, Vault, KEY_ACCOUNT, KEY_UNUSABLE, REMEDY_CLEAR,
+};
 
 /// What the person does with the dialog.
 #[derive(Clone, Copy, PartialEq)]
@@ -537,10 +539,10 @@ fn a_load_that_stops_a_command_says_how_it_fails() {
             3,
             Some(Reason::NoCredential),
         ),
-        (QuietLoad::Missing.failure(), 1, None),
+        (QuietLoad::Missing.failure(), 1, Some(KEY_UNUSABLE)),
         (QuietLoad::Unsupported.failure(), 1, None),
         (KeyLoad::Waiting.failure(), 3, unreadable),
-        (KeyLoad::Missing.failure(), 1, None),
+        (KeyLoad::Missing.failure(), 1, Some(KEY_UNUSABLE)),
     ] {
         let failure = failure.unwrap();
         assert_eq!((failure.exit_code(), failure.reason()), (exit, reason));

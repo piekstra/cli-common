@@ -40,9 +40,10 @@ pub enum AskedRead {
     Found(Secret),
     /// No such item.
     Absent,
-    /// The person said no, or the platform could not ask (no login session,
-    /// a locked keychain). `status` is the platform's own code, which does
-    /// not tell those apart reliably.
+    /// The person said no, or the platform could not ask (a locked
+    /// keychain). `status` is the platform's own code, which does not tell
+    /// those apart reliably. A process whose login session ended gets
+    /// [`reach::unreachable`](crate::reach::unreachable) instead.
     Refused { status: i32 },
 }
 
@@ -191,9 +192,18 @@ mod macos {
         item(entry).map(read).transpose()
     }
 
-    /// The read `keyring` makes, with macOS's own status kept.
+    /// The read `keyring` makes, with macOS's own status kept. Any answer
+    /// but the item is believed only while the keychain is reachable
+    /// ([`crate::reach`]): a process whose session ended finds nothing.
     fn read(item: &MacCredential) -> Result<AskedRead, CliError> {
-        match find_generic_password(Some(&[login()?]), &item.service, &item.account) {
+        let login = login().map_err(crate::reached_or)?;
+        let answer = find_generic_password(Some(&[login]), &item.service, &item.account);
+        if answer.is_err() {
+            if let Some(unreachable) = crate::reach::keychain().failure() {
+                return Err(unreachable);
+            }
+        }
+        match answer {
             Ok((bytes, _item)) => String::from_utf8(bytes.to_owned())
                 .map(|text| AskedRead::Found(Secret::new(text)))
                 .map_err(|_| CliError::Keychain("reading credential: not UTF-8".into())),

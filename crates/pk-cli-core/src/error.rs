@@ -74,6 +74,12 @@ pub enum Reason {
     /// The refusal is of this client and not the session: a bot check or a block at
     /// the provider's edge. A new sign-in may not fix it, and costs one.
     ClientBlocked,
+    /// This process cannot reach the OS keychain at all (on macOS, a process left
+    /// running after its login session ended, or one whose `HOME` is not its
+    /// user's). What is stored is untouched: a process in the current session
+    /// reads it, and signing out or in again only loses it.
+    /// `pk_cli_secrets::reach::unreachable` gives it, with exit 5.
+    KeychainUnreachable,
     /// A cause only this CLI has. Name it once as a `const`, and compare with that.
     Provider(&'static str),
 }
@@ -92,6 +98,7 @@ impl Reason {
             Reason::RenewalOff => "renewal_off",
             Reason::BadRequest => "bad_request",
             Reason::ClientBlocked => "client_blocked",
+            Reason::KeychainUnreachable => "keychain_unreachable",
             Reason::Provider(slug) => slug,
         }
     }
@@ -365,6 +372,7 @@ mod tests {
             (Reason::RenewalOff, "renewal_off"),
             (Reason::BadRequest, "bad_request"),
             (Reason::ClientBlocked, "client_blocked"),
+            (Reason::KeychainUnreachable, "keychain_unreachable"),
         ];
         for (reason, slug) in slugs {
             assert_eq!(reason.slug(), slug);

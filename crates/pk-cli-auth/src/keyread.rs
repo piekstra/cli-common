@@ -254,6 +254,10 @@ impl<K: KeyStore> KeyStore for ViaHelper<K> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+
+    fn reach(&self) -> pk_cli_secrets::Reach {
+        self.direct.reach()
+    }
 }
 
 /// Whether `bin`'s vault should ask the helper: the store is the CLI's own

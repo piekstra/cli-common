@@ -61,6 +61,16 @@
 //!   lost key; one damaged entry needs only [`Vault::delete`], and
 //!   [`Vault::list`] names it while listing the others.
 //!
+//! - **A keychain this process cannot reach is not a lost key.** A macOS
+//!   process that outlived its login session finds no keychain item at all,
+//!   the key included ([`pk_cli_secrets::reach`]). The vault asks its store
+//!   ([`KeyStore::reach`]) before it calls a key missing, and before
+//!   [`Vault::delete`] or [`Vault::clear`] remove anything: while the
+//!   keychain is unreachable each fails with exit 5, reason
+//!   `keychain_unreachable`, removes nothing and advises no reset. A lost
+//!   or damaged key is exit 1, reason [`KEY_UNUSABLE`], with
+//!   [`REMEDY_CLEAR`].
+//!
 //! Tests give [`Vault::new`] a [`MemoryKeys`] and a directory of their own;
 //! a CLI's tests give it their `<PREFIX>_KEYCHAIN_SERVICE` override and a
 //! temporary directory, so nothing reads the real keychain or vault.
@@ -77,7 +87,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::{CliError, Reason};
-use pk_cli_secrets::{AskedRead, CredentialStore, QuietRead, Secret};
+use pk_cli_secrets::{AskedRead, CredentialStore, QuietRead, Reach, Secret};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -108,6 +118,13 @@ pub const REMEDY_DELETE_ENTRY: &str =
 /// nothing can read the entries without their key.
 pub const REMEDY_CLEAR: &str =
     "remove every sign-in this CLI keeps and sign in again: none can be read without the vault's key";
+
+/// The reason of a key that is missing from a keychain this process reaches,
+/// or is not a key, while the vault has entries: none can be read until the
+/// vault is cleared ([`REMEDY_CLEAR`]). A CLI matches on it to name its own
+/// commands. A keychain the process cannot reach is never this: it is exit
+/// 5, [`Reason::KeychainUnreachable`].
+pub const KEY_UNUSABLE: Reason = Reason::Provider("vault_key_unusable");
 
 /// How long a first write, or [`Vault::clear`], waits by default for
 /// another process holding the key lock.
@@ -150,6 +167,17 @@ pub trait KeyStore: Send + Sync {
     fn helper(&self) -> Option<crate::keyread::HelperReport> {
         None
     }
+
+    /// Whether this process can reach the store at all
+    /// ([`CredentialStore::reach`]). The vault asks before it calls its key
+    /// missing and before it removes anything. It must read no item. By
+    /// default [`Reach::Unknown`]: the vault then asks the OS keychain
+    /// itself when [`keychain_service`](Self::keychain_service) names one,
+    /// so a wrapper around a [`CredentialStore`] that does not forward this
+    /// still refuses, and treats any other store as reachable.
+    fn reach(&self) -> Reach {
+        Reach::Unknown
+    }
 }
 
 impl KeyStore for CredentialStore {
@@ -176,6 +204,10 @@ impl KeyStore for CredentialStore {
     fn keychain_service(&self) -> Option<&str> {
         Some(self.service())
     }
+
+    fn reach(&self) -> Reach {
+        CredentialStore::reach(self)
+    }
 }
 
 /// A key store in memory, for tests. It counts reads and writes, so a test
@@ -185,6 +217,8 @@ pub struct MemoryKeys {
     items: Mutex<HashMap<String, String>>,
     reads: Mutex<usize>,
     writes: Mutex<usize>,
+    /// Why the store is out of reach, while [`MemoryKeys::cut_off`] holds.
+    cut_off: Mutex<Option<String>>,
 }
 
 impl MemoryKeys {
@@ -206,16 +240,40 @@ impl MemoryKeys {
     pub fn forget(&self) {
         self.items.lock().unwrap().clear();
     }
+
+    /// Put the store out of reach, keeping its items, as a macOS process
+    /// that outlived its login session finds the keychain: until
+    /// [`reconnect`](Self::reconnect), every read, write and delete fails as
+    /// `CredentialStore`'s do then (exit 5, `keychain_unreachable`), and
+    /// [`KeyStore::reach`] says why.
+    pub fn cut_off(&self) {
+        *self.cut_off.lock().unwrap() =
+            Some("the keychain search list does not read: status -50".into());
+    }
+
+    /// Bring a store [`cut_off`](Self::cut_off) back, its items as they were.
+    pub fn reconnect(&self) {
+        *self.cut_off.lock().unwrap() = None;
+    }
+
+    fn reached(&self) -> Result<(), CliError> {
+        match self.reach().failure() {
+            Some(unreachable) => Err(unreachable),
+            None => Ok(()),
+        }
+    }
 }
 
 impl KeyStore for MemoryKeys {
     fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
         *self.reads.lock().unwrap() += 1;
+        self.reached()?;
         Ok(self.items.lock().unwrap().get(account).map(Secret::new))
     }
 
     fn set(&self, account: &str, value: &Secret) -> Result<(), CliError> {
         *self.writes.lock().unwrap() += 1;
+        self.reached()?;
         self.items
             .lock()
             .unwrap()
@@ -224,6 +282,7 @@ impl KeyStore for MemoryKeys {
     }
 
     fn delete(&self, account: &str) -> Result<bool, CliError> {
+        self.reached()?;
         Ok(self.items.lock().unwrap().remove(account).is_some())
     }
 
@@ -232,6 +291,13 @@ impl KeyStore for MemoryKeys {
             Some(item) => QuietRead::Found(item),
             None => QuietRead::Absent,
         })
+    }
+
+    fn reach(&self) -> Reach {
+        match self.cut_off.lock().unwrap().clone() {
+            Some(why) => Reach::Unreachable(why),
+            None => Reach::Reachable,
+        }
     }
 }
 
@@ -262,6 +328,10 @@ impl<K: KeyStore + ?Sized> KeyStore for std::sync::Arc<K> {
 
     fn helper(&self) -> Option<crate::keyread::HelperReport> {
         (**self).helper()
+    }
+
+    fn reach(&self) -> Reach {
+        (**self).reach()
     }
 }
 
@@ -328,6 +398,8 @@ pub enum KeyLoad {
     /// No entries: nothing needs the key, and none was read.
     Empty,
     /// Entries, but the keychain holds no key; a read reports the lost key.
+    /// A keychain this process cannot reach is never this:
+    /// [`Vault::load_key`] fails with exit 5 instead.
     Missing,
     /// The keychain did not answer within the wait (on macOS, a dialog
     /// nobody has answered). The read goes on in the background. Until it
@@ -365,6 +437,8 @@ pub enum QuietLoad {
     /// the key, and the write that makes one would ask to unlock it.
     EmptyLocked,
     /// Entries, but the keychain holds no key; a read reports the lost key.
+    /// A keychain this process cannot reach is never this:
+    /// [`Vault::load_key_quietly`] fails with exit 5 instead.
     Missing,
     /// Reading the key needs a person, and no dialog was raised: `auth key`
     /// run at the screen raises it. A key left by an earlier sign-in counts
@@ -558,11 +632,11 @@ impl Vault {
             {
                 let mut cached = self.key.lock().unwrap();
                 if let Settled::Idle = self.settle(&mut cached)? {
-                    return Ok(if cached.is_some() {
-                        KeyLoad::Loaded
-                    } else {
-                        KeyLoad::Missing
-                    });
+                    if cached.is_some() {
+                        return Ok(KeyLoad::Loaded);
+                    }
+                    self.refuse_unreachable()?;
+                    return Ok(KeyLoad::Missing);
                 }
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -599,7 +673,10 @@ impl Vault {
             }
             QuietRead::Absent if self.entry_files()?.is_empty() => QuietLoad::Empty,
             QuietRead::AbsentLocked if self.entry_files()?.is_empty() => QuietLoad::EmptyLocked,
-            QuietRead::Absent | QuietRead::AbsentLocked => QuietLoad::Missing,
+            QuietRead::Absent | QuietRead::AbsentLocked => {
+                self.refuse_unreachable()?;
+                QuietLoad::Missing
+            }
             QuietRead::NeedsPerson => QuietLoad::NeedsPerson,
             // `Unsupported`, as any answer not known here is taken to be.
             _ => QuietLoad::Unsupported,
@@ -616,7 +693,7 @@ impl Vault {
         key::check_item(&self.keys, KEY_ACCOUNT, args, |found| match found {
             Some(item) => parse_key(item).map(drop),
             None if self.entry_files()?.is_empty() => Ok(()),
-            None => Err(key_lost(&self.dir)),
+            None => Err(self.lost_key()),
         })
     }
 
@@ -695,7 +772,7 @@ impl Vault {
             Err(e) => return Err(io_error("reading", &path, &e)),
         };
         let Some(key) = self.read_side_key()? else {
-            return Err(key_lost(&self.dir));
+            return Err(self.lost_key());
         };
         let stem = file_stem(&path);
         let read = |key: &Key| open(key, &stem, &sealed).filter(|plain| plain.name == name);
@@ -743,9 +820,15 @@ impl Vault {
         }
     }
 
-    /// Delete the entry `name`. `true` when one was there. Needs no key.
+    /// Delete the entry `name`. `true` when one was there. Needs no key, but
+    /// removes nothing while the keychain is unreachable (exit 5): the entry
+    /// is intact, and a process in the current login session reads it.
     pub fn delete(&self, name: &str) -> Result<bool, CliError> {
         let path = self.entry_path(name);
+        if !self.contains(name)? {
+            return Ok(false);
+        }
+        self.refuse_unreachable()?;
         match fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
@@ -768,7 +851,7 @@ impl Vault {
         if entries.is_empty() {
             return Ok(Listing::default());
         }
-        let key = self.read_side_key()?.ok_or_else(|| key_lost(&self.dir))?;
+        let key = self.read_side_key()?.ok_or_else(|| self.lost_key())?;
         let listing = list_with(&key, &entries)?;
         if listing.unreadable.is_empty() {
             return Ok(listing);
@@ -784,7 +867,8 @@ impl Vault {
     /// damaged key, and a CLI's "forget every sign-in". The next write makes
     /// a new key. Takes the key lock, so it does not race a first write; run
     /// it when no other run of the CLI is using the vault. How many entries
-    /// were removed.
+    /// were removed. While the keychain is unreachable it removes nothing
+    /// and fails with exit 5: a key that only looks missing is not lost.
     ///
     /// The directory keeps two files, neither secret, both `0600`. One is
     /// `.key.lock`, empty: removing a lock file another run is waiting on
@@ -794,6 +878,7 @@ impl Vault {
     /// deleted one. A removed id could not tell such a process that its key
     /// is gone if it cached the key before any id existed.
     pub fn clear(&self) -> Result<usize, CliError> {
+        self.refuse_unreachable()?;
         let mut removed = 0;
         // The lock before the cache, the order `put` takes them in.
         let held = if self.dir.exists() {
@@ -986,8 +1071,10 @@ impl Vault {
             return Ok(key);
         }
         if !self.entry_files()?.is_empty() {
-            return Err(key_lost(&self.dir));
+            return Err(self.lost_key());
         }
+        // Not a key made for a keychain that cannot keep it.
+        self.refuse_unreachable()?;
         let mut fresh: Key = Zeroizing::new([0u8; 32]);
         getrandom::fill(fresh.as_mut()).map_err(|e| {
             CliError::Other(format!("drawing the vault's key from the system: {e}"))
@@ -1018,6 +1105,30 @@ impl Vault {
             id,
         });
         Ok(fresh)
+    }
+
+    /// Whether the key store reaches its keychain ([`reach_of`]).
+    fn reach(&self) -> Reach {
+        reach_of(self.keys.as_ref(), pk_cli_secrets::reach::keychain)
+    }
+
+    /// Exit 5 when the store says it cannot be reached
+    /// ([`KeyStore::reach`]), before anything is called missing or removed.
+    fn refuse_unreachable(&self) -> Result<(), CliError> {
+        match self.reach().failure() {
+            Some(unreachable) => Err(unreachable),
+            None => Ok(()),
+        }
+    }
+
+    /// The error of a key the keychain does not hold while there are
+    /// entries: [`KEY_UNUSABLE`], or exit 5 when the keychain cannot be
+    /// reached at all, since then it only looks missing.
+    fn lost_key(&self) -> CliError {
+        match self.reach().failure() {
+            Some(unreachable) => unreachable,
+            None => key_lost(&self.dir),
+        }
     }
 
     /// The vault's key id, `None` before the first key.
@@ -1242,6 +1353,18 @@ fn waiting_for_keychain() -> CliError {
     )
 }
 
+/// What `keys` says of its reach; when it cannot say and it keeps its
+/// items in the OS keychain (a CLI's wrapper around a [`CredentialStore`]
+/// that does not forward [`KeyStore::reach`]), what `keychain` says. A
+/// guard against removing what is stored must not pass for want of an
+/// answer.
+fn reach_of(keys: &dyn KeyStore, keychain: impl FnOnce() -> Reach) -> Reach {
+    match keys.reach() {
+        Reach::Unknown if keys.keychain_service().is_some() => keychain(),
+        known => known,
+    }
+}
+
 fn key_lost(dir: &Path) -> CliError {
     lost(&format!("the vault at {}", dir.display()))
 }
@@ -1250,6 +1373,7 @@ fn lost(vault: &str) -> CliError {
     CliError::Keychain(format!(
         "{vault} has entries but its key ({KEY_ACCOUNT}) is not in the keychain"
     ))
+    .because(KEY_UNUSABLE)
     .with_remedy(REMEDY_CLEAR)
 }
 
@@ -1257,6 +1381,7 @@ fn bad_key() -> CliError {
     CliError::Keychain(format!(
         "the keychain item {KEY_ACCOUNT} is not a vault key"
     ))
+    .because(KEY_UNUSABLE)
     .with_remedy(REMEDY_CLEAR)
 }
 

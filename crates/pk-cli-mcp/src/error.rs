@@ -220,14 +220,25 @@ impl From<CliError> for ToolError {
             // reason may still close on its remedy, so it goes the plain way.
             detailed @ CliError::Detailed(_) => {
                 let remedy_apart = detailed.remedy().is_some();
+                let unreachable =
+                    detailed.reason() == Some(pk_cli_core::Reason::KeychainUnreachable);
                 match detailed.into_base() {
                     CliError::Auth(m) if remedy_apart => Self::auth(m),
+                    plain if unreachable => Self::from(plain).with_fix(KEYCHAIN_UNREACHABLE_FIX),
                     plain => plain.into(),
                 }
             }
         }
     }
 }
+
+/// The fix for a keychain the server's process cannot reach: a server started
+/// in a login session that has since ended. A new sign-in would only remove
+/// what is stored, so the model is told not to ask for one.
+const KEYCHAIN_UNREACHABLE_FIX: &str = "Nothing stored is lost: this server's process cannot \
+     reach the keychain, as happens when it outlived the login session it started in or runs \
+     with another HOME. Ask the user to restart the MCP server from their current session, then \
+     call again. Do not ask them to sign out or sign in again";
 
 /// A plain `CliError::Auth` from a message not yet moved to
 /// [`CliError::with_remedy`]: why a read was refused, without the remedy it closes
@@ -297,6 +308,26 @@ mod tests {
         assert_eq!(tool.message(), "the session lapsed");
         let text = tool.render(&server("svc"));
         assert!(!text.contains("old init"), "{text}");
+    }
+
+    #[test]
+    fn an_unreachable_keychain_asks_for_a_restart_and_never_a_sign_in() {
+        let e = unreachable_keychain();
+        let tool = ToolError::from(e);
+        assert_eq!(tool.kind(), ErrorKind::Upstream);
+        let text = tool.render(&server("svc"));
+        assert!(text.contains("restart the MCP server"), "{text}");
+        assert!(!text.contains("auth login"), "{text}");
+        assert!(!text.contains("Try again in a minute"), "{text}");
+    }
+
+    /// The error `pk_cli_secrets::reach::unreachable` builds, in its shape.
+    /// The error `pk_cli_secrets::reach::unreachable` gives, built here: this
+    /// crate does not depend on pk-cli-secrets.
+    fn unreachable_keychain() -> CliError {
+        CliError::Upstream("this process cannot reach the keychain".into())
+            .because(pk_cli_core::Reason::KeychainUnreachable)
+            .with_remedy("run it again from a terminal opened in the current login session")
     }
 
     #[test]

@@ -48,6 +48,11 @@ pub const DRIVE_STORAGE_FULL: Reason = Reason::Provider("drive_storage_full");
 /// A Drive profile has no OAuth client imported. Exit 2.
 pub const NO_CLIENT: Reason = Reason::Provider("no_client");
 
+/// A sign-in landed on an account that cannot see a folder the CLI is
+/// configured with for that profile (`DriveCli::require_folder`). Exit 3;
+/// nothing was stored.
+pub const FOLDER_NOT_VISIBLE: Reason = Reason::Provider("folder_not_visible");
+
 /// Drive would not list who may open an item. Exit 3.
 pub const PERMISSIONS_HIDDEN: Reason = Reason::Provider("permissions_hidden");
 
