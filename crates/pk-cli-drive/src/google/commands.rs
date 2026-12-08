@@ -620,10 +620,12 @@ impl DriveCli {
             flow = flow.param("login_hint", email);
         }
         let pending = flow.start()?;
-        if let (None, Some(remembered)) = (&args.account, &record.account) {
+        // The account itself is named once, in the sign-in line below.
+        if let (None, Some(_)) = (&args.account, &record.account) {
             eprintln!(
-                "Drive profile `{name}` is {remembered}'s, so only that account's sign-in is kept. \
-                 To sign the profile in to another account: `{} --account <EMAIL>`",
+                "Drive profile `{name}` was signed in before, so only a sign-in to the same \
+                 account (named below) is kept. To sign the profile in to another account: `{} \
+                 --account <EMAIL>`",
                 self.login_command(&name)
             );
         }
