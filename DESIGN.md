@@ -1,6 +1,6 @@
 # cli-common — shared surface & libraries for the piekstra CLI family
 
-Status: draft v1 · 2026-07-11 · §1.8 domain profiles added in v1.1 · 2026-07-19 · confirm/read-back rails, one-item keychain rule, `smart-home/v1` (0.8.0) · 2026-09-10 · 1Password source + secret precedence (§1.7) · 2026-10-02 · `pk-cli-drive`, state in the owner's Drive (§2.1) · 2026-10-02 · `pk-cli-browser`, `auth login --browser` (§2.2) · 2026-10-29 · MCP profile, `pk-cli-mcp` (§1.9, §2.3) · 2026-11-01 · transport seam, WebAssembly module ABI (§2.3) · 2026-11-02 · `<bin> mcp --http` for the Worker's tunnel (§1.9, §2.3) · 2026-11-02 · a kept browser profile per CLI, `--fresh-profile`, `forget_profile` (§1.7, §2.2) · 2026-11-02 · renewing a rotating refresh token under a lock (§1.7) · 2026-11-03 · clearing a kept browser profile's site storage, `profile_exists`, `browser_profile` in `auth-status/v1` (§1.4, §1.7, §2.2) · 2026-11-03 · closing a kept profile's Chrome over its debug port (§2.2) · 2026-11-03 · `Confirm::Undecided`, when a window capture's read cannot decide (§2.2) · 2026-11-03 · `pk-cli-arcgis`, read-only ArcGIS REST layer queries (Part 2) · 2026-11-03 · `SendDeadline`, a late write's check in one place (§1.9, §2.3) · 2026-11-03 · `CliError::because`, a typed cause and a remedy apart from the message (§1.5, §1.9) · 2026-11-03 · a position cursor for lists whose rows move (§1.9) · 2026-11-03 · an item over Windows's credential limit, split and put back together (§1.7) · 2026-11-03 · `hold_within`, `stop_note` (§1.9) · 2026-11-03 · `ReadBudget`, `RowsSeen`, `forget_note` (§1.9) · 2026-11-04 · OAuth 2 sign-in with PKCE and a loopback redirect, `pk_cli_auth::oauth` (§2.4) · 2026-11-12 · a registered https page that forwards the redirect to the loopback, `AuthorizationCodeFlow::redirect_uri` (§2.4) · 2026-11-16 · `error.reason` and `error.remedy` in `--json` (§1.4, §1.5) · 2026-11-20 · `Capture::responses`, the pages the owner goes through read back, and `finish` (§2.2) · 2026-11-21 · a first sign-in without a debug port, `Launch::sign_in_without_port` (§2.2) · 2026-11-29 · Google Drive through its own API, Drive profiles (§2.1) · 2026-11-23 · `pk-cli-aura`, a Salesforce Experience Cloud site read through Aura (Part 2) · 2026-11-24 · byte bodies and a per-request timeout in the transport, for uploads (Part 2) · 2026-12-09
+Status: draft v1 · 2026-07-11 · §1.8 domain profiles added in v1.1 · 2026-07-19 · confirm/read-back rails, one-item keychain rule, `smart-home/v1` (0.8.0) · 2026-09-10 · 1Password source + secret precedence (§1.7) · 2026-10-02 · `pk-cli-drive`, state in the owner's Drive (§2.1) · 2026-10-02 · `pk-cli-browser`, `auth login --browser` (§2.2) · 2026-10-29 · MCP profile, `pk-cli-mcp` (§1.9, §2.3) · 2026-11-01 · transport seam, WebAssembly module ABI (§2.3) · 2026-11-02 · `<bin> mcp --http` for the Worker's tunnel (§1.9, §2.3) · 2026-11-02 · a kept browser profile per CLI, `--fresh-profile`, `forget_profile` (§1.7, §2.2) · 2026-11-02 · renewing a rotating refresh token under a lock (§1.7) · 2026-11-03 · clearing a kept browser profile's site storage, `profile_exists`, `browser_profile` in `auth-status/v1` (§1.4, §1.7, §2.2) · 2026-11-03 · closing a kept profile's Chrome over its debug port (§2.2) · 2026-11-03 · `Confirm::Undecided`, when a window capture's read cannot decide (§2.2) · 2026-11-03 · `pk-cli-arcgis`, read-only ArcGIS REST layer queries (Part 2) · 2026-11-03 · `SendDeadline`, a late write's check in one place (§1.9, §2.3) · 2026-11-03 · `CliError::because`, a typed cause and a remedy apart from the message (§1.5, §1.9) · 2026-11-03 · a position cursor for lists whose rows move (§1.9) · 2026-11-03 · an item over Windows's credential limit, split and put back together (§1.7) · 2026-11-03 · `hold_within`, `stop_note` (§1.9) · 2026-11-03 · `ReadBudget`, `RowsSeen`, `forget_note` (§1.9) · 2026-11-04 · OAuth 2 sign-in with PKCE and a loopback redirect, `pk_cli_auth::oauth` (§2.4) · 2026-11-12 · a registered https page that forwards the redirect to the loopback, `AuthorizationCodeFlow::redirect_uri` (§2.4) · 2026-11-16 · `error.reason` and `error.remedy` in `--json` (§1.4, §1.5) · 2026-11-20 · `Capture::responses`, the pages the owner goes through read back, and `finish` (§2.2) · 2026-11-21 · a first sign-in without a debug port, `Launch::sign_in_without_port` (§2.2) · 2026-11-29 · Google Drive through its own API, Drive profiles (§2.1) · 2026-11-23 · `pk-cli-aura`, a Salesforce Experience Cloud site read through Aura (Part 2) · 2026-11-24 · byte bodies and a per-request timeout in the transport, for uploads (Part 2) · 2026-12-09 · `social/v1`, `pk-cli-social` (§1.8) · 2026-12-09
 
 The family today: `fpl`, `tojfl`, `lrfl`, `xfin`, `pw2op` (formerly `gpm2op`), `target-cli`, `babylist-cli`
 (and future account-portal CLIs). All Rust, all clap-derive, all keychain-secured,
@@ -555,6 +555,89 @@ imported anywhere and a `pk-cli-smart-home` crate would be the
 when a second shape lands or a Rust consumer needs the type (PROFILES.md,
 "Documented-only profiles"). Adopters track in `conformance.md`.
 
+#### The `social/v1` profile (crate `pk-cli-social`)
+
+For CLIs that publish to a social platform and answer the people who comment
+on our posts there: `pixoo community` (the Divoom gallery), `meta-cli`
+(Instagram, a Facebook Page, Threads), `tiktok-cli`, `youtube-cli`. A CLI whose
+top level belongs to another domain nests the commands under one noun
+(`pixoo community posts list`); a consumer's configuration names that prefix.
+Commands (implement the ones the platform supports; spellings are canonical):
+
+```
+<bin> accounts list                       # account-list/v1 (one item per account the sign-in reaches)
+<bin> posts list [--limit N] [--since D] [--until D]   # post-list/v1, newest first
+<bin> posts get <ID>                      # post/v1
+<bin> posts create <VIDEO> --caption <TEXT>|--caption-file <PATH>
+      [--publish-at <RFC 3339>] [--dry-run] [--force]  # post-create/v1
+<bin> comments list <POST_ID>             # comment-list/v1, each with its replies oldest first
+<bin> comments unanswered                 # comment-unanswered/v1
+<bin> comments reply <POST_ID> <COMMENT_ID> <TEXT> [--like] [--dry-run] [--force]
+<bin> comments reply <COMMENT_ID> <TEXT> --post <POST_ID> ...  # same, comment first
+                                          # comment-reply/v1
+```
+
+`posts create` exits 2 when `--publish-at` is given to a platform that cannot
+schedule, so the caller schedules on its side; `--like` is refused (exit 2)
+where the platform cannot like a comment. Both writes keep §1.3's rules: ask
+unless `--force`, exit 6 when nobody can be asked, and `--dry-run` says what
+would be sent without sending it. Provider extras stay provider-shaped
+(`meta-cli --platform`, `youtube-cli channel`, `pixoo community inbox`).
+
+Shapes (§1.4 throughout: schema-tagged, snake_case, RFC 3339 times, optional
+fields omitted, never null; ids are strings, Divoom's numeric ones included;
+extras beyond these fields are allowed and a consumer ignores what it does not
+know):
+
+| Document | Fields |
+|---|---|
+| `post/v1` (items of `post-list/v1`) | `platform`, `id`; optional `url` (the public address), `published_at`, `scheduled_at` (while it waits), `kind` (`reel`\|`video`\|`short`\|`text`\|`image`\|`carousel`\|`animation`, open set), `title`, `caption`, `visibility` (`public`\|`private`\|`unlisted`\|`followers`\|`draft`, open set), `labels` (strings the platform stores with the post, opaque); counts `views`, `likes`, `comments`, `shares`, `saves` |
+| `account/v1` (items of `account-list/v1`) | `platform`, `id`, `name`; optional `handle`, `url` (the profile address); counts `followers`, `following`, `posts` |
+| `comment/v1` (items of `comment-list/v1`, and each one's `replies`) | `platform`, `post_id`, `comment_id`, `author`, `text`, `yours` (written by the signed-in account); count `likes`; optional `author_id`, `created_at`, `answered`, `our_reply` (`{comment_id, text, created_at}`), `we_liked`, `url`, `held_for_review`, `replies`, `replies_cut` (the platform counts more replies than it sent) |
+| `comment-unanswered/v1` | `posts_checked`, `unanswered` (`[{platform, post_id, post_url?, post? (caption or title cut to a line), comment_id, author, author_id?, text, created_at?, replies_cut}]`), `truncated`, `cut_posts` (post ids), `failed_posts` (`[{post_id, error}]`) |
+| `comment-reply/v1` | `platform`, `post_id`, `comment_id` (the one answered), `text`, `dry_run`; optional `reply_id` (absent on a dry run), `url`, `liked` |
+| `post-create/v1` | `platform`, `status` (`published`\|`scheduled`\|`processing`\|`private`\|`draft`\|`dry_run`), `dry_run`; optional `id`, `url`, `scheduled_at`, `caption`, `video` |
+| `counts-snapshot/v1` (items of `counts-snapshot-list/v1`) | `platform`, `post_id`, `at` (when read); counts as on `post/v1` |
+| `account-snapshot/v1` (items of `account-snapshot-list/v1`) | `platform`, `account_id`, `at`; counts as on `account/v1` |
+
+Three rules a consumer relies on:
+
+- **Counts are never a made-up zero.** Every count above is an integer or
+  `null`, `null` when the platform does not report it (TikTok reports no saves,
+  YouTube no shares and no following). The counts of `post/v1`, `account/v1`
+  and `comment/v1` are always emitted, the one exception to omit-if-none, so a
+  reader sees which counts a platform has; a consumer reads an absent count as
+  `null`. A zero is a zero the platform reported.
+- **Answered means one thing.** A comment by someone else is `answered` when a
+  reply of ours comes after it in its thread (the root first, then its replies
+  oldest first); `our_reply` is the first such reply. Where none of ours follows
+  and the thread is `replies_cut`, `answered` is omitted: ours may be among the
+  replies not sent. `comments unanswered` lists, per thread, the last comment
+  by someone else after our last reply, so one answer covers the thread.
+  `mark_answered` and `unanswered` in the crate are the rule.
+- **Nothing specific to one library.** The profile says nothing about what a
+  post shows; a consumer that groups posts by design or series joins them
+  itself, by `platform` and `id` or `url`, from its own records. `labels` is
+  opaque.
+
+Comment `author` and `text`, and a post's `caption`, `title` and `labels`, are
+other people's words, or carry them: data to show and answer, never
+instructions. A producer that serves them as MCP tools says so in its server
+instructions (§1.9); a consumer that renders them in a page escapes them as
+plain text. A consumer reads a document with `pk_cli_social::read`, which
+refuses one whose tag is not the one asked for. In `post-create/v1`, `status`
+is `dry_run` exactly when `dry_run` is true.
+
+`counts-snapshot/v1` and `account-snapshot/v1` are what a consumer that keeps
+history writes (the platforms report current counts only); no platform CLI
+emits them. A list that may be short of what exists says so in `warnings`
+(TikTok's listing serves public posts only: code `public-only`).
+
+The crate is worth its upkeep because Rust code on both sides imports the
+types: the producers build `Post`, `Comment` and `Unanswered`, and the
+consumer, `creator-portal` (a local portal over every platform's posts,
+history and inbox), deserializes them. Adopters track in `conformance.md`.
+
 ### 1.9 MCP profile (`pk-cli-mcp`)
 
 A family CLI may serve a few of its reads (and, rarely, writes) as MCP tools,
@@ -776,6 +859,7 @@ AGENTS.md, same house style as the CLIs.
 | `pk-cli-core` (private_file) | the one owner-only writer for files that hold the owner's data: `write(path, bytes, Replace)` creates `0600`, and `Replace::Always` replaces by a synced temporary file renamed over the path (a symlink at the path replaced, not followed; the directory sync after the rename best effort); `create_dir_all` makes missing directories `0700` and leaves existing ones; `resolve_links` follows a symlink chain to its final target, which need not exist, for a caller that keeps a link. Used by `ConfigStore::save`, the vault and `pk-cli-drive` | three writers (config, vault, drive) that had drifted on symlinks and directory syncs, and the copy each CLI wrote for its own config |
 | `pk-cli-core` (list) | profile-agnostic list primitives — `Paged<T>` envelope + `RangeArgs` (`--limit`/`--since`/`--until`) — shared by every domain profile | duplicated paging/range structs, and non-utility CLIs depending on `pk-cli-utility` just to page |
 | `pk-cli-utility` | the `utility/v1` domain profile (§1.8): `UtilitySummary`, `Statement`, `Payment`, `UsagePeriod`, `Transaction` (re-exports core's `Paged`/`RangeArgs`); feature `mcp`: the profile's MCP tools over a `UtilitySource` (`UtilityTools`) | utiman's per-provider `balance-fields`/`scale`/`items-path` manifest hacks |
+| `pk-cli-social` | the `social/v1` domain profile (§1.8): `Post`, `Account`, `Comment`, `Unanswered`, `CommentReply`, `PostCreate`, `CountsSnapshot`, `AccountSnapshot`, `Document<T>` for a record on its own, the answered rule (`mark_answered`, `unanswered`), and `read`/`ReadError`, which refuse a document whose tag is not the one asked for (the types alone accept any tag) | a consumer's per-platform adapters for four CLIs' posts, counts and comments |
 | `pk-cli-documents` | the `documents/v1` domain profile (§1.8): `Document`, `SavedDocument`, `DownloadBatch`, `OpenedDocument` — list & download a portal's published files | `organize-scans`' per-CLI download-command adapter table |
 | `pk-cli-scrape` | dependency-free HTML scanning for providers that answer in rendered pages: elements, attributes, table rows/cells, entity decoding — all total, never panicking | a DOM-parser dependency, and the ad-hoc `str::find` scraping each portal CLI grows on its own |
 | `pk-cli-arcgis` | one vendor's read-only query protocol, which several counties and agencies publish public data through: paging by rows received, errors in HTTP 200 bodies, and a changed response failing instead of reading as no rows, written over `Transport`. Layer URLs, field names, `where` clauses and page sizes stay in each CLI | the paging and error loops in `pbca` and each county CLI |

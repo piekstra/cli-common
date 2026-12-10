@@ -1,0 +1,52 @@
+{
+  "schema": "post-list/v1",
+  "items": [
+    {
+      "platform": "divoom",
+      "id": "900001",
+      "published_at": "2026-12-09T14:10:00Z",
+      "kind": "animation",
+      "title": "Snowy Harbour",
+      "visibility": "public",
+      "views": 120,
+      "likes": 14,
+      "comments": 2,
+      "shares": null,
+      "saves": null
+    },
+    {
+      "platform": "youtube",
+      "id": "dummyVid001",
+      "url": "https://www.youtube.com/shorts/dummyVid001",
+      "published_at": "2026-12-10T17:00:00Z",
+      "kind": "short",
+      "title": "Snowy Harbour, an 8-bit loop",
+      "caption": "A harbour under snow, drawn for a 64x64 panel. #pixelart",
+      "visibility": "public",
+      "labels": ["pixel art", "winter"],
+      "views": 0,
+      "likes": 0,
+      "comments": 0,
+      "shares": null,
+      "saves": null,
+      "privacy": "public",
+      "duration_seconds": 15
+    },
+    {
+      "platform": "tiktok",
+      "id": "7000000000000000001",
+      "scheduled_at": "2026-12-11T19:00:00Z",
+      "kind": "video",
+      "caption": "Snowy Harbour #pixelart",
+      "views": null,
+      "likes": null,
+      "comments": null,
+      "shares": null,
+      "saves": null
+    }
+  ],
+  "next_cursor": "c2",
+  "warnings": [
+    { "code": "public-only", "message": "the platform lists public posts only" }
+  ]
+}

@@ -39,6 +39,7 @@ per-CLI glue today, and which shapes would delete that glue?"
 | messaging | discord, slck | 2 CLIs share send/read/channels; no cross-CLI consumer; slck pre-spec | watch — bring slck to SPEC v1 first |
 | commerce/registry | bl, tgt | item add/list vs product search — shapes overlap thinly | no — (1) is weak: the shared concept is ~one DTO (product/item) |
 | trading | alpaca (+ private tooling) | one public CLI | no — (1) fails outright |
+| social platforms | pixoo (`community`), meta, tiktok, youtube | (1) pixoo shipped `community posts`/`unanswered`/`reply`; the other three were written to one contract their sessions agreed before shipping, so the profile records that agreement instead of reconciling spellings later. (2) `creator-portal` reads all four for one view of posts, counts and comments waiting for an answer, and would otherwise carry four adapters; pixoo-studio's community watcher reads pixoo's. (3) post, account and comment mean the same on every platform; what differs is which counts a platform reports, which the profile carries as `null` | **`social/v1` — crate `pk-cli-social`** (2026-12-09) |
 
 When a "watch" row later meets the bar, the audit that shows it (who is the
 consumer, which glue exists) belongs in the PR that adds the profile.

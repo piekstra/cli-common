@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.46.0 — 2026-12-09
+
+- **`social/v1` profile, crate `pk-cli-social`** (DESIGN.md §1.8, PROFILES.md, conformance.md).
+  The shapes of the CLIs that publish to a social platform and answer comments on our posts:
+  `pixoo community` (Divoom), `meta-cli` (Instagram, a Facebook Page, Threads), `tiktok-cli`,
+  `youtube-cli`. Commands `accounts list`, `posts list|get|create`, `comments
+  list|unanswered|reply`; documents `post/v1`, `account/v1`, `comment/v1` (and their `-list/v1`
+  envelopes), `comment-unanswered/v1`, `comment-reply/v1`, `post-create/v1`, and the history a
+  consumer keeps, `counts-snapshot/v1` and `account-snapshot/v1`. Built on the contract the
+  meta, TikTok and YouTube CLI sessions agreed before shipping, with optional fields added and
+  nothing renamed. A count the platform does not report is `null`, never 0, and the counts are
+  always emitted (the one exception to omit-if-none); `labels` is opaque, and nothing in the
+  profile is specific to one library. `mark_answered` and `unanswered` are the one rule for
+  "answered": a reply of ours after the comment in its thread, unknown when the thread is cut
+  and none of ours was sent. `Document<T>` emits a record on its own with its tag first.
+  `read` refuses a document whose tag is not the one asked for; `CommentReply::new` and
+  `PostCreate::new(platform, status)` tag what they build, the latter with `dry_run` following
+  from the status. Producers and the consumer (`creator-portal`) import the
+  types, so it ships as a crate.
+
 ## v0.45.0 — 2026-12-09
 
 - `pk-cli-core`: `HttpRequest::bytes`, a byte body, for content that is not text (a piece of a

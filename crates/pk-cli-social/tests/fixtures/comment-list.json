@@ -1,0 +1,55 @@
+{
+  "schema": "comment-list/v1",
+  "items": [
+    {
+      "platform": "divoom",
+      "post_id": "900001",
+      "comment_id": "201",
+      "author": "Commenter A",
+      "author_id": "100000011",
+      "text": "Silent night",
+      "created_at": "2026-12-09T15:00:00Z",
+      "likes": 1,
+      "yours": false,
+      "answered": true,
+      "our_reply": { "comment_id": "202", "text": "Thank you!", "created_at": "2026-12-09T16:00:00Z" },
+      "we_liked": true,
+      "replies": [
+        {
+          "platform": "divoom",
+          "post_id": "900001",
+          "comment_id": "202",
+          "author": "Example Studio",
+          "author_id": "100000001",
+          "text": "Thank you!",
+          "created_at": "2026-12-09T16:00:00Z",
+          "likes": null,
+          "yours": true
+        },
+        {
+          "platform": "divoom",
+          "post_id": "900001",
+          "comment_id": "203",
+          "author": "Commenter B",
+          "author_id": "100000012",
+          "text": "How was it made?",
+          "created_at": "2026-12-09T17:00:00Z",
+          "likes": 0,
+          "yours": false,
+          "answered": false
+        }
+      ]
+    },
+    {
+      "platform": "divoom",
+      "post_id": "900001",
+      "comment_id": "204",
+      "author": "Commenter C",
+      "text": "Fall",
+      "created_at": "2026-12-09T18:00:00Z",
+      "likes": 0,
+      "yours": false,
+      "replies_cut": true
+    }
+  ]
+}
