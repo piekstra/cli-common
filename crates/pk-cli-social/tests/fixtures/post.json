@@ -1,0 +1,14 @@
+{
+  "schema": "post/v1",
+  "platform": "instagram",
+  "id": "17000000000000001",
+  "url": "https://www.instagram.com/reel/DUMMY001/",
+  "published_at": "2026-12-10T18:00:00Z",
+  "kind": "reel",
+  "caption": "Snowy Harbour #pixelart",
+  "views": 40,
+  "likes": 5,
+  "comments": 1,
+  "shares": 0,
+  "saves": 2
+}

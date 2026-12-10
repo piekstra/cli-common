@@ -135,6 +135,17 @@ Consumer: `ghome audit` — the vendor's own room placement checked against
 Google Home's, replacing a hand-kept device→room table. Producers declare
 `smart-home/v1` in `info.profiles` once their spec-v1 PRs land.
 
+| CLI | social/v1 |
+|---|---|
+| pixoo (divoom-64-cli) | planned — `community posts list`/`get`, `comments list`/`unanswered`/`reply`, `accounts list` beside the current `community` commands, which stay |
+| meta-cli | planned — built to the contract; adds `saves`, `following`, `labels`, and `null` for a count the platform does not report |
+| tiktok-cli | planned — built to the contract; adds `accounts list`, a `public-only` warning on `posts list` |
+| youtube-cli | planned — built to the contract; adds `accounts list` beside `channel` |
+
+Consumer: `creator-portal` reads every producer through the crate's types, checks
+`social/v1` in each CLI's `info.profiles`, and marks a platform unavailable,
+keeping the others, when its CLI lacks the profile or a document does not parse.
+
 ## Browser sign-in (DESIGN.md §2.2)
 
 | CLI | `auth login --browser` |

@@ -1,0 +1,7 @@
+{
+  "schema": "counts-snapshot-list/v1",
+  "items": [
+    { "platform": "divoom", "post_id": "900001", "at": "2026-12-09T14:00:00Z", "views": 100, "likes": 12, "comments": 1, "shares": null, "saves": null },
+    { "platform": "divoom", "post_id": "900001", "at": "2026-12-09T15:00:00Z", "views": 120, "likes": 14, "comments": 2, "shares": null, "saves": null }
+  ]
+}

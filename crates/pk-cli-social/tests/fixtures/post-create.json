@@ -1,0 +1,9 @@
+{
+  "schema": "post-create/v1",
+  "platform": "tiktok",
+  "status": "processing",
+  "dry_run": false,
+  "caption": "Snowy Harbour #pixelart",
+  "video": "snowy-harbour-9x16.mp4",
+  "publish_id": "v_pub_dummy_0001"
+}

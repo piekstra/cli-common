@@ -1,0 +1,24 @@
+{
+  "schema": "account-list/v1",
+  "items": [
+    {
+      "platform": "divoom",
+      "id": "100000001",
+      "name": "Example Studio",
+      "followers": 31,
+      "following": 30,
+      "posts": 87
+    },
+    {
+      "platform": "youtube",
+      "id": "UCdummy000000000000000001",
+      "name": "Example Studio",
+      "handle": "@examplestudio",
+      "url": "https://www.youtube.com/@examplestudio",
+      "followers": 0,
+      "following": null,
+      "posts": 1,
+      "views": 0
+    }
+  ]
+}
