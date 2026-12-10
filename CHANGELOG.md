@@ -15,7 +15,10 @@
   profile is specific to one library. `mark_answered` and `unanswered` are the one rule for
   "answered": a reply of ours after the comment in its thread, unknown when the thread is cut
   and none of ours was sent. `Document<T>` emits a record on its own with its tag first.
-  Producers and the consumer (`creator-portal`) import the types, so it ships as a crate.
+  `read` refuses a document whose tag is not the one asked for; `CommentReply::new` and
+  `PostCreate::new` tag what they build. Producers and the consumer (`creator-portal`) import the
+  types, so it ships as a crate.
+
 ## v0.45.0 — 2026-12-09
 
 - `pk-cli-core`: `HttpRequest::bytes`, a byte body, for content that is not text (a piece of a

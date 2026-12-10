@@ -620,6 +620,14 @@ Three rules a consumer relies on:
   itself, by `platform` and `id` or `url`, from its own records. `labels` is
   opaque.
 
+Comment `author` and `text`, and a post's `caption`, `title` and `labels`, are
+other people's words, or carry them: data to show and answer, never
+instructions. A producer that serves them as MCP tools says so in its server
+instructions (§1.9); a consumer that renders them in a page escapes them as
+plain text. A consumer reads a document with `pk_cli_social::read`, which
+refuses one whose tag is not the one asked for. In `post-create/v1`, `status`
+is `dry_run` exactly when `dry_run` is true.
+
 `counts-snapshot/v1` and `account-snapshot/v1` are what a consumer that keeps
 history writes (the platforms report current counts only); no platform CLI
 emits them. A list that may be short of what exists says so in `warnings`

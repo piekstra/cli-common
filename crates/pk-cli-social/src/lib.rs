@@ -9,7 +9,7 @@
 //!
 //! Rules (see DESIGN.md §1.8 for the command spellings):
 //! - Every document carries its schema tag (`post/v1`, `post-list/v1`, …), and
-//!   a consumer refuses a tag it does not know.
+//!   a consumer refuses a tag it does not know: [`read`] checks it.
 //! - Ids are strings, times RFC 3339, optional fields omitted, never null.
 //! - **Counts are the exception**: a post's `views`, `likes`, `comments`,
 //!   `shares`, `saves`, an account's `followers`, `following`, `posts` and a
@@ -25,7 +25,6 @@
 //! A CLI advertises the profile via `info`:
 //! `CliInfo::new(...).with_profiles(&[pk_cli_social::PROFILE])`.
 
-use pk_cli_core::output;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -85,17 +84,6 @@ pub mod status {
     pub const DRY_RUN: &str = "dry_run";
 }
 
-/// Emit any DTO per the output contract: pretty JSON in json mode, the
-/// standard key/value block or table otherwise.
-pub fn emit<T: Serialize>(dto: &T, json_mode: bool) {
-    let v = serde_json::to_value(dto).unwrap_or(Value::Null);
-    if json_mode {
-        output::json(&v);
-    } else {
-        output::render(&v);
-    }
-}
-
 /// A record emitted on its own (`posts get`, `accounts get`): the schema tag
 /// first, then the record's fields. In a list the records carry no tag; the
 /// envelope does.
@@ -113,6 +101,58 @@ impl<T> Document<T> {
             body,
         }
     }
+}
+
+/// Why a document was not read: a tag other than the one expected, or a body
+/// that does not match the profile's shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadError {
+    /// The document carries another tag (`post/v2`, `comment/v1`), or none.
+    Schema {
+        expected: String,
+        found: Option<String>,
+    },
+    /// The tag matched and the body did not.
+    Shape(String),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Schema {
+                expected,
+                found: Some(found),
+            } => {
+                write!(f, "expected {expected}, got {found}")
+            }
+            ReadError::Schema {
+                expected,
+                found: None,
+            } => {
+                write!(
+                    f,
+                    "expected {expected}, got a document without a schema tag"
+                )
+            }
+            ReadError::Shape(e) => write!(f, "does not match the profile: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+/// Read a document only when it carries `schema` (one of [`schema`]'s tags):
+/// the consumer's side of "refuse a tag you do not know". The types alone
+/// accept any tag, since their `schema` is a plain string.
+pub fn read<T: serde::de::DeserializeOwned>(doc: &Value, schema: &str) -> Result<T, ReadError> {
+    let found = doc.get("schema").and_then(Value::as_str);
+    if found != Some(schema) {
+        return Err(ReadError::Schema {
+            expected: schema.to_string(),
+            found: found.map(str::to_string),
+        });
+    }
+    serde_json::from_value(doc.clone()).map_err(|e| ReadError::Shape(e.to_string()))
 }
 
 /// A post's counts, each `None` (emitted as `null`) when the platform does
@@ -254,8 +294,8 @@ pub struct Comment {
     pub created_at: Option<String>,
     #[serde(default)]
     pub likes: Option<u64>,
-    /// Written by the account the CLI is signed in as.
-    #[serde(default)]
+    /// Written by the account the CLI is signed in as. Required: a comment
+    /// that does not say is refused rather than read as someone else's.
     pub yours: bool,
     /// On a comment not ours: whether a reply of ours comes after it in its
     /// thread. Absent when that cannot be told (the platform sent only some
@@ -479,6 +519,30 @@ pub struct CommentReply {
     pub extra: Map<String, Value>,
 }
 
+impl CommentReply {
+    /// The document for a reply to `comment_id` on `post_id`, tagged.
+    pub fn new(
+        platform: &str,
+        post_id: impl Into<String>,
+        comment_id: impl Into<String>,
+        text: impl Into<String>,
+        dry_run: bool,
+    ) -> Self {
+        CommentReply {
+            schema: schema::COMMENT_REPLY.to_string(),
+            platform: platform.to_string(),
+            post_id: post_id.into(),
+            comment_id: comment_id.into(),
+            reply_id: None,
+            text: text.into(),
+            url: None,
+            dry_run,
+            liked: None,
+            extra: Map::new(),
+        }
+    }
+}
+
 /// `posts create` (`post-create/v1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PostCreate {
@@ -490,6 +554,7 @@ pub struct PostCreate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// [`status`]: `published`, `scheduled`, `processing`, `private`, `draft`, `dry_run`.
+    /// `dry_run` exactly when `dry_run` is true.
     pub status: String,
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -501,6 +566,30 @@ pub struct PostCreate {
     pub video: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl PostCreate {
+    /// The document for a post on `platform`, tagged. A dry run's status is
+    /// `dry_run`; [`PostCreate::status`] sets another for a real post.
+    pub fn new(platform: &str, dry_run: bool) -> Self {
+        PostCreate {
+            schema: schema::POST_CREATE.to_string(),
+            platform: platform.to_string(),
+            id: None,
+            url: None,
+            status: if dry_run {
+                status::DRY_RUN
+            } else {
+                status::PROCESSING
+            }
+            .to_string(),
+            dry_run,
+            scheduled_at: None,
+            caption: None,
+            video: None,
+            extra: Map::new(),
+        }
+    }
 }
 
 /// A post's counts at one time (`counts-snapshot/v1`), as a consumer that
@@ -532,6 +621,9 @@ pub struct AccountSnapshot {
 /// `s` on one line, at most `max` characters, ending in `…` when cut.
 pub fn one_line(s: &str, max: usize) -> String {
     let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max == 0 {
+        return String::new();
+    }
     if flat.chars().count() <= max {
         return flat;
     }
@@ -690,5 +782,49 @@ mod tests {
         assert_eq!(w.post.as_deref(), Some("Snow over the harbour #pixelart"));
         assert_eq!(w.post_url, p.url);
         assert_eq!(one_line("abcdef", 4), "abc…");
+        assert_eq!(one_line("abcdef", 0), "");
+        assert_eq!(one_line("abcdef", 1), "…");
+        assert_eq!(one_line("abcd", 4), "abcd");
+        assert_eq!(one_line("  \n ", 3), "");
+        assert_eq!(one_line("über straße", 5), "über…");
+    }
+
+    #[test]
+    fn a_reader_refuses_a_tag_it_did_not_ask_for() {
+        let doc =
+            serde_json::to_value(Document::new(schema::COMMENT, by("Ana", "1", false))).unwrap();
+        let err = read::<Document<Post>>(&doc, schema::POST).unwrap_err();
+        assert_eq!(err.to_string(), "expected post/v1, got comment/v1");
+        assert!(read::<Document<Comment>>(&doc, schema::COMMENT).is_ok());
+        let untagged = json!({"platform": "divoom", "id": "1"});
+        assert!(matches!(
+            read::<Post>(&untagged, schema::POST),
+            Err(ReadError::Schema { found: None, .. })
+        ));
+        let wrong_shape = json!({"schema": "post/v1", "id": "1"});
+        assert!(matches!(
+            read::<Document<Post>>(&wrong_shape, schema::POST),
+            Err(ReadError::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn a_comment_that_does_not_say_whose_it_is_is_refused() {
+        let v = json!({"platform": "youtube", "post_id": "a", "comment_id": "c", "author": "x", "text": "t"});
+        assert!(serde_json::from_value::<Comment>(v).is_err());
+    }
+
+    #[test]
+    fn write_documents_are_tagged_by_their_constructors() {
+        assert_eq!(
+            CommentReply::new("youtube", "a", "c", "Thanks", true).schema,
+            schema::COMMENT_REPLY
+        );
+        let dry = PostCreate::new("tiktok", true);
+        assert_eq!(
+            (dry.schema.as_str(), dry.status.as_str()),
+            (schema::POST_CREATE, status::DRY_RUN)
+        );
+        assert_eq!(PostCreate::new("tiktok", false).status, status::PROCESSING);
     }
 }
