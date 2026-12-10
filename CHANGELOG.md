@@ -16,7 +16,8 @@
   "answered": a reply of ours after the comment in its thread, unknown when the thread is cut
   and none of ours was sent. `Document<T>` emits a record on its own with its tag first.
   `read` refuses a document whose tag is not the one asked for; `CommentReply::new` and
-  `PostCreate::new` tag what they build. Producers and the consumer (`creator-portal`) import the
+  `PostCreate::new(platform, status)` tag what they build, the latter with `dry_run` following
+  from the status. Producers and the consumer (`creator-portal`) import the
   types, so it ships as a crate.
 
 ## v0.45.0 — 2026-12-09

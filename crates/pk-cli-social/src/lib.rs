@@ -84,7 +84,7 @@ pub mod status {
     pub const DRY_RUN: &str = "dry_run";
 }
 
-/// A record emitted on its own (`posts get`, `accounts get`): the schema tag
+/// A record emitted on its own (`posts get`): the schema tag
 /// first, then the record's fields. In a list the records carry no tag; the
 /// envelope does.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -569,21 +569,17 @@ pub struct PostCreate {
 }
 
 impl PostCreate {
-    /// The document for a post on `platform`, tagged. A dry run's status is
-    /// `dry_run`; [`PostCreate::status`] sets another for a real post.
-    pub fn new(platform: &str, dry_run: bool) -> Self {
+    /// The document for a post on `platform` with the `status` the platform
+    /// reported ([`status`]), tagged. `dry_run` follows from it: true exactly
+    /// when the status is `dry_run`, so the two cannot disagree.
+    pub fn new(platform: &str, status: &str) -> Self {
         PostCreate {
             schema: schema::POST_CREATE.to_string(),
             platform: platform.to_string(),
             id: None,
             url: None,
-            status: if dry_run {
-                status::DRY_RUN
-            } else {
-                status::PROCESSING
-            }
-            .to_string(),
-            dry_run,
+            status: status.to_string(),
+            dry_run: status == status::DRY_RUN,
             scheduled_at: None,
             caption: None,
             video: None,
@@ -820,11 +816,12 @@ mod tests {
             CommentReply::new("youtube", "a", "c", "Thanks", true).schema,
             schema::COMMENT_REPLY
         );
-        let dry = PostCreate::new("tiktok", true);
+        let dry = PostCreate::new("tiktok", status::DRY_RUN);
         assert_eq!(
-            (dry.schema.as_str(), dry.status.as_str()),
-            (schema::POST_CREATE, status::DRY_RUN)
+            (dry.schema.as_str(), dry.dry_run),
+            (schema::POST_CREATE, true)
         );
-        assert_eq!(PostCreate::new("tiktok", false).status, status::PROCESSING);
+        let real = PostCreate::new("tiktok", status::SCHEDULED);
+        assert_eq!((real.status.as_str(), real.dry_run), ("scheduled", false));
     }
 }
