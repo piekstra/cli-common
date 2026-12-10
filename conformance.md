@@ -139,7 +139,7 @@ Google Home's, replacing a hand-kept device→room table. Producers declare
 |---|---|
 | pixoo (divoom-64-cli) | planned — `community posts list`/`get`, `comments list`/`unanswered`/`reply`, `accounts list` beside the current `community` commands, which stay |
 | meta-cli | planned — built to the contract; adds `saves`, `following`, `labels`, and `null` for a count the platform does not report |
-| tiktok-cli | planned — built to the contract; adds `accounts list`, a `public-only` warning on `posts list` |
+| tiktok-cli | **adopted** (main 9f9781d, cli-common v0.46.0; no release yet) — builds its documents with `pk-cli-social` (`mark_answered`, `unanswered`, `Unanswered`); `accounts list`, a `public-only` warning on `posts list`, `saves` always `null`; comments through TikTok's Social MCP server; no `--like`, no `--publish-at` (exit 2); its tests read every document through the crate's types |
 | youtube-cli | planned — built to the contract; adds `accounts list` beside `channel` |
 
 Consumer: `creator-portal` reads every producer through the crate's types, checks
