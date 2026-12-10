@@ -69,6 +69,7 @@ impl BlockingTransport {
     }
 
     fn send_blocking(&self, request: HttpRequest) -> Result<HttpResponse, CliError> {
+        request.check_body()?;
         let origin = request.origin().to_string();
         let failed =
             |why: String| CliError::Upstream(format!("the request to {origin} failed: {why}"));

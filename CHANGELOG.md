@@ -6,14 +6,17 @@
   video being uploaded), and `HttpRequest::timeout`, how long one exchange may take in place of the
   transport's own limit (an upload's piece can need more than the family's 60 s). The body is text
   or bytes, never both: `body` and `bytes` each clear the other. `HttpRequest::body_len` gives the
-  length of either, and `Debug` shows it and the timeout. Additive: `HttpRequest` is
+  length of either, and `Debug` shows it and the timeout. `HttpRequest::check_body` refuses a
+  request whose fields were set to carry both (exit 1, reason `transport::UNSENDABLE_BODY`), and
+  every transport calls it before sending. The `Transport` contract now says a body goes as given
+  or not at all, and a request's timeout is applied or knowingly ignored. Additive: `HttpRequest` is
   `#[non_exhaustive]`, so no caller builds it as a literal; a fake `Transport` that reads only
   `body` sees `None` for a byte body.
 - `pk-cli-http`: `BlockingTransport` sends a byte body unchanged and applies a request's timeout.
   A 308 still comes back as a response, as every status does, so Google's resumable-upload answer
   (`308 Resume Incomplete` with a `Range` header) reaches the client.
 - `pk-cli-mcp`: the Worker's `HostTransport` refuses a request with a byte body before anything is
-  fetched (exit 1, naming the origin only): the host's `fetch` takes a text body, which would
+  fetched (exit 1, reason `unsendable_body`, naming the origin only): the host's `fetch` takes a text body, which would
   change the bytes. An upload runs in the binary. A request's timeout is ignored there, since
   `fetch` has no limit of its own to replace.
 

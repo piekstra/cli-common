@@ -19,6 +19,11 @@ use std::time::Duration;
 
 use crate::CliError;
 
+/// Why a transport refused a request's body before sending anything: it
+/// carries both a text and a byte body, or a byte body the platform cannot
+/// send (see [`Transport`]).
+pub const UNSENDABLE_BODY: crate::Reason = crate::Reason::Provider("unsendable_body");
+
 /// One outgoing request, fully described: the transport adds nothing but a
 /// connection. Build it with [`HttpRequest::get`] or [`HttpRequest::new`];
 /// [`HttpRequest::query`] appends percent-encoded parameters to the URL.
@@ -109,6 +114,21 @@ impl HttpRequest {
     pub fn timeout(mut self, limit: Duration) -> Self {
         self.timeout = Some(limit);
         self
+    }
+
+    /// Refuse a request carrying both a text and a byte body: setting the
+    /// fields directly can make one, and no transport may pick between them.
+    /// Exit 1, reason [`UNSENDABLE_BODY`], naming the origin only. Every
+    /// transport calls it before sending.
+    pub fn check_body(&self) -> Result<(), CliError> {
+        if self.body.is_some() && self.bytes.is_some() {
+            return Err(CliError::Other(format!(
+                "the request to {} carries both a text and a byte body; set one",
+                self.origin()
+            ))
+            .because(UNSENDABLE_BODY));
+        }
+        Ok(())
     }
 
     /// The body's length in bytes, text or bytes; 0 with none.
@@ -322,7 +342,16 @@ impl fmt::Debug for HttpResponse {
 ///   [`CliError::Upstream`] naming the origin only (no path, no query): no
 ///   connection, a timeout, or a request the platform refused to send (a
 ///   malformed method or URL). An HTTP error status is a response, for the
-///   client to map.
+///   client to map. The one exception is the body, next.
+/// - **A body goes as given or not at all.** A text body is sent as text
+///   and a byte body byte for byte, never converted. A request carrying both
+///   ([`HttpRequest::check_body`]), or a byte body on a platform that cannot
+///   send one (the Worker's host), is refused before anything leaves, as
+///   [`CliError::Other`] with reason [`UNSENDABLE_BODY`], so a client can
+///   tell "this platform cannot upload" from a failed upload.
+/// - **A request's timeout is applied or knowingly ignored.**
+///   `BlockingTransport` applies [`HttpRequest::timeout`] in place of its
+///   own; the Worker's `fetch` has no limit of its own and ignores it.
 ///
 /// No `Send` bound, as in `pk_cli_mcp::Toolset`: the Worker is
 /// single-threaded and its futures hold JavaScript values, and the native
@@ -813,6 +842,12 @@ mod tests {
         assert_eq!(r.body_len(), 5);
         let r = r.body("again");
         assert_eq!((r.bytes, r.body.as_deref()), (None, Some("again")));
+        let mut both = HttpRequest::new("PUT", "https://x.test/up?upload_id=u1").body("t");
+        assert!(both.check_body().is_ok());
+        both.bytes = Some(vec![1]);
+        let e = both.check_body().unwrap_err();
+        assert_eq!((e.exit_code(), e.reason()), (1, Some(UNSENDABLE_BODY)));
+        assert!(!e.message().contains("upload_id"), "{e}");
         let r = HttpRequest::get("https://x.test").timeout(Duration::from_secs(600));
         assert_eq!(r.timeout, Some(Duration::from_secs(600)));
         assert_eq!(r.body_len(), 0);

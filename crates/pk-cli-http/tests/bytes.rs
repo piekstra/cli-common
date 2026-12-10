@@ -109,3 +109,15 @@ fn a_request_timeout_replaces_the_transports_own() {
     assert_eq!(e.exit_code(), 5, "{e}");
     held.join().unwrap();
 }
+
+#[test]
+fn a_request_with_both_bodies_is_refused_before_it_leaves() {
+    // Nothing listens on the port: a request that left would fail as exit 5.
+    let mut both = HttpRequest::new("PUT", "http://127.0.0.1:9/up").body("text");
+    both.bytes = Some(vec![1, 2, 3]);
+    let e = block_on(BlockingTransport::new().unwrap().send(both)).unwrap_err();
+    assert_eq!(
+        (e.exit_code(), e.reason()),
+        (1, Some(pk_cli_core::transport::UNSENDABLE_BODY))
+    );
+}

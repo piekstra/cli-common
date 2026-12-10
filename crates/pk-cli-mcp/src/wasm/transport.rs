@@ -1,7 +1,9 @@
 //! [`HostTransport`]: the host's `fetch` and WebCrypto behind
 //! `pk_cli_core::transport::{Transport, PlatformSigner}`.
 
-use pk_cli_core::transport::{HttpRequest, HttpResponse, PlatformSigner, Transport};
+use pk_cli_core::transport::{
+    HttpRequest, HttpResponse, PlatformSigner, Transport, UNSENDABLE_BODY,
+};
 use pk_cli_core::CliError;
 use serde_json::json;
 
@@ -19,12 +21,14 @@ impl Transport for HostTransport {
         // The host's `fetch` takes a text body (`body: string | null`).
         // Sending bytes as text would change them, so an upload is refused
         // before anything leaves; it runs in the binary.
+        request.check_body()?;
         if request.bytes.is_some() {
             return Err(CliError::Other(format!(
                 "the request to {} carries a byte body, which the Worker's fetch does not \
                  send; an upload runs in the binary",
                 request.origin()
-            )));
+            ))
+            .because(UNSENDABLE_BODY));
         }
         let wire = json!({
             "method": request.method,
@@ -110,7 +114,7 @@ mod tests {
         let up = HttpRequest::new("PUT", "https://up.example.test/v?upload_id=u1")
             .bytes(vec![0u8, 159, 255]);
         let e = pk_cli_core::block_on(HostTransport.send(up)).unwrap_err();
-        assert_eq!(e.exit_code(), 1);
+        assert_eq!((e.exit_code(), e.reason()), (1, Some(UNSENDABLE_BODY)));
         assert!(e.message().contains("byte body"), "{e}");
         assert!(e.message().contains("https://up.example.test"), "{e}");
         assert!(!e.message().contains("upload_id"), "{e}");
