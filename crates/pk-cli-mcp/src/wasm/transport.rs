@@ -16,6 +16,16 @@ pub struct HostTransport;
 
 impl Transport for HostTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, CliError> {
+        // The host's `fetch` takes a text body (`body: string | null`).
+        // Sending bytes as text would change them, so an upload is refused
+        // before anything leaves; it runs in the binary.
+        if request.bytes.is_some() {
+            return Err(CliError::Other(format!(
+                "the request to {} carries a byte body, which the Worker's fetch does not \
+                 send; an upload runs in the binary",
+                request.origin()
+            )));
+        }
         let wire = json!({
             "method": request.method,
             "url": request.url,
@@ -94,6 +104,18 @@ fn decode_response(data: &[u8]) -> Result<(Vec<(String, String)>, String), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_byte_body_is_refused_before_anything_is_fetched() {
+        let up = HttpRequest::new("PUT", "https://up.example.test/v?upload_id=u1")
+            .bytes(vec![0u8, 159, 255]);
+        let e = pk_cli_core::block_on(HostTransport.send(up)).unwrap_err();
+        assert_eq!(e.exit_code(), 1);
+        assert!(e.message().contains("byte body"), "{e}");
+        assert!(e.message().contains("https://up.example.test"), "{e}");
+        assert!(!e.message().contains("upload_id"), "{e}");
+        assert!(super::super::host::take_started().is_empty());
+    }
 
     #[test]
     fn a_response_round_trips_through_its_framing() {

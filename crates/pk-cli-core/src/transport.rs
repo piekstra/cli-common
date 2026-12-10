@@ -23,6 +23,11 @@ use crate::CliError;
 /// connection. Build it with [`HttpRequest::get`] or [`HttpRequest::new`];
 /// [`HttpRequest::query`] appends percent-encoded parameters to the URL.
 ///
+/// The body is text ([`HttpRequest::body`]) or bytes ([`HttpRequest::bytes`],
+/// a piece of a file being uploaded), never both: setting one clears the
+/// other. The Worker's host carries text only and refuses a request with
+/// bytes, so a client that uploads runs in the binary.
+///
 /// `Debug` shows the method, the URL without its query, the header names and
 /// the body's length: header values and bodies carry tokens and signatures.
 #[derive(Clone, PartialEq, Eq)]
@@ -36,6 +41,13 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     /// The body, for a method that carries one.
     pub body: Option<String>,
+    /// The body as bytes, for content that is not text (a piece of a video).
+    pub bytes: Option<Vec<u8>>,
+    /// How long the whole exchange may take, in place of the transport's
+    /// own limit: an upload's piece can need more than the family's 60 s.
+    /// `BlockingTransport` applies it; the Worker's `fetch` has no limit of
+    /// its own to replace and ignores it.
+    pub timeout: Option<Duration>,
 }
 
 impl HttpRequest {
@@ -45,6 +57,8 @@ impl HttpRequest {
             url: url.into(),
             headers: Vec::new(),
             body: None,
+            bytes: None,
+            timeout: None,
         }
     }
 
@@ -76,9 +90,34 @@ impl HttpRequest {
         self.header("User-Agent", format!("{binary}/{version}"))
     }
 
+    /// A text body. Clears a byte body set before.
     pub fn body(mut self, body: impl Into<String>) -> Self {
         self.body = Some(body.into());
+        self.bytes = None;
         self
+    }
+
+    /// A byte body, sent as given. Clears a text body set before.
+    pub fn bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.bytes = Some(bytes.into());
+        self.body = None;
+        self
+    }
+
+    /// Allow the exchange `limit` in place of the transport's own (see
+    /// [`HttpRequest::timeout`](HttpRequest#structfield.timeout)).
+    pub fn timeout(mut self, limit: Duration) -> Self {
+        self.timeout = Some(limit);
+        self
+    }
+
+    /// The body's length in bytes, text or bytes; 0 with none.
+    pub fn body_len(&self) -> usize {
+        match (&self.body, &self.bytes) {
+            (Some(text), _) => text.len(),
+            (None, Some(bytes)) => bytes.len(),
+            (None, None) => 0,
+        }
     }
 
     /// The value of the first header called `name` (case-insensitive).
@@ -100,7 +139,11 @@ impl fmt::Debug for HttpRequest {
             .field("method", &self.method)
             .field("url", &format!("{origin}{path}"))
             .field("headers", &names(&self.headers))
-            .field("body_len", &self.body.as_ref().map(String::len))
+            .field(
+                "body_len",
+                &(self.body.is_some() || self.bytes.is_some()).then(|| self.body_len()),
+            )
+            .field("timeout", &self.timeout)
             .finish()
     }
 }
@@ -761,6 +804,22 @@ mod tests {
     }
 
     #[test]
+    fn a_body_is_text_or_bytes_never_both() {
+        let r = HttpRequest::new("PUT", "https://x.test/up").body("text");
+        assert_eq!((r.body_len(), r.bytes.is_none()), (4, true));
+        let r = r.bytes(vec![0u8, 159, 146, 150, 255]);
+        assert_eq!(r.body, None);
+        assert_eq!(r.bytes.as_deref(), Some(&[0u8, 159, 146, 150, 255][..]));
+        assert_eq!(r.body_len(), 5);
+        let r = r.body("again");
+        assert_eq!((r.bytes, r.body.as_deref()), (None, Some("again")));
+        let r = HttpRequest::get("https://x.test").timeout(Duration::from_secs(600));
+        assert_eq!(r.timeout, Some(Duration::from_secs(600)));
+        assert_eq!(r.body_len(), 0);
+        assert_eq!(HttpRequest::get("https://x.test").timeout, None);
+    }
+
+    #[test]
     fn the_origin_is_scheme_and_host_without_userinfo_path_or_query() {
         for (url, want, path) in [
             ("https://h.test/v2/a?x=1", "https://h.test", "/v2/a"),
@@ -782,7 +841,10 @@ mod tests {
             .header("Authorization", "Bearer secret-h")
             .body("secret-b");
         let resp = HttpResponse::new(200, "secret-r").header("set-cookie", "secret-c");
-        let shown = format!("{r:?} {resp:?}");
+        let up = HttpRequest::new("PUT", "https://h.test/up?upload_id=secret-i")
+            .bytes(b"secret-bytes".to_vec());
+        let shown = format!("{r:?} {resp:?} {up:?}");
+        assert!(shown.contains("body_len: Some(12)"), "{shown}");
         assert!(!shown.contains("secret"), "{shown}");
         assert!(shown.contains("https://h.test/v2/a"), "{shown}");
         assert!(

@@ -78,8 +78,13 @@ impl BlockingTransport {
         for (name, value) in &request.headers {
             rb = rb.header(name.as_str(), value.as_str());
         }
+        if let Some(limit) = request.timeout {
+            rb = rb.timeout(limit);
+        }
         if let Some(body) = request.body {
             rb = rb.body(body);
+        } else if let Some(bytes) = request.bytes {
+            rb = rb.body(bytes);
         }
         // `without_url`: the path and query can carry ids, as in the Worker.
         let resp = rb.send().map_err(|e| failed(e.without_url().to_string()))?;
