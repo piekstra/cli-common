@@ -138,7 +138,7 @@ Google Home's, replacing a hand-kept device→room table. Producers declare
 | CLI | social/v1 |
 |---|---|
 | pixoo (divoom-64-cli) | planned — `community posts list`/`get`, `comments list`/`unanswered`/`reply`, `accounts list` beside the current `community` commands, which stay |
-| meta-cli | planned — built to the contract; adds `saves`, `following`, `labels`, and `null` for a count the platform does not report |
+| meta-cli | **adopted** (main 86bf97b, cli-common v0.46.0; no release yet, and no Meta account yet, so fixtures only) — builds its documents with `pk-cli-social` (`Post`, `Comment`, `Account`, `Waiting`, `Unanswered`, `CommentReply`, `PostCreate`, `mark_answered`); `unanswered` runs over each thread without the comments we hid (a `hidden` extra); `--publish-at` on Facebook only (exit 2 on Instagram and Threads); `--like` refused on every platform (exit 2); its tests read every document through `pk_cli_social::read` and check it writes back unchanged |
 | tiktok-cli | **adopted** (main 9f9781d, cli-common v0.46.0; no release yet) — builds its documents with `pk-cli-social` (`mark_answered`, `unanswered`, `Unanswered`); `accounts list`, a `public-only` warning on `posts list`, `saves` always `null`; comments through TikTok's Social MCP server; no `--like`, no `--publish-at` (exit 2); its tests read every document through the crate's types |
 | youtube-cli | planned — built to the contract; adds `accounts list` beside `channel` |
 
