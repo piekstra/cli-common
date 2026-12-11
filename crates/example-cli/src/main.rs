@@ -847,8 +847,8 @@ fn config(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliErro
 mod tests {
     use super::*;
 
-    /// The capture `pk-cli-browser` checks before Chrome starts, checked
-    /// offline.
+    /// A config written before the Drive API store can still hold `remote`:
+    /// `state` names it rather than reading `data_root` or reporting no store.
     #[test]
     fn a_leftover_rclone_remote_is_named_rather_than_ignored() {
         let cfg = Config {
@@ -870,6 +870,8 @@ mod tests {
         assert!(msg.starts_with("no state store configured"), "{msg}");
     }
 
+    /// The capture `pk-cli-browser` checks before Chrome starts, checked
+    /// offline.
     #[test]
     fn the_browser_capture_is_well_formed() {
         let capture = browser_session().unwrap();
