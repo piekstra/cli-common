@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **`scripts/dev-sign.sh` prefers an Apple Development identity** when the login keychain has a
+  valid one, falling back to `pk-cli-codesign`; `PK_SIGN_IDENTITY` overrides. A team-signed build's
+  keychain partition entry is `teamid:`, so a new build reads an item it was granted before with
+  no dialog, where a `pk-cli-codesign` build needs one Always Allow per item per build.
+
 ## v0.46.0 — 2026-12-09
 
 - **`social/v1` profile, crate `pk-cli-social`** (DESIGN.md §1.8, PROFILES.md, conformance.md).
