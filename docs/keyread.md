@@ -139,8 +139,10 @@ and one dialog per vault.
   `release_signed_lookup: "failed"` when the lookup failed). On a terminal `self-update`
   asks before putting it in place; `-y` puts it in place without asking; otherwise
   nothing is replaced, since the running build may be a local one of the same version.
-- A local build (`make install`, `cargo build`) is signed by `pk-cli-codesign`. The helper
-  refuses it, so it reads the key directly and meets a dialog, as every build used to.
+- A local build (`make install`, `make dev`) is signed by `scripts/dev-sign.sh`: an Apple
+  Development identity when the keychain has one, else `pk-cli-codesign`. The helper refuses
+  both and the CLI reads the key directly. A `pk-cli-codesign` build meets a dialog, as every
+  build used to; an Apple Development build reads with no dialog once its team was granted.
 
 ## Migration
 
