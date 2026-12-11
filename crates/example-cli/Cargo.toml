@@ -24,7 +24,8 @@ pk-cli-auth = { workspace = true }
 pk-cli-http = { workspace = true }
 pk-cli-utility = { workspace = true }
 pk-cli-documents = { workspace = true }
-pk-cli-drive = { workspace = true }
+# `google`: the `state` noun's Drive folder, through the Drive API.
+pk-cli-drive = { workspace = true, features = ["google"] }
 pk-cli-browser = { workspace = true }
 pk-cli-mcp = { workspace = true, features = ["stdio", "http"] }
 clap = { workspace = true }

@@ -1,6 +1,7 @@
 //! [`Drive`]: a folder in a Google account as a path-addressed store, behind
-//! the same interface as the rclone [`crate::Remote`], so the read cache and
-//! [`crate::Backend`] work over it unchanged.
+//! the crate's remote interface ([`crate::RemoteRead`] and
+//! [`crate::RemoteStore`]), so the read cache and [`crate::Backend`] work
+//! over it unchanged.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -206,9 +207,9 @@ pub enum Listing {
     /// and shortcuts are left out, and paths do not go through shortcuts.
     #[default]
     Bytes,
-    /// Everything in the tree, as rclone's default listing shows it:
-    /// Google's own documents with no size or md5, and each shortcut as its
-    /// target under the shortcut's path (a shortcut to a folder is walked).
+    /// Everything in the tree: Google's own documents with no size or md5,
+    /// and each shortcut as its target under the shortcut's path (a
+    /// shortcut to a folder is walked).
     /// Reads follow shortcuts; a write, move or delete through one is exit 2
     /// with reason `shortcut`. A shortcut whose target is gone stops the
     /// listing (`shortcut_target_missing`), as does one inside the folder it
@@ -330,7 +331,7 @@ impl Drive {
         Drive {
             api,
             spec,
-            temp_prefix: crate::rclone::DEFAULT_TEMP_PREFIX.into(),
+            temp_prefix: crate::remote::DEFAULT_TEMP_PREFIX.into(),
             listing: Listing::default(),
             nodes: Mutex::new(nodes),
             lookups: Flights::new(),
@@ -1001,8 +1002,8 @@ impl Drive {
     /// it, for showing. Every item is listed with its id, even one that
     /// shares its name with another: a path cannot name such an item, so
     /// `list_here`, `list_entries`, the tree copies and the writes refuse it
-    /// (`duplicate_name`), but a listing shows them all, as `rclone lsjson`
-    /// does. What is listed follows [`Listing`]: under `Whole`, Google's
+    /// (`duplicate_name`), but a listing shows them all, each with its own
+    /// id. What is listed follows [`Listing`]: under `Whole`, Google's
     /// documents and shortcuts, each shortcut as its target (one whose
     /// target is gone stops the listing); under `Bytes`, only folders and
     /// files with bytes. A recursive listing walks each folder once, so a
@@ -1320,12 +1321,12 @@ impl Drive {
     }
 
     /// Moves the empty folder at `rel` to Drive's trash, where it is
-    /// recoverable for 30 days (as `rclone rmdir` removes an empty
-    /// directory). `false` when no folder is at `rel`. Refused, with
-    /// nothing trashed: the store's own folder (exit 2), a folder holding
-    /// anything outside the trash (exit 2, reason `not_empty`), and a path
-    /// that is or goes through a shortcut (exit 2, reason `shortcut`), so
-    /// neither a shortcut nor the folder it points at is trashed.
+    /// recoverable for 30 days. `false` when no folder is at `rel`.
+    /// Refused, with nothing trashed: the store's own folder (exit 2), a
+    /// folder holding anything outside the trash (exit 2, reason
+    /// `not_empty`), and a path that is or goes through a shortcut (exit 2,
+    /// reason `shortcut`), so neither a shortcut nor the folder it points at
+    /// is trashed.
     pub fn trash_empty_folder(&self, rel: &str) -> Result<bool, CliError> {
         if Self::segments(rel)?.is_empty() {
             return Err(CliError::Usage(format!(
@@ -1599,7 +1600,7 @@ impl Drive {
         }
     }
 
-    /// The account and its storage (replaces `rclone about`).
+    /// The account and its storage quota.
     pub fn about(&self) -> Result<About, CliError> {
         self.api.about()
     }
@@ -2144,7 +2145,7 @@ impl RemoteStore for Drive {
             )));
         };
         // A file already at `local` stays until the download has passed its
-        // md5 check, as rclone's `copyto` leaves it on a failure.
+        // md5 check, so a failed download leaves it as it was.
         self.download_to(rel, &f, local)
     }
 

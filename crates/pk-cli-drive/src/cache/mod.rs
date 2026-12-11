@@ -1,7 +1,7 @@
-//! A transparent, read-through cache in front of a remote: rclone's
-//! [`Remote`], or the Google Drive backend (`google::Drive`). Only the
-//! remote path is slow — every read goes to the provider's API, through
-//! rclone or directly (seconds, sometimes minutes), and an app may fire
+//! A transparent, read-through cache in front of a remote: the Google
+//! Drive backend (`google::Drive`), or any [`RemoteRead`]. Only the
+//! remote path is slow — every read goes to the provider's API
+//! (seconds, sometimes minutes), and an app may fire
 //! several reads per view — so this layer accelerates *reads* without ever
 //! becoming a second source of truth. A mount is already a local filesystem
 //! and needs no cache.
@@ -25,7 +25,7 @@
 //!   fresh and served as is. An entry past the TTL but within the staleness
 //!   bound (default 24h, `<BIN>_CACHE_MAX_STALE`) is served at once, reported
 //!   on stderr, and refreshed in the background through a [`Revalidator`] —
-//!   so a cold open never blocks on rclone when there is something to show.
+//!   so a cold open never blocks on the remote when there is something to show.
 //!   Past the bound, or with no copy at all, the read fetches synchronously.
 //! - **Writes never derive from an unconfirmed stale read.** Before a write,
 //!   every copy this process served stale is re-read from the remote. If one
@@ -39,7 +39,7 @@
 //!   [`CachedRemote::reads`] counts what the cache answered (how much of it
 //!   past its TTL, how much because the remote failed, the oldest copy's
 //!   age) and what the remote answered.
-//! - **Bounded background work.** The revalidator's rclone calls are killed
+//! - **Bounded background work.** The revalidator's remote calls are cut off
 //!   at [`CachePolicy::revalidate_timeout`] (default 120s), so the child
 //!   outlives the command that spawned it by at most that long; a per-entry
 //!   marker keeps concurrent reads from spawning duplicates.
@@ -61,7 +61,7 @@
 //! | `<BIN>_NO_CACHE` | bypass reads (a `--no-cache` flag sets [`CachePolicy::bypass_reads`] directly) | off |
 //! | `<BIN>_CACHE_TTL` | seconds a copy is fresh; `0` makes every read fetch | 900 |
 //! | `<BIN>_CACHE_MAX_STALE` | seconds a copy may be served stale; `0` turns stale serving off | 86400 |
-//! | `<BIN>_CACHE_REVALIDATE_TIMEOUT` | bound on one background refresh's rclone calls | 120 |
+//! | `<BIN>_CACHE_REVALIDATE_TIMEOUT` | bound on one background refresh's remote calls | 120 |
 //! | `<BIN>_CACHE_NO_REVALIDATE` | serve stale copies without starting a refresh | off |
 
 mod policy;
@@ -89,7 +89,6 @@ use std::time::Duration;
 use pk_cli_core::CliError;
 
 use crate::backend::FileEntry;
-use crate::rclone::Remote;
 use crate::remote::{RemoteRead, RemoteStore};
 use reads::{Served, Tally};
 use store::{claim_marker, CacheDir, MarkerGuard};
@@ -170,8 +169,8 @@ struct StaleRead {
     digest: u64,
 }
 
-/// A read-through cache mirroring the remote's method surface ([`Remote`], or
-/// the Google backend). A CLI builds
+/// A read-through cache mirroring the remote's method surface ([`RemoteRead`]
+/// and [`RemoteStore`], as the Google backend implements them). A CLI builds
 /// one for every remote whose cache dir resolves (with `--no-cache` it only
 /// bypasses reads, see [`CachePolicy::bypass_reads`]), and for a cache-warming
 /// command. Reads work over any [`RemoteRead`] (unit tests use an in-memory one); writes
@@ -183,7 +182,7 @@ struct StaleRead {
 /// later write through the same handle is refused too: the documented
 /// remedy is to rerun the command, which builds a new handle over the
 /// now-current cache.
-pub struct CachedRemote<R: RemoteRead = Remote> {
+pub struct CachedRemote<R: RemoteRead> {
     remote: R,
     cache: CacheDir,
     policy: CachePolicy,
@@ -555,7 +554,7 @@ impl<R: RemoteStore> CachedRemote<R> {
         Ok(())
     }
 
-    /// The rename path's move ([`Remote::move_no_clobber`]). A refusal moved
+    /// The rename path's move ([`RemoteStore::move_no_clobber`]). A refusal moved
     /// nothing, so the cache is touched only on success.
     pub fn move_no_clobber(&self, rel_from: &str, rel_to: &str) -> Result<(), CliError> {
         self.confirm_stale_reads()?;
@@ -564,7 +563,7 @@ impl<R: RemoteStore> CachedRemote<R> {
         Ok(())
     }
 
-    /// Delete one file ([`Remote::delete_file`]). A delete is a write: a
+    /// Delete one file ([`RemoteStore::delete_file`]). A delete is a write: a
     /// `rel` naming no file is refused before any remote call, the copies
     /// served stale are confirmed, and once the remote has answered (deleted,
     /// or no file there) the file's cached copy and every cached listing are
@@ -638,6 +637,7 @@ mod tests {
     use super::policy::{dir_name, is_truthy, parse_secs, slug, var};
     use super::store::safe_join;
     use super::*;
+    use crate::dir_remote::{DirRemote, DirStore};
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -968,7 +968,7 @@ mod tests {
         assert_eq!(
             c.remote.cats.get(),
             1,
-            "a stale serve must not block on rclone"
+            "a stale serve must not block on the remote"
         );
         assert_eq!(c.stale_reads.lock().unwrap().len(), 1);
 
@@ -1237,12 +1237,12 @@ mod tests {
         assert!(!is_truthy(None));
     }
 
-    /// Write-through over a real [`Remote`] (a stub rclone): the write lands
-    /// on the remote, then in the cache, and the next read is local.
-    #[cfg(unix)]
+    /// Write-through over a [`RemoteStore`] (a directory behind the remote
+    /// interface): the write lands on the remote, then in the cache, and the
+    /// next read is local.
     #[test]
     fn a_write_goes_to_the_remote_first_then_the_cache() {
-        let stub = crate::stub::Stub::backed();
+        let stub = DirStore::backed();
         let cache = tempfile::tempdir().unwrap();
         let c = CachedRemote::new(stub.remote(), cache.path().to_path_buf(), POLICY);
         c.write("notes.md", "one").unwrap();
@@ -1276,47 +1276,9 @@ mod tests {
         assert_eq!((c.reads().cache, c.reads().remote), (0, 1));
     }
 
-    /// The backend a CLI holds answers for the cache behind it: a download
-    /// counts as the remote's, and a backend with no cache has no count.
-    #[cfg(unix)]
-    #[test]
-    fn a_backend_says_what_its_cache_answered() {
-        use crate::Backend;
-        let stub = crate::stub::Stub::backed();
-        let cache = tempfile::tempdir().unwrap();
-        let b = Backend::Cached(CachedRemote::new(
-            stub.remote(),
-            cache.path().to_path_buf(),
-            POLICY,
-        ));
-        b.write_file("notes.md", "one").unwrap();
-        assert_eq!(b.reads(), Some(Reads::default()), "a write is no read");
-        b.read_file("notes.md").unwrap();
-        b.local_copy("notes.md").unwrap();
-        b.list_files_recursive("").unwrap();
-        b.list_entries("").unwrap();
-        let reads = b.reads().unwrap();
-        assert_eq!((reads.cache, reads.remote), (2, 2));
-        assert_eq!(b.local_copy("none.pdf").err().unwrap().exit_code(), 4);
-        assert_eq!(b.reads().unwrap(), reads, "a failed download");
-
-        // The check before a folder is made is the write's, whichever
-        // answers it: the remote, or a fresh copy of a file of that name.
-        assert!(b.ensure_dir("inbox").unwrap());
-        assert!(!b.ensure_dir("inbox").unwrap());
-        let calls = stub.calls().len();
-        assert!(!b.ensure_dir("notes.md").unwrap());
-        assert_eq!(stub.calls().len(), calls, "a fresh copy proves existence");
-        assert_eq!(b.reads().unwrap(), reads);
-
-        assert_eq!(Backend::Remote(stub.remote()).reads(), None);
-        assert_eq!(Backend::Mount(cache.path().into()).reads(), None);
-    }
-
-    #[cfg(unix)]
     #[test]
     fn a_failed_remote_write_leaves_the_cache_untouched() {
-        let stub = crate::stub::Stub::new("echo 'quota exceeded' >&2\nexit 1");
+        let stub = DirStore::failing();
         let cache = tempfile::tempdir().unwrap();
         let c = CachedRemote::new(stub.remote(), cache.path().to_path_buf(), POLICY);
         assert_eq!(c.write("notes.md", "one").unwrap_err().exit_code(), 5);
@@ -1327,15 +1289,14 @@ mod tests {
 
     /// A delete is a write: the remote first, then the file's cached copy
     /// and every cached listing go, so neither serves the file again.
-    #[cfg(unix)]
     #[test]
     fn a_delete_drops_the_cached_copy_and_the_listings() {
-        let stub = crate::stub::Stub::backed();
+        let stub = DirStore::backed();
         let cache = tempfile::tempdir().unwrap();
         let c = CachedRemote::new(stub.remote(), cache.path().to_path_buf(), POLICY);
         c.write("inbox/a.json", "one").unwrap();
         c.write("inbox/b.json", "two").unwrap();
-        let names = |c: &CachedRemote| -> Vec<String> {
+        let names = |c: &CachedRemote<DirRemote>| -> Vec<String> {
             c.list_entries("inbox")
                 .unwrap()
                 .into_iter()
@@ -1365,7 +1326,7 @@ mod tests {
         assert!(!c.delete_file("inbox/b.json").unwrap());
         assert_eq!(c.cat("inbox/b.json").unwrap(), None);
 
-        // Naming no file is refused before any rclone call.
+        // Naming no file is refused before any remote call.
         let calls = stub.calls().len();
         assert_eq!(c.delete_file("").unwrap_err().exit_code(), 2);
         assert_eq!(c.delete_file("../x.json").unwrap_err().exit_code(), 2);
@@ -1375,10 +1336,9 @@ mod tests {
     /// The read-modify-write guard end to end: a copy served stale, another
     /// writer changes the remote, and this command's write is refused with
     /// the remote's newer file intact.
-    #[cfg(unix)]
     #[test]
     fn a_write_derived_from_a_stale_copy_that_changed_is_refused() {
-        let stub = crate::stub::Stub::backed();
+        let stub = DirStore::backed();
         let cache = tempfile::tempdir().unwrap();
         let c = CachedRemote::new(stub.remote(), cache.path().to_path_buf(), POLICY);
         c.write("notes.md", "one").unwrap();
@@ -1388,7 +1348,7 @@ mod tests {
         fs::write(stub.file("notes.md"), "one\ntwo").unwrap();
         let err = c.write("notes.md", "one\nthree").unwrap_err();
         assert_eq!(err.exit_code(), 1);
-        assert!(err.to_string().contains("example:State/notes.md"), "{err}");
+        assert!(err.to_string().contains("test:State/notes.md"), "{err}");
         assert_eq!(
             fs::read_to_string(stub.file("notes.md")).unwrap(),
             "one\ntwo"

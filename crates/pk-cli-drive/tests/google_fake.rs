@@ -17,7 +17,7 @@ use pk_cli_drive::google::{
     LogoutArgs, OtherCli, Permission, ProfileStore, ProfilesCommand, Retry, Scope, Sharing,
     StatusArgs, MAX_TRANSFERS,
 };
-use pk_cli_drive::{reason, Backend, CachePolicy, CachedRemote, RemoteRead, RemoteStore};
+use pk_cli_drive::{reason, Backend, CachePolicy, CachedRemote, Reads, RemoteRead, RemoteStore};
 
 const PROFILE: &str = "adult1";
 
@@ -540,6 +540,57 @@ fn the_cache_and_the_backend_work_over_drive() {
         direct.list_files_recursive("").unwrap(),
         vec!["state/x.json"]
     );
+}
+
+/// The backend a CLI holds answers for the cache behind it: a download
+/// counts as Drive's, a failed one counts nothing, and the check before a
+/// folder is made is the write's, whichever answers it (Drive, or a fresh
+/// copy of a file of that name).
+#[test]
+fn a_cached_backend_says_what_its_cache_answered() {
+    let h = Harness::new();
+    h.signed_in();
+    let b = Backend::CachedDrive(CachedRemote::new(
+        h.drive(),
+        h.tmp.path().join("cache"),
+        CachePolicy::default(),
+    ));
+    b.write_file("notes.md", "one").unwrap();
+    assert_eq!(b.reads(), Some(Reads::default()), "a write is no read");
+    b.read_file("notes.md").unwrap();
+    b.local_copy("notes.md").unwrap();
+    b.list_files_recursive("").unwrap();
+    b.list_entries("").unwrap();
+    let reads = b.reads().unwrap();
+    assert_eq!((reads.cache, reads.remote), (2, 2));
+    assert_eq!(b.local_copy("none.pdf").err().unwrap().exit_code(), 4);
+    assert_eq!(b.reads().unwrap(), reads, "a failed download");
+
+    assert!(b.ensure_dir("inbox").unwrap());
+    assert!(!b.ensure_dir("inbox").unwrap());
+    h.fake.clear_requests();
+    assert!(!b.ensure_dir("notes.md").unwrap());
+    assert_eq!(
+        h.fake.requests(),
+        Vec::<String>::new(),
+        "a fresh copy proves existence"
+    );
+    assert_eq!(b.reads().unwrap(), reads);
+    assert_eq!(Backend::Mount(h.tmp.path().into()).reads(), None);
+}
+
+/// A delete answers the same way through `Backend` as on the store: `true`,
+/// then `false` once no file is there, and a `rel` naming no file is
+/// refused with exit 2.
+#[test]
+fn a_delete_goes_through_the_backend() {
+    let h = Harness::new();
+    h.signed_in();
+    let b = Backend::Drive(h.drive());
+    b.write_file("inbox/a.pdf", "1").unwrap();
+    assert!(b.delete_file("inbox/a.pdf").unwrap());
+    assert!(!b.delete_file("inbox/a.pdf").unwrap());
+    assert_eq!(b.delete_file("").unwrap_err().exit_code(), 2);
 }
 
 #[test]
@@ -1415,7 +1466,7 @@ fn rels(entries: Vec<pk_cli_drive::FileEntry>) -> Vec<String> {
 }
 
 #[test]
-fn a_whole_listing_shows_documents_and_follows_shortcuts_as_rclone_does() {
+fn a_whole_listing_shows_documents_and_follows_shortcuts() {
     let h = Harness::new();
     h.signed_in();
     store_with_shortcuts(&h);

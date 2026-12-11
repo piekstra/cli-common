@@ -1,7 +1,6 @@
 //! The store a CLI keeps its state in, behind one interface: a mounted
 //! folder, a remote straight through, or a remote behind the read cache.
-//! The remote is Google Drive's own API (feature `google`), or rclone
-//! (deprecated for Drive).
+//! The remote is Google Drive's own API (feature `google`).
 
 use pk_cli_core::CliError;
 use serde::{Deserialize, Serialize};
@@ -12,7 +11,6 @@ use std::path::{Component, Path, PathBuf};
 use crate::cache::{CachedRemote, Reads};
 #[cfg(feature = "google")]
 use crate::google::Drive;
-use crate::rclone::Remote;
 use crate::remote::{RemoteRead, RemoteStore};
 
 /// Where the store lives. Every method takes a path relative to the store
@@ -26,17 +24,13 @@ pub enum Backend {
     /// use temp dirs). Fast, but a mount can go stale without saying so;
     /// see the crate docs. Never cached.
     Mount(PathBuf),
-    /// rclone straight through, no cache: for a CLI that cannot resolve a
-    /// cache dir, or that has not configured a remote yet.
-    Remote(Remote),
-    /// rclone behind the read cache ([`CachedRemote`]). Reads hit the
-    /// cache; writes go to the remote first, then update the cache. The
-    /// remote stays the single source of truth.
-    Cached(CachedRemote),
-    /// A folder in one Google account, through the Drive API, no cache.
+    /// A folder in one Google account, through the Drive API, no cache: for
+    /// a CLI that cannot resolve a cache dir.
     #[cfg(feature = "google")]
     Drive(Drive),
-    /// The Drive API behind the read cache.
+    /// The Drive API behind the read cache ([`CachedRemote`]). Reads hit
+    /// the cache; writes go to Drive first, then update the cache. Drive
+    /// stays the single source of truth.
     #[cfg(feature = "google")]
     CachedDrive(CachedRemote<Drive>),
 }
@@ -100,12 +94,11 @@ pub struct FileEntry {
     pub rel: String,
     pub size: Option<u64>,
     /// Last-modified time, Unix seconds. `None` when the backend did not
-    /// report one (an rclone too old for `--time-format`).
+    /// report one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified: Option<i64>,
     /// The content's md5, lowercase hex, when the backend reports one in
-    /// the same listing (the Google backend does; a mount and rclone's
-    /// listing do not).
+    /// the same listing (the Google backend does; a mount does not).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md5: Option<String>,
 }
@@ -216,8 +209,6 @@ impl Backend {
     fn store(&self) -> Result<&dyn Store, &Path> {
         match self {
             Backend::Mount(root) => Err(root),
-            Backend::Remote(r) => Ok(r),
-            Backend::Cached(c) => Ok(c),
             #[cfg(feature = "google")]
             Backend::Drive(d) => Ok(d),
             #[cfg(feature = "google")]
@@ -296,8 +287,7 @@ impl Backend {
     /// - Drive, cached or not, sends up to 4 at a time ([`Drive::transfers`]
     ///   lowers it, `1` being one after another) and skips a file whose md5
     ///   already matches. A mount writes one after another and skips a file
-    ///   already holding the same bytes. rclone writes one after another and
-    ///   sends every file.
+    ///   already holding the same bytes.
     /// - The first failure, in the order given, stops the writes and is
     ///   returned. The files written before it stay, and with Drive the few
     ///   already under way finish.
@@ -381,7 +371,7 @@ impl Backend {
 
     /// [`Backend::move_within`] that never replaces an existing destination,
     /// for a destination name the caller computed. A plain move overwrites
-    /// (`rename(2)` and `rclone moveto` both do), so a destination that
+    /// (`rename(2)` and [`RemoteStore::move_to`] both do), so a destination that
     /// appeared after the caller's `exists` check would be destroyed. An
     /// occupied destination exits 2 with both files untouched.
     pub fn move_no_clobber(&self, rel_from: &str, rel_to: &str) -> Result<(), CliError> {
@@ -406,7 +396,7 @@ impl Backend {
     /// component) is refused with exit 2 before anything runs, since the
     /// other methods take `rel` on trust and a wrong one here destroys
     /// something. A folder is never deleted: a mount refuses one with exit 2,
-    /// and rclone, which answers a folder as no file, gives `false`. So on a
+    /// and Drive, which answers a folder as no file, gives `false`. So on a
     /// remote `false` means no file at `rel`, not that nothing is there.
     pub fn delete_file(&self, rel: &str) -> Result<bool, CliError> {
         match self.store() {
@@ -475,10 +465,9 @@ impl Backend {
     /// every answer came from the store itself.
     pub fn reads(&self) -> Option<Reads> {
         match self {
-            Backend::Cached(c) => Some(c.reads()),
             #[cfg(feature = "google")]
             Backend::CachedDrive(c) => Some(c.reads()),
-            Backend::Mount(_) | Backend::Remote(_) => None,
+            Backend::Mount(_) => None,
             #[cfg(feature = "google")]
             Backend::Drive(_) => None,
         }
@@ -716,20 +705,6 @@ mod tests {
         assert!(root.join("kept/a.pdf").exists());
     }
 
-    /// The remote backends answer the same way through `Backend`.
-    #[cfg(unix)]
-    #[test]
-    fn a_remote_delete_goes_through_the_backend() {
-        let stub = crate::stub::Stub::backed();
-        fs::create_dir_all(stub.file("inbox")).unwrap();
-        fs::write(stub.file("inbox/a.pdf"), b"1").unwrap();
-        let b = Backend::Remote(stub.remote());
-        assert!(b.delete_file("inbox/a.pdf").unwrap());
-        assert!(!stub.file("inbox/a.pdf").exists());
-        assert!(!b.delete_file("inbox/a.pdf").unwrap());
-        assert_eq!(b.delete_file("").unwrap_err().exit_code(), 2);
-    }
-
     #[test]
     fn a_mount_writes_many_byte_for_byte_and_skips_what_it_holds() {
         let tmp = tempfile::tempdir().unwrap();
@@ -779,35 +754,34 @@ mod tests {
         assert_eq!(b.write_many(&[]).unwrap(), 0);
     }
 
-    /// rclone takes the trait's default: one file after another, each
-    /// through an owner-only temp file, every file sent.
-    #[cfg(unix)]
+    /// The trait's default `write_many`: one file after another, each
+    /// through an owner-only temp file, every file sent, and the first
+    /// failure stops the rest.
     #[test]
-    fn rclone_writes_many_one_after_another_and_stops_at_a_failure() {
-        let stub = crate::stub::Stub::backed();
-        let b = Backend::Remote(stub.remote());
+    fn the_default_write_many_sends_every_file_and_stops_at_a_failure() {
+        let store = crate::dir_remote::DirStore::backed();
+        let remote = store.remote();
         let binary = [0xff_u8, 0x00, 0xfe];
         let files: [(&str, &[u8]); 2] = [("views/a.bin", &binary), ("views/p/b.json", b"{}")];
-        assert_eq!(b.write_many(&files).unwrap(), 2);
-        assert_eq!(fs::read(stub.file("views/a.bin")).unwrap(), binary);
-        assert_eq!(fs::read(stub.file("views/p/b.json")).unwrap(), b"{}");
-        assert_eq!(b.write_many(&files).unwrap(), 2, "rclone sends every file");
-        let uploads = stub
-            .calls()
-            .iter()
-            .filter(|c| c.starts_with("copyto "))
-            .count();
-        assert_eq!(uploads, 4);
+        assert_eq!(RemoteStore::write_many(&remote, &files).unwrap(), 2);
+        assert_eq!(fs::read(store.file("views/a.bin")).unwrap(), binary);
+        assert_eq!(fs::read(store.file("views/p/b.json")).unwrap(), b"{}");
+        assert_eq!(
+            RemoteStore::write_many(&remote, &files).unwrap(),
+            2,
+            "the default sends every file"
+        );
+        let uploads =
+            |calls: Vec<String>| calls.iter().filter(|c| c.starts_with("copy_in ")).count();
+        assert_eq!(uploads(store.calls()), 4);
 
-        let failing = crate::stub::Stub::new("exit 1");
-        let b = Backend::Remote(failing.remote());
-        assert!(b.write_many(&files).is_err());
-        let tried = failing
-            .calls()
-            .iter()
-            .filter(|c| c.starts_with("copyto "))
-            .count();
-        assert_eq!(tried, 1, "the first failure stops the rest");
+        let failing = crate::dir_remote::DirStore::failing();
+        assert!(RemoteStore::write_many(&failing.remote(), &files).is_err());
+        assert_eq!(
+            uploads(failing.calls()),
+            1,
+            "the first failure stops the rest"
+        );
     }
 
     #[test]

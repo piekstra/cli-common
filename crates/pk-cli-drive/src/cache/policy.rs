@@ -13,10 +13,10 @@ use std::time::Duration;
 /// minutes keeps a working session fast.
 pub const DEFAULT_TTL_SECS: u64 = 900;
 /// Default staleness bound: the oldest copy served immediately (with a stderr
-/// note and a background refresh) instead of blocking on rclone. A day covers
+/// note and a background refresh) instead of blocking on the remote. A day covers
 /// an overnight idle; anything older is fetched synchronously.
 pub const DEFAULT_MAX_STALE_SECS: u64 = 24 * 60 * 60;
-/// Default bound on one background revalidation's rclone calls.
+/// Default bound on one background revalidation's remote calls.
 pub const DEFAULT_REVALIDATE_TIMEOUT_SECS: u64 = 120;
 
 /// The environment-variable prefix for `bin`: uppercased, `-` → `_`
@@ -63,8 +63,8 @@ pub(crate) fn is_truthy(value: Option<&str>) -> bool {
 
 /// The cache directory for `bin`'s cache over a remote spec, or `None` when
 /// no home/cache base can be resolved (caching then simply stays off —
-/// fail-open). Keyed on the spec trimmed like [`crate::Remote::new`] trims
-/// it, so `remote:State` and `remote:State/` (one remote) share a dir.
+/// fail-open). Keyed on the spec with any trailing `/` trimmed, so
+/// `gdrive:p/id` and `gdrive:p/id/` (one folder) share a dir.
 pub fn cache_dir_for(bin: &str, spec: &str) -> Option<PathBuf> {
     Some(cache_base(bin)?.join(dir_name(spec.trim_end_matches('/'))))
 }
@@ -121,7 +121,7 @@ pub struct CachePolicy {
     pub ttl: Duration,
     /// Copies past the TTL but younger than this are served stale.
     pub max_stale: Duration,
-    /// The bound on one background refresh's rclone calls. A refresh's
+    /// The bound on one background refresh's remote calls. A refresh's
     /// in-flight marker older than this plus 30s belongs to a refresh that
     /// died, and is taken over.
     pub revalidate_timeout: Duration,

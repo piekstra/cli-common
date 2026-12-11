@@ -1,6 +1,6 @@
-//! What a remote store offers, whichever service holds it: rclone
-//! ([`crate::Remote`]) or the Google Drive API (`google::Drive`, feature
-//! `google`). The read cache ([`crate::CachedRemote`]) works over either.
+//! What a remote store offers: the interface the Google Drive API store
+//! (`google::Drive`, feature `google`) implements, and the read cache
+//! ([`crate::CachedRemote`]) works over.
 
 use std::path::Path;
 use std::time::Duration;
@@ -9,9 +9,12 @@ use pk_cli_core::CliError;
 
 use crate::backend::FileEntry;
 
+/// The temp-name prefix a remote uses unless told otherwise (`google::Drive::temp_prefix`).
+pub const DEFAULT_TEMP_PREFIX: &str = "pk-drive";
+
 /// The reads the cache needs from its source of truth. A trait so the
 /// cache's serve/revalidate decisions are testable against an in-memory
-/// remote that counts its calls, without spawning rclone.
+/// remote that counts its calls, without a network.
 pub trait RemoteRead {
     /// Where `rel` lives on the remote, for messages only.
     fn target(&self, rel: &str) -> String;
@@ -23,8 +26,8 @@ pub trait RemoteRead {
 /// writes call. Every method takes a path relative to the store root
 /// (`rel`, forward slashes) and means the same on every remote.
 ///
-/// Sealed: the remotes are this crate's ([`crate::Remote`], `google::Drive`),
-/// so a method can be added without breaking an implementor elsewhere.
+/// Sealed: the remotes are this crate's (`google::Drive`), so a method can
+/// be added without breaking an implementor elsewhere.
 pub trait RemoteStore: RemoteRead + sealed::Sealed {
     /// Write a small UTF-8 file, replacing one already there.
     fn write(&self, rel: &str, content: &str) -> Result<(), CliError>;

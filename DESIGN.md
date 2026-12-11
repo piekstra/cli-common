@@ -864,7 +864,7 @@ AGENTS.md, same house style as the CLIs.
 | `pk-cli-scrape` | dependency-free HTML scanning for providers that answer in rendered pages: elements, attributes, table rows/cells, entity decoding — all total, never panicking | a DOM-parser dependency, and the ad-hoc `str::find` scraping each portal CLI grows on its own |
 | `pk-cli-arcgis` | one vendor's read-only query protocol, which several counties and agencies publish public data through: paging by rows received, errors in HTTP 200 bodies, and a changed response failing instead of reading as no rows, written over `Transport`. Layer URLs, field names, `where` clauses and page sizes stay in each CLI | the paging and error loops in `pbca` and each county CLI |
 | `pk-cli-aura` | Salesforce's Aura protocol, which every Experience Cloud site (a customer or member portal on Salesforce) fetches its data with: the request form, the app context from the signed-in home page, the answer's failures (an unknown method answers 200 with no result; a call without a live session runs as the guest user; a stale framework id still answers), rotated cookies, and edge answers, over `Transport`. Which Apex classes and methods a site serves, and which a CLI may call, stay in each CLI. A redeployed site's retry posts only the actions without a result, so none runs twice. A CLI stores the cookies `Client::refreshed` hands back after every call, failed ones too, under its `RefreshLock` (§1.7) | the Aura client a portal CLI carried on its own |
-| `pk-cli-drive` | state in the owner's Drive (§2.1): one `Backend` over a mounted folder, the Google Drive API (feature `google`) or an rclone remote, the stale-while-revalidate read cache in front of the remote (`CachedRemote`), its bounded background refresh, and owner-only file output (`private_file`, re-exported from `pk-cli-core`) | tax-cli's `drive.rs` + `cache.rs` + `private_file.rs`, and the copy every other CLI that keeps state in Drive would write |
+| `pk-cli-drive` | state in the owner's Drive (§2.1): one `Backend` over a mounted folder or the Google Drive API (feature `google`), the stale-while-revalidate read cache in front of the remote (`CachedRemote`), its bounded background refresh, and owner-only file output (`private_file`, re-exported from `pk-cli-core`) | tax-cli's `drive.rs` + `cache.rs` + `private_file.rs`, and the copy every other CLI that keeps state in Drive would write |
 | `pk-cli-browser` | browser sign-in (§2.2): a Chrome the owner signs in through, in an owner-only profile each CLI keeps so the provider remembers the device (`Launch`; `fresh_profile` for a scratch profile removed on drop; `clear_site_storage` for a provider that keeps tokens in site storage; `forget_profile` for `auth logout`; `profile_exists` for `auth status`; a `Browser` guard that stops Chrome on drop), and the web session read back over the DevTools protocol (`Capture`: exact hosts, an in-page expression, `HttpOnly`-capable cookies, a domain's whole jar, the CLI's `confirm` check, a watched request, a request log or the responses its pages loaded, the user agent) as `Secret`s, the tab closed the moment it is read; the `--browser` flag (`BrowserArgs`) | the browser-login module `sfi`, `wfr` and `carta` each embed, and the DevTools-console paste `m1f`, `rhd` and `nlnt` ask of the owner |
 | `pk-cli-mcp` | the MCP profile (§1.9, §2.3): tool definitions with schemars schemas and explicit annotations (`ToolDef`), structured-plus-text results (`ToolOutput`, `CallToolResult`), the `Toolset` trait (async, no `Send` bound), list shaping (`ListArgs`, `PageRequest`, `PositionRequest`, `ResumeRequest`, `Page`: limits, filter-bound cursors by count or by position, `response_format`, the size budget), exit codes as actionable tool errors (`ToolError`), the standard server instructions, a late write's check (`SendDeadline`, §1.9), a long read's budget and an offset walk's rows (`ReadBudget`, `RowsSeen`, §1.9); a core that builds for WebAssembly, a `stdio` feature (`<bin> mcp` on rmcp), a `wasm` feature (the toolset as a self-contained WebAssembly module on a raw ABI, `HostTransport`, and the reference JavaScript host `js/pk-host.ts`) and a `test-util` conformance check | per-CLI MCP wrappers, the `cli-mcp` server's one generic passthrough tool per CLI, and per-CLI `wasm-bindgen` glue |
 
@@ -890,18 +890,18 @@ Drive-for-desktop mount or any folder. It is fast but can go stale without
 saying so (a plain directory left where a mount used to be accepts writes and
 syncs nothing; a lazily-materialized mount answers "no such file" for folders
 the remote has), so a CLI certifies a mount before trusting it.
-`Remote` is rclone (`cat`/`copyto`/`moveto`/`deletefile`/`lsf`/`mkdir`) against a spec
-`<remote>:<folder>`: slower, but it talks to the provider's API and is immune
-to mount health. When both are configured, the remote is used for every
-state operation. rclone's exit codes 3 and 4 read as "missing" (a missing file
-is `None`, a missing folder lists empty); every other failure is exit 5,
-never an empty result. A move to a computed name uses `move_no_clobber`,
-which refuses an occupied destination with exit 2 and both files untouched.
-`delete_file` removes one file and answers whether one was there (`false`:
-none). It refuses a `rel` that names no file under the root (empty,
-absolute, a trailing `/`, `.` or `..`) with exit 2 before anything runs, and
-never removes a folder: a mount refuses one with exit 2, and rclone, which
-answers a folder as no file, gives `false`.
+`Backend::Drive` and `Backend::CachedDrive` (feature `google`, below) reach a
+folder through the Google Drive API, `gdrive:<profile>/<folder id>`: slower,
+but authoritative and immune to mount health. When both are configured, the
+Drive folder is used for every state operation. A missing file is `None` and
+a missing folder lists empty; every other failure is exit 5, never an empty
+result. A move to a computed name uses `move_no_clobber`, which refuses an
+occupied destination with exit 2 and both files untouched. `delete_file`
+removes one file and answers whether one was there (`false`: none). It
+refuses a `rel` that names no file under the root (empty, absolute, a
+trailing `/`, `.` or `..`) with exit 2 before anything runs, and never
+removes a folder: a mount refuses one with exit 2, and Drive, which answers
+a folder as no file, gives `false`.
 
 **The read cache** (`CachedRemote`, the default in front of a remote) is a
 per-machine accelerator, never a second source of truth:
@@ -914,7 +914,7 @@ per-machine accelerator, never a second source of truth:
 | A write never derives from an unconfirmed stale copy | before a write, every copy the command was served stale is re-read; if one changed, the write is refused, nothing written, the cache now current |
 | Fail-open | a cache miss or disk error falls through to the remote; an unreachable remote with a cached copy serves the copy with a stderr warning |
 | Answers say where they came from | `CachedRemote::reads` (and `Backend::reads`) counts what one handle's reads were answered from: the cache, of that how many past the TTL and how many because the remote failed, and the remote; with the age of the oldest copy served |
-| Bounded background work | the refresh is a detached child (`<bin> <command> --revalidate-file=<rel> --remote-spec=<spec>`, null stdio, own process group) whose rclone calls are killed at the revalidate timeout (120 s); a per-entry marker stops duplicates |
+| Bounded background work | the refresh is a detached child (`<bin> <command> --revalidate-file=<rel> --remote-spec=<spec>`, null stdio, own process group) whose remote calls fail once the revalidate timeout (120 s) is spent; a per-entry marker stops duplicates |
 
 Location `$XDG_CACHE_HOME/<bin>/<slug>-<hash>/` (else `~/.cache/<bin>/…`),
 directory `0700`, files `0600`. The knobs are one `CachePolicy`, resolved
@@ -930,9 +930,9 @@ A CLI that uses the cache:
 
 - accepts the hidden revalidate arguments on one command
   (`cache::REVALIDATE_FILE_ARG`, `REVALIDATE_LISTING_ARG`, `REMOTE_SPEC_ARG`)
-  and calls `cache::run_revalidation` with a `Remote`, cache dir and policy
-  built by the same code that built the parent's, so the child runs the same
-  rclone under the same bound;
+  and calls `cache::run_revalidation` with a remote, cache dir and policy
+  built by the same code that built the parent's, so the child reads the
+  same Drive folder under the same bound;
 - builds one `CachedRemote` per command (a refused write keeps refusing
   through the same handle; the remedy is a rerun);
 - documents the stale-write refusal as an exit-1 case: the remote answered,
@@ -947,12 +947,11 @@ so adopting it raises the CLI's own minimum. `example-cli state
 get|put|list|sync` is the worked example.
 
 **Google Drive through its own API** (feature `google`). `google::Drive` is
-a store in one Google account's Drive, behind the same `RemoteRead` +
-`RemoteStore` interface as rclone's `Remote`, so `CachedRemote<Drive>` and
-`Backend::Drive`/`Backend::CachedDrive` need nothing new from the CLI. For
-Google Drive it replaces rclone, which is deprecated there (its shared
-sign-in client is being retired, and `rclone.conf` holds tokens in plain
-text). The rules:
+a store in one Google account's Drive, behind the crate's `RemoteRead` +
+`RemoteStore` interface, so `CachedRemote<Drive>` and
+`Backend::Drive`/`Backend::CachedDrive` need nothing new from the CLI. It is
+the crate's only remote: each CLI signs in with its own OAuth client, and
+the tokens are vault entries, never a plain-text config. The rules:
 
 | Rule | |
 |---|---|
