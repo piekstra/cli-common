@@ -35,7 +35,7 @@ pub trait Revalidator: Send + Sync {
 /// caller's pipes (an app reading a command's output to EOF would wait on
 /// it), and it sits in its own process group, so the terminal's Ctrl-C to
 /// the command does not cut a refresh short. The child bounds its own
-/// rclone calls ([`run_revalidation`]), which bounds its lifetime.
+/// remote calls ([`run_revalidation`]), which bounds its lifetime.
 pub struct SpawnRevalidator {
     exe: PathBuf,
     command: Vec<String>,
@@ -111,12 +111,12 @@ pub fn background_revalidator(
 }
 
 /// The child side of a [`SpawnRevalidator`]: refresh one entry of the cache
-/// in `dir`, with every rclone call bounded by the policy's
+/// in `dir`, with every remote call bounded by the policy's
 /// `revalidate_timeout`, and release the in-flight marker the spawner claimed
 /// however the refresh ends.
 ///
 /// Build `remote`, `dir` and `policy` exactly as the spawning command built
-/// its cache (the same `Remote::program` or Drive profile, the same
+/// its cache (the same Drive profile and folder, the same
 /// `cache_dir_for(bin, spec)` with the spec from [`REMOTE_SPEC_ARG`], the
 /// same policy source), so the child reads the same remote into the same
 /// entry under the same bound.

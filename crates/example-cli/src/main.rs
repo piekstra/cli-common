@@ -11,9 +11,10 @@
 //! install: the one command sure to read the keychain, saying whether macOS
 //! asked. `--version` and `info` say which commit the binary was built from
 //! (`version!`, `build_info!`). The `state` noun keeps small files in the
-//! owner's Drive (`pk-cli-drive`): a mounted folder (`data_root`) or an
-//! rclone remote (`remote`) behind the stale-while-revalidate read cache,
-//! with `state sync` as the background refresh's child. `auth login
+//! owner's Drive (`pk-cli-drive`): a mounted folder (`data_root`) or a
+//! Drive folder through the Drive API (`drive`, signed in with `drive
+//! login`) behind the stale-while-revalidate read cache, with `state sync`
+//! as the background refresh's child. `auth login
 //! --browser` is the browser sign-in (`pk-cli-browser`) a bot-protected
 //! portal offers: a Chrome window the owner signs in through, in a profile
 //! the CLI keeps so the portal remembers the device (`--fresh-profile` for
@@ -34,7 +35,8 @@ use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::{confirm, output, resolve, CliError, CommonArgs};
 use pk_cli_documents::Document;
-use pk_cli_drive::{cache, Backend, CachedRemote, Kind, Remote};
+use pk_cli_drive::google::{Drive, DriveArgs, DriveCli, DriveSpec, Scope};
+use pk_cli_drive::{cache, Backend, CachedRemote, Kind};
 use pk_cli_secrets::{
     CredentialStore, OnePassword, OpArgs, OpRef, SecretResolver, SecretSpec, SourceOrder,
 };
@@ -46,7 +48,9 @@ mod mcp;
 
 const BIN: &str = "example-cli";
 const REPO: &str = "piekstra/cli-common";
-const CONFIG_KEYS: &str = "username, account, op_ref, secret_sources, data_root, remote";
+const CONFIG_KEYS: &str = "username, account, op_ref, secret_sources, data_root, drive";
+/// How this CLI mounts the Drive sign-in commands, for their remedies.
+const DRIVE_COMMAND: &str = "example-cli drive";
 
 /// Example member of the piekstra CLI family (conforms to piekstra-cli/1).
 #[derive(Parser, Debug)]
@@ -87,8 +91,10 @@ enum Command {
     /// Devices — a plain (non-profile) noun: list, resolve a reference, mutate.
     #[command(subcommand)]
     Devices(DevicesCmd),
-    /// Small state files in the owner's Drive (mount or rclone remote).
+    /// Small state files in the owner's Drive (mount or Drive folder).
     State(StateArgs),
+    /// Drive sign-ins for `state`: one Google account per profile.
+    Drive(DriveArgs),
     /// Serve this CLI's tools to Claude and other MCP clients over stdio.
     Mcp(pk_cli_mcp::McpArgs),
     /// Update to the latest release from GitHub.
@@ -186,7 +192,7 @@ enum DevicesCmd {
 
 #[derive(clap::Args, Debug)]
 struct StateArgs {
-    /// Read straight from the remote, bypassing the read cache (writes
+    /// Read straight from Drive, bypassing the read cache (writes
     /// still update it). Same as `EXAMPLE_CLI_NO_CACHE=1`.
     #[arg(long, global = true)]
     no_cache: bool,
@@ -215,7 +221,7 @@ enum StateCmd {
 /// only the cache runs them.
 #[derive(clap::Args, Debug)]
 struct StateSyncArgs {
-    /// Wipe the read cache for the configured remote.
+    /// Wipe the read cache for the configured Drive folder.
     #[arg(long)]
     clear: bool,
     #[arg(long, hide = true, value_name = "REL", conflicts_with_all = ["clear", "revalidate_listing"])]
@@ -283,16 +289,26 @@ struct Config {
     /// A local folder for `state` — a Drive-for-desktop mount, or any dir.
     #[serde(skip_serializing_if = "Option::is_none")]
     data_root: Option<String>,
-    /// An rclone spec for `state` (`<remote>:<folder>`); preferred over
-    /// `data_root` when both are set.
+    /// A Drive folder for `state` (`gdrive:<profile>/<folder id>`), signed
+    /// in with `drive login --profile <profile>`; preferred over `data_root`
+    /// when both are set.
     #[serde(skip_serializing_if = "Option::is_none")]
-    remote: Option<String>,
+    drive: Option<String>,
 }
 
-/// The rclone remote for `spec` — one constructor, so the background
-/// refresh's child runs exactly what its parent ran.
-fn state_remote(spec: &str) -> Remote {
-    Remote::new(spec).temp_prefix(BIN)
+/// The Drive sign-ins: this CLI's own OAuth client and tokens in its vault,
+/// `drive.file` unless a login asks for more.
+fn drive_cli() -> Result<DriveCli, CliError> {
+    Ok(
+        DriveCli::new(BIN, env!("CARGO_PKG_VERSION"), DRIVE_COMMAND)?
+            .default_scopes(&[Scope::File]),
+    )
+}
+
+/// The Drive folder at `spec` — one constructor, so the background
+/// refresh's child reads exactly what its parent read.
+fn state_remote(spec: &str) -> Result<Drive, CliError> {
+    drive_cli()?.drive(&DriveSpec::parse(spec)?)
 }
 
 /// The cache policy: `EXAMPLE_CLI_CACHE_*` from the environment, plus the
@@ -303,25 +319,26 @@ fn state_cache_policy(no_cache: bool) -> cache::CachePolicy {
     policy
 }
 
-/// The store `state` works on: the rclone remote behind the read cache when
+/// The store `state` works on: the Drive folder behind the read cache when
 /// one is configured, else the mount.
 fn state_backend(cfg: &Config, no_cache: bool) -> Result<Backend, CliError> {
-    if let Some(spec) = &cfg.remote {
+    if let Some(spec) = &cfg.drive {
         let Some(dir) = cache::cache_dir_for(BIN, spec) else {
-            return Ok(Backend::Remote(state_remote(spec)));
+            return Ok(Backend::Drive(state_remote(spec)?));
         };
         let policy = state_cache_policy(no_cache);
-        let mut cached = CachedRemote::new(state_remote(spec), dir, policy);
+        let mut cached = CachedRemote::new(state_remote(spec)?, dir, policy);
         if let Some(r) = cache::background_revalidator(&policy, &["state", "sync"], spec) {
             cached = cached.with_revalidator(r);
         }
-        return Ok(Backend::Cached(cached));
+        return Ok(Backend::CachedDrive(cached));
     }
     match &cfg.data_root {
         Some(root) => Ok(Backend::Mount(root.into())),
         None => Err(CliError::Usage(format!(
-            "no state store configured — `{BIN} config set data_root <dir>` or \
-             `{BIN} config set remote <remote>:<folder>`"
+            "no state store configured — `{BIN} config set data_root <dir>`, or \
+             `{BIN} drive login --profile <name>` then \
+             `{BIN} config set drive gdrive:<name>/<folder id>`"
         ))),
     }
 }
@@ -400,6 +417,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
         Command::Devices(cmd) => devices(cli, cmd),
         Command::State(args) => state(cli, args, &store),
+        Command::Drive(args) => drive_cli()?.run(
+            &args.command,
+            args.profile.as_deref(),
+            cli.common.json,
+            cli.common.interactive(),
+        ),
         Command::Mcp(args) => pk_cli_mcp::run(args, mcp::ExampleTools),
         Command::SelfUpdate(args) => Updater {
             repo: REPO.into(),
@@ -434,6 +457,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     "documents",
                     "devices",
                     "state",
+                    "drive",
                     "mcp",
                 ],
             )
@@ -701,10 +725,11 @@ fn state_sync(
     let spec = args
         .remote_spec
         .as_ref()
-        .or(cfg.remote.as_ref())
+        .or(cfg.drive.as_ref())
         .ok_or_else(|| {
             CliError::Usage(
-                "`state sync` manages the read cache of a remote, and none is configured".into(),
+                "`state sync` manages the read cache of a Drive folder, and none is configured"
+                    .into(),
             )
         })?;
     let target = match (&args.revalidate_file, &args.revalidate_listing) {
@@ -718,7 +743,7 @@ fn state_sync(
     if let Some((kind, rel)) = target {
         // Built exactly as the parent built its cache.
         let policy = state_cache_policy(no_cache);
-        let outcome = cache::run_revalidation(state_remote(spec), dir.clone(), policy, kind, rel)?;
+        let outcome = cache::run_revalidation(state_remote(spec)?, dir.clone(), policy, kind, rel)?;
         let payload = serde_json::json!({
             "cache_dir": dir.display().to_string(),
             "revalidated": { "kind": kind.as_str(), "rel": rel, "outcome": outcome.as_str() },
@@ -770,7 +795,7 @@ fn config(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliErro
                     cfg.secret_sources = Some(value.parse().map_err(CliError::Usage)?)
                 }
                 "data_root" => cfg.data_root = Some(value.clone()),
-                "remote" => cfg.remote = Some(value.clone()),
+                "drive" => cfg.drive = Some(DriveSpec::parse(value)?.to_string()),
                 other => {
                     return Err(CliError::Usage(format!(
                         "unknown config key `{other}` (known: {CONFIG_KEYS})"
@@ -787,7 +812,7 @@ fn config(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliErro
                 "op_ref" => cfg.op_ref = None,
                 "secret_sources" => cfg.secret_sources = None,
                 "data_root" => cfg.data_root = None,
-                "remote" => cfg.remote = None,
+                "drive" => cfg.drive = None,
                 other => {
                     return Err(CliError::Usage(format!(
                         "unknown config key `{other}` (known: {CONFIG_KEYS})"

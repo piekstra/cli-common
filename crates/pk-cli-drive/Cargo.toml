@@ -1,6 +1,6 @@
 [package]
 name = "pk-cli-drive"
-description = "State in the owner's Drive for the piekstra CLI family: a mounted-folder and an rclone backend behind one interface, with a stale-while-revalidate read cache that never becomes a second source of truth."
+description = "State in the owner's Drive for the piekstra CLI family: a mounted folder and the Google Drive API behind one interface, with a stale-while-revalidate read cache that never becomes a second source of truth."
 version.workspace = true
 edition.workspace = true
 # `File::lock` (the cache's write/fetch ordering lock) is stable from 1.89.
@@ -12,8 +12,8 @@ authors.workspace = true
 
 [features]
 # The Google Drive API backend and Drive profiles (`google`): our own OAuth
-# client and sign-in, no rclone. Off by default, so a CLI that keeps only the
-# mount and rclone backends builds none of it.
+# client and sign-in. Off by default, so a CLI that keeps only the mount
+# backend (or takes only `private_file`) builds none of it.
 google = [
     "dep:pk-cli-auth",
     "dep:pk-cli-secrets",

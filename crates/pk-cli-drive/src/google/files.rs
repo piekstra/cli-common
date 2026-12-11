@@ -580,8 +580,8 @@ impl Api {
         }
     }
 
-    /// Move a file to the trash (recoverable for 30 days, as rclone's
-    /// default delete is). `false` when Drive has no such file.
+    /// Move a file to the trash (recoverable for 30 days). `false` when
+    /// Drive has no such file.
     pub(crate) fn trash(&self, what: &str, id: &str) -> Result<bool, CliError> {
         let url = format!("{}/files/{}", self.endpoints.api, id);
         let answer = self.call(what, true, &[404], &|http| {

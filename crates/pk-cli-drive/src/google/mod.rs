@@ -1,10 +1,10 @@
 //! The Google Drive API backend and Drive profiles (feature `google`).
 //!
-//! rclone's shared Google sign-in client is being retired, and every Drive
-//! writer needs an OAuth client of its own. This module is that writer for
-//! the family: a [`Drive`] store behind the same interface as the rclone
-//! [`crate::Remote`] (so [`crate::CachedRemote`] and [`crate::Backend`] work
-//! over it unchanged), signed in through a Drive profile.
+//! Every Drive writer needs an OAuth client of its own. This module is that
+//! writer for the family: a [`Drive`] store behind the crate's remote
+//! interface ([`crate::RemoteRead`] and [`crate::RemoteStore`], so
+//! [`crate::CachedRemote`] and [`crate::Backend`] work over it unchanged),
+//! signed in through a Drive profile.
 //!
 //! - **A profile is one Google account**: the Desktop app OAuth client it
 //!   uses (imported from Google's JSON, by file or stdin), the account's

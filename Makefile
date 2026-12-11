@@ -63,8 +63,12 @@ mcp-check:
 
 # pk-cli-drive with and without its Google backend, on the crate alone, and
 # the backend's tests against the fake Drive server (`fake-google`). The
-# workspace runs above build the crate without them.
+# workspace runs above build the crate with `google` (example-cli asks for
+# it), so the build without it, a mount and the cache alone, which a CLI that
+# takes only `private_file` ships, is checked here.
 drive-check:
+	$(CARGO) clippy -p pk-cli-drive --all-targets -- -D warnings
+	$(CARGO) test -p pk-cli-drive
 	$(CARGO) clippy -p pk-cli-drive --all-targets --features google -- -D warnings
 	$(CARGO) clippy -p pk-cli-drive --all-targets --features fake-google -- -D warnings
 	$(CARGO) test -p pk-cli-drive --features fake-google

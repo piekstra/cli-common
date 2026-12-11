@@ -1,7 +1,23 @@
 # Changelog
 
-## Unreleased
+## v0.47.0 — 2026-12-11
 
+- **`pk-cli-drive`: the rclone backend is removed.** Every family CLI that keeps state in Drive
+  reads it through the Drive API (feature `google`), and none called the rclone backend. Gone:
+  the `rclone` module and its `Remote` (`pk_cli_drive::Remote`), `Backend::Remote`,
+  `Backend::Cached`, and `CachedRemote`'s default type parameter (a bare `CachedRemote` meant
+  `CachedRemote<Remote>`; name the remote, as in `CachedRemote<Drive>`). `DEFAULT_TEMP_PREFIX`
+  moves to `pk_cli_drive::remote` and is re-exported at the crate root. Without `google`,
+  `Backend` has only `Mount`. **Breaking** for a CLI that built a `Remote` or matched
+  `Backend::Remote` or `Backend::Cached`; no family CLI does (they use `Backend::Drive`,
+  `Backend::CachedDrive`, the mount, or only `private_file`). The docs no longer describe Drive by
+  comparison with rclone.
+- `example-cli`: `state` keeps its files in a Drive folder through the Drive API (`config set
+  drive gdrive:<profile>/<folder id>`, after the new `drive login --profile <profile>`) in place of
+  an rclone `remote`, and `state sync` refreshes that folder's read cache.
+- Tests: the cache's write-through, delete and stale-write tests run over a directory behind the
+  remote interface instead of a stub `rclone` script, and the `Backend` ones over the fake Drive
+  server. `make drive-check` also lints and tests pk-cli-drive without `google`.
 - **`scripts/dev-sign.sh` prefers an Apple Development identity** when the login keychain has a
   valid one, falling back to `pk-cli-codesign`; `PK_SIGN_IDENTITY` overrides. A team-signed build's
   keychain partition entry is `teamid:`, so a new build reads an item it was granted before with
