@@ -294,7 +294,16 @@ struct Config {
     /// when both are set.
     #[serde(skip_serializing_if = "Option::is_none")]
     drive: Option<String>,
+    /// The retired rclone remote for `state`. Still read, so `state` can
+    /// name it rather than report no store, and `config unset remote`
+    /// removes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote: Option<String>,
 }
+
+/// What replaces the retired `remote` key: a Drive sign-in and folder.
+const DRIVE_SETUP: &str = "`example-cli drive login --profile <name>`, then \
+     `example-cli config set drive gdrive:<name>/<folder id>`";
 
 /// The Drive sign-ins: this CLI's own OAuth client and tokens in its vault,
 /// `drive.file` unless a login asks for more.
@@ -333,12 +342,16 @@ fn state_backend(cfg: &Config, no_cache: bool) -> Result<Backend, CliError> {
         }
         return Ok(Backend::CachedDrive(cached));
     }
+    if cfg.remote.is_some() {
+        return Err(CliError::Usage(format!(
+            "config key `remote` (an rclone remote) is no longer read — \
+             {DRIVE_SETUP}, and `{BIN} config unset remote`"
+        )));
+    }
     match &cfg.data_root {
         Some(root) => Ok(Backend::Mount(root.into())),
         None => Err(CliError::Usage(format!(
-            "no state store configured — `{BIN} config set data_root <dir>`, or \
-             `{BIN} drive login --profile <name>` then \
-             `{BIN} config set drive gdrive:<name>/<folder id>`"
+            "no state store configured — `{BIN} config set data_root <dir>`, or {DRIVE_SETUP}"
         ))),
     }
 }
@@ -796,6 +809,11 @@ fn config(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliErro
                 }
                 "data_root" => cfg.data_root = Some(value.clone()),
                 "drive" => cfg.drive = Some(DriveSpec::parse(value)?.to_string()),
+                "remote" => {
+                    return Err(CliError::Usage(format!(
+                        "`remote` (an rclone remote) is retired — {DRIVE_SETUP}"
+                    )))
+                }
                 other => {
                     return Err(CliError::Usage(format!(
                         "unknown config key `{other}` (known: {CONFIG_KEYS})"
@@ -813,6 +831,7 @@ fn config(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliErro
                 "secret_sources" => cfg.secret_sources = None,
                 "data_root" => cfg.data_root = None,
                 "drive" => cfg.drive = None,
+                "remote" => cfg.remote = None,
                 other => {
                     return Err(CliError::Usage(format!(
                         "unknown config key `{other}` (known: {CONFIG_KEYS})"
@@ -830,6 +849,27 @@ mod tests {
 
     /// The capture `pk-cli-browser` checks before Chrome starts, checked
     /// offline.
+    #[test]
+    fn a_leftover_rclone_remote_is_named_rather_than_ignored() {
+        let cfg = Config {
+            remote: Some("gdrive:State".into()),
+            data_root: Some("/tmp/state".into()),
+            ..Config::default()
+        };
+        let Err(CliError::Usage(msg)) = state_backend(&cfg, false) else {
+            panic!("a config with only `remote` must be a usage error");
+        };
+        assert!(msg.contains("`remote`"), "{msg}");
+        assert!(msg.contains("drive login"), "{msg}");
+        assert!(msg.contains("config unset remote"), "{msg}");
+
+        let none = Config::default();
+        let Err(CliError::Usage(msg)) = state_backend(&none, false) else {
+            panic!("no store is a usage error");
+        };
+        assert!(msg.starts_with("no state store configured"), "{msg}");
+    }
+
     #[test]
     fn the_browser_capture_is_well_formed() {
         let capture = browser_session().unwrap();

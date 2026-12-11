@@ -14,7 +14,9 @@
   comparison with rclone.
 - `example-cli`: `state` keeps its files in a Drive folder through the Drive API (`config set
   drive gdrive:<profile>/<folder id>`, after the new `drive login --profile <profile>`) in place of
-  an rclone `remote`, and `state sync` refreshes that folder's read cache.
+  an rclone `remote`, and `state sync` refreshes that folder's read cache. A config that still
+  holds `remote` makes `state` exit 2 naming it and the Drive setup, until `config unset remote`
+  removes it; `config set remote` is refused the same way.
 - Tests: the cache's write-through, delete and stale-write tests run over a directory behind the
   remote interface instead of a stub `rclone` script, and the `Backend` ones over the fake Drive
   server. `make drive-check` also lints and tests pk-cli-drive without `google`.
