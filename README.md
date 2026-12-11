@@ -78,6 +78,8 @@ $ example-cli --json auth status
 ## macOS dev signing
 
 Plain `cargo build` ad-hoc signs, so every build has a new code identity.
+`scripts/dev-sign.sh` prefers an Apple Development identity (free in Xcode with any Apple ID):
+its team ID lets every later build read a keychain item after one Always Allow. Otherwise:
 One-time: `scripts/setup-dev-signing.sh` creates a stable self-signed
 `pk-cli-codesign` identity; then re-sign dev builds with
 `scripts/dev-sign.sh target/debug/<bin>` (each family CLI wires this up as

@@ -35,9 +35,13 @@ Shared surface spec + library crates for the piekstra CLI family. Read
 
 ## Code signing (macOS)
 
-`scripts/setup-dev-signing.sh` (one-time) + `scripts/dev-sign.sh <bin>` keep the
-designated requirement stable by signing with the `pk-cli-codesign` identity,
-which satisfies a keychain item's access list. The identity lives only in the owner's login keychain — never commit or distribute
+`scripts/dev-sign.sh <bin>` signs with an **Apple Development** identity when the login keychain
+has one (free with any Apple ID, made in Xcode; the script's header has the steps). Its builds
+carry a team ID, so after one Always Allow per keychain item every later build reads with no
+dialog (tested 2026-12-11: two meta builds with different cdhashes, the second read its key with
+`auth key --no-dialog`). Without one it falls back to the self-signed `pk-cli-codesign` identity
+(`scripts/setup-dev-signing.sh`, one-time), which keeps the designated requirement stable but
+still prompts once per item for each new build. `PK_SIGN_IDENTITY` overrides the choice. The identity lives only in the owner's login keychain — never commit or distribute
 it.
 
 The targets below belong in each **family CLI's** Makefile, the repos that
@@ -89,8 +93,8 @@ else echo "cli-common/scripts/dev-sign.sh not found — $(SIGN_TARGET) left ad-h
 endef
 ```
 
-Verify with `codesign -dv $(which <bin>)`: you want the stable
-`pk-cli-codesign` signature, not `Signature=adhoc`. Every new binary prompts
+Verify with `codesign -dv $(which <bin>)`: you want a `TeamIdentifier` (Apple Development) or the
+stable `pk-cli-codesign` signature, not `Signature=adhoc`. With `pk-cli-codesign`, every new binary prompts
 once per keychain item it reads, as the signing section above explains. A
 CLI's `auth key` (DESIGN.md §1.4) is the first call after an install: it reads
 the key and says whether macOS asked, and `auth key --no-dialog` says whether
