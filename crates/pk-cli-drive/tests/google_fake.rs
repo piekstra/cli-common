@@ -679,14 +679,8 @@ fn removing_a_profile_needs_force_when_nobody_can_answer() {
     assert!(!h.vault().contains(&token_entry(&name)).unwrap());
 }
 
-#[test]
-fn a_profile_whose_record_cannot_be_read_can_still_be_removed() {
-    let h = Harness::new();
-    h.signed_in();
-    let file = h.tmp.path().join("drive.json");
-    let mut doc: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    // Wherever the store keeps it: the profile's settings, by its name.
+/// Make the test profile's record in `drive.json` one that does not deserialize.
+fn damage_record(h: &Harness) {
     fn record<'a>(v: &'a mut serde_json::Value, name: &str) -> Option<&'a mut serde_json::Value> {
         let map = v.as_object_mut()?;
         if map.contains_key(name) {
@@ -694,11 +688,20 @@ fn a_profile_whose_record_cannot_be_read_can_still_be_removed() {
         }
         map.values_mut().find_map(|v| record(v, name))
     }
+    let file = h.tmp.path().join("drive.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     record(&mut doc, PROFILE).unwrap()["scopes"] = serde_json::json!(7);
     std::fs::write(&file, doc.to_string()).unwrap();
     let name = ProfileName::parse(PROFILE).unwrap();
     assert!(h.profiles().get(&name).is_err(), "the record is damaged");
+}
 
+#[test]
+fn a_profile_whose_record_cannot_be_read_can_still_be_removed() {
+    let h = Harness::new();
+    h.signed_in();
+    damage_record(&h);
     run(
         &h,
         DriveCommand::Profiles(ProfilesCommand::Remove {
@@ -708,9 +711,28 @@ fn a_profile_whose_record_cannot_be_read_can_still_be_removed() {
         PROFILE,
     )
     .unwrap();
+    let name = ProfileName::parse(PROFILE).unwrap();
     assert_eq!(h.profiles().get(&name).unwrap(), None);
     assert!(!h.vault().contains(&token_entry(&name)).unwrap());
     assert!(!h.has_key());
+}
+
+#[test]
+fn a_profile_whose_record_cannot_be_read_can_still_be_signed_out() {
+    let name = ProfileName::parse(PROFILE).unwrap();
+    for (revoke, forget) in [(false, false), (true, false), (false, true), (true, true)] {
+        let h = Harness::new();
+        h.signed_in();
+        damage_record(&h);
+        run(
+            &h,
+            DriveCommand::Logout(LogoutArgs { revoke, forget }),
+            PROFILE,
+        )
+        .unwrap_or_else(|e| panic!("revoke {revoke}, forget {forget}: {e}"));
+        assert!(!h.vault().contains(&token_entry(&name)).unwrap());
+        assert_eq!(h.profiles().load().unwrap().contains(&name), !forget);
+    }
 }
 
 #[test]

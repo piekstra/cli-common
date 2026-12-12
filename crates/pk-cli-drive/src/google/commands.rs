@@ -467,7 +467,8 @@ impl DriveCli {
             };
             CliError::Usage(format!("{}; {names}", e.message())).with_remedy(remedy)
         })?;
-        if self.store.get(&name)?.is_some() {
+        // The name alone: a logout must work on a record that does not read.
+        if self.store.load()?.contains(&name) {
             return Ok(name);
         }
         Err(
