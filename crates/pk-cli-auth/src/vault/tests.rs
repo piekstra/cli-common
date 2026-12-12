@@ -502,6 +502,46 @@ fn a_key_item_that_is_not_a_key_is_an_error() {
     assert!(err.to_string().contains("not a vault key"), "{err}");
 }
 
+/// A key item that is no text, which the keychain read itself refuses.
+struct NotText;
+
+impl KeyStore for NotText {
+    fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+        Err(CliError::Keychain("not UTF-8".into()).because(Reason::CredentialUnreadable))
+    }
+    fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+        panic!("a key was written over it")
+    }
+    fn delete(&self, _: &str) -> Result<bool, CliError> {
+        Ok(true)
+    }
+}
+
+/// The vault's key is lost then, with the remedy of that, as one that does not
+/// parse: it is no damaged entry that a new sign-in replaces.
+#[test]
+fn a_key_item_that_is_no_text_is_a_lost_key() {
+    let tmp = TempDir::new();
+    tmp.vault_with(&Arc::new(MemoryKeys::new()))
+        .put("a", &secret("x"))
+        .unwrap();
+    let vault = || Vault::new(NotText, tmp.0.join("vault"));
+    let lost = |e: &CliError| {
+        assert_eq!(
+            (e.reason(), e.remedy()),
+            (Some(KEY_UNUSABLE), Some(REMEDY_CLEAR))
+        );
+    };
+    match vault().read_key().unwrap() {
+        KeyState::Lost(e) => lost(&e),
+        other => panic!("{other:?}"),
+    }
+    lost(&vault().before_signin().unwrap_err());
+    lost(&vault().get("a").unwrap_err());
+    let check = vault().check_key(&KeyArgs::default()).unwrap();
+    lost(check.failure().unwrap());
+}
+
 #[test]
 fn no_name_or_value_is_on_disk_in_the_clear() {
     let tmp = TempDir::new();

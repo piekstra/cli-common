@@ -992,17 +992,12 @@ impl DriveCli {
                 Ok(_) => {
                     status.session_valid = Some(false);
                     status.authenticated = false;
-                    // The profile's address is the status's username; the
-                    // other account's is not shown.
-                    problem = Some(
-                        "the stored sign-in is another Google account's, not this profile's"
-                            .to_string(),
-                    );
+                    problem = Some(ANOTHER_ACCOUNT.to_string());
                 }
                 Err(e) if e.is_auth() => {
                     status.session_valid = Some(false);
                     status.authenticated = false;
-                    problem = Some(e.message().to_string());
+                    problem = Some(status_problem(&e).to_string());
                 }
                 Err(e) => return Err(e),
             }
@@ -1102,8 +1097,10 @@ impl DriveCli {
         // Named when the grant must be ended by hand, and gone by then with
         // `forget`. A record that cannot be read names none: removing the
         // profile is how it is cleared.
-        let google_account =
-            RefCell::new((self.store.get(name).ok().flatten()).and_then(|record| record.account));
+        let recorded = (self.store.get(name).ok().flatten()).and_then(|record| record.account);
+        // The account of the first revocation that failed, which is the one
+        // reported: by its tokens, where their entry says.
+        let failed_for = RefCell::new(None);
         let lock = RefreshLock::at(self.lock_path.clone());
         let entry = token_entry(name);
         let grant = RefCell::new(match revoke {
@@ -1130,10 +1127,6 @@ impl DriveCli {
                 let Some(token) = &tokens.refresh_token else {
                     return true;
                 };
-                // The grant is this account's, whatever the record says.
-                if let Some(account) = token_account(tokens) {
-                    google_account.replace(Some(account.to_string()));
-                }
                 let (ended, confirmed) = match revoke_at(&self.endpoints.revoke, token) {
                     Ok(true) => (Grant::Revoked, true),
                     Ok(false) => (Grant::AlreadyEnded, true),
@@ -1143,6 +1136,9 @@ impl DriveCli {
                 let mut grant = grant.borrow_mut();
                 if !matches!(*grant, Grant::Failed(_)) {
                     *grant = ended;
+                    if !confirmed {
+                        failed_for.replace(token_account(tokens).map(str::to_string));
+                    }
                 }
                 confirmed
             },
@@ -1150,7 +1146,10 @@ impl DriveCli {
         .logout(None);
         let mut grant = grant.into_inner();
         let mut done = done.map(|done| {
-            if let Some(e) = done.lost.into_iter().next() {
+            if let (Some(e), false) = (
+                done.lost.into_iter().next(),
+                matches!(grant, Grant::Failed(_)),
+            ) {
                 grant = Grant::Failed(self.account(name).in_commands(e));
             }
             done.removed
@@ -1165,7 +1164,7 @@ impl DriveCli {
         }
         logout_result(
             name,
-            google_account.into_inner().as_deref(),
+            failed_for.into_inner().or(recorded).as_deref(),
             forget,
             done,
             grant,
@@ -1639,6 +1638,20 @@ fn grant_note(name: &ProfileName, done: &Result<bool, CliError>, grant: &Grant) 
     }
 }
 
+/// What `status` says of a sign-in that is another account's. The profile's
+/// address is the status's username; the other account's is not shown, since
+/// stderr is often logged.
+const ANOTHER_ACCOUNT: &str = "the stored sign-in is another Google account's, not this profile's";
+
+/// Why a stored sign-in does not work, for `status` on stderr.
+fn status_problem(e: &CliError) -> &str {
+    match e.reason() {
+        // Its message names both accounts.
+        Some(Reason::AccountMismatch) => ANOTHER_ACCOUNT,
+        _ => e.message(),
+    }
+}
+
 /// Whether the profile was signed in and whether the grant was revoked, or the
 /// error. `done` is the delete's result, with the record's when `forget`, and
 /// its error comes first.
@@ -1703,6 +1716,15 @@ fn revoke_at(endpoint: &str, token: &str) -> Result<bool, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refusal names both accounts in its message, and `status` neither.
+    #[test]
+    fn status_names_no_other_account() {
+        let e = CliError::Auth("recorded as a@example.test, stored b@example.test's".into());
+        assert!(status_problem(&e).contains('@'));
+        let e = e.because(Reason::AccountMismatch);
+        assert!(!status_problem(&e).contains('@'));
+    }
 
     #[test]
     fn a_logout_reports_each_way_its_two_halves_can_end() {

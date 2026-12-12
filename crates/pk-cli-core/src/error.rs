@@ -74,9 +74,10 @@ pub enum Reason {
     /// and removing what is stored loses it. See [`CliError::key_not_given`].
     KeyNotRead,
     /// The stored sign-in is for another account than the one this command runs
-    /// for: another command stored it meanwhile, or the CLI's record of the
-    /// account is older. Nothing was sent for it. Running the command again
-    /// starts with the account as it is now.
+    /// for. Nothing was sent for it. Where another command stored it meanwhile,
+    /// running the command again starts with the account as it is now. Where it
+    /// and the CLI's record of the account disagree, as after a sign-in that was
+    /// cut off, each run says this until the profile is signed in again.
     AccountMismatch,
     /// It has lapsed, and this CLI's own setting says not to renew it.
     RenewalOff,

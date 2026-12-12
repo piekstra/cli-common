@@ -256,10 +256,13 @@ const KEY_NOT_READ_FIX: &str = "Nothing stored is lost: ask the user to answer t
      dialog on this server's computer with Always Allow, then call again. Do not ask them to sign \
      out or sign in again";
 
-/// The fix for a stored sign-in that is another account's by now.
+/// The fix for a stored sign-in that is not the account's this was for: another
+/// one's by now, which calling again uses, or one that the CLI's record of the
+/// account does not match, which only a sign-in mends.
 const ACCOUNT_MISMATCH_FIX: &str =
     "Nothing was sent for the other account. Tell the user that the \
-     profile is signed in to another account now, and call again only if they want that one";
+     profile may be signed in to another account now, and if they want that one, call again \
+     once. If it says this again, ask them to sign the profile in to the account they want";
 
 /// A plain `CliError::Auth` from a message not yet moved to
 /// [`CliError::with_remedy`]: why a read was refused, without the remedy it closes
@@ -383,7 +386,7 @@ mod tests {
     }
 
     /// A dialog nobody answered, or another account's sign-in, is no reason to
-    /// send the user to sign in.
+    /// send the user to sign in at once.
     #[test]
     fn a_key_not_read_and_another_account_ask_for_no_sign_in() {
         use pk_cli_core::Reason;
@@ -394,6 +397,9 @@ mod tests {
             let text = ToolError::from(e).render(&server("svc"));
             assert!(!text.contains("svc auth login"), "{text}");
             assert!(text.contains("call again"), "{text}");
+            // A sign-in that was cut off fails the same way each time.
+            let again = text.contains("says this again, ask them to sign the profile in");
+            assert_eq!(again, reason == Reason::AccountMismatch, "{text}");
         }
     }
 

@@ -795,10 +795,12 @@ Only an unknown tool name is a protocol error (JSON-RPC `-32602`).
 | 6 | `confirmation_required` | nothing was changed |
 | 1 | `other` | to have the user check `<bin> auth status` |
 
-Two reasons replace these, whatever the exit code, and neither asks for a
+Two reasons replace these, whatever the exit code, and neither starts with a
 sign-in: `key_not_read` asks the user to answer the keychain's dialog with
-Always Allow, then to call again, and `account_mismatch` says that the profile
-is signed in to another account now.
+Always Allow, then to call again. `account_mismatch` says that the profile may
+be signed in to another account now and to call again once if the user wants
+that one; if it says so again, the stored sign-in and the CLI's record disagree,
+and the user signs the profile in to the account they want.
 
 A tool may replace the remedy with its own (`ToolError::with_fix`: "call
 coinbase_accounts to see the account names"). The `auth` and `other`

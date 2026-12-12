@@ -3932,6 +3932,43 @@ fn an_earlier_release_reads_the_entry() {
     h.drive().about().unwrap();
 }
 
+/// The first revocation fails, and the sign-in another command stored meanwhile,
+/// to another account, is revoked: the error names the account whose grant is left.
+#[test]
+fn a_failed_revocation_names_its_own_account() {
+    let h = Harness::new();
+    h.signed_in();
+    let mut theirs = token_json(&h);
+    theirs["refresh_token"] = h.fake.access_token().into();
+    theirs["extra"]["google_account"] = ANOTHER.into();
+    h.fake
+        .fail_next("POST /revoke", 503, "backendError", 1, When::Before);
+
+    // Another command has the lock until this one has deleted the first.
+    let vault = h.vault();
+    let lock = RefreshLock::at(h.tmp.path().join("refresh.lock"));
+    let (held, holding) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        let entry = token_entry(&name(PROFILE));
+        lock.hold(|| {
+            held.send(()).unwrap();
+            while vault.contains(&entry)? {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            vault.put_json(&entry, &theirs)
+        })
+        .unwrap();
+    });
+    holding.recv().unwrap();
+    let e = run(&h, logout(true, false), PROFILE).unwrap_err();
+    other.join().unwrap();
+    assert_eq!(h.fake.revoked().len(), 1);
+    let said = [e.message(), e.remedy().unwrap()];
+    assert!(said.iter().all(|s| s.contains(ACCOUNT)));
+    assert!(said.iter().all(|s| !s.contains(ANOTHER)));
+    assert!(!h.vault().contains(&token_entry(&name(PROFILE))).unwrap());
+}
+
 /// Keys whose item does not delete.
 struct Undeletable(Arc<MemoryKeys>);
 
