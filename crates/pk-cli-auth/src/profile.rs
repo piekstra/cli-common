@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use pk_cli_config::profile::command::DropEntry;
 use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
-use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
+use pk_cli_config::profile::{is_library_entry, ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_core::CliError;
 use pk_cli_secrets::CredentialStore;
 use serde::{de::DeserializeOwned, Serialize};
@@ -216,18 +216,15 @@ pub fn remove_with_browser<T, E: Into<CliError>>(
     })
 }
 
-/// What other crates keep in a CLI's vault under a first part that is no
-/// profile's: `pk-cli-drive`'s `drive/<its own profile>/…`.
-const SHARED_PREFIXES: [&str; 1] = ["drive"];
-
 /// The vault's part of `profiles leftovers`: every entry `<storage name>/…`.
+/// The entries another crate keeps beside profiles ([`is_library_entry`]:
+/// `pk-cli-drive`'s) are left out, as is one with no `/` or whose first part
+/// is no storage name (`_shared/…`).
+///
 /// `not_profiles` is the first part of the CLI's own entries that belong to
-/// no profile: an upload ledger from before profiles (`upload`), or the
-/// sign-in from before profiles while no profile has adopted it. An entry
-/// with no `/`, or whose first part is no storage name (`_shared/…`), is left
-/// out already. They are reserved in `found` ([`Leftovers::reserve`]), so
-/// [`remove_vault_leftover`] leaves them too when an earlier profile's browser
-/// profile has the same name.
+/// no profile, reserved in `found` ([`Leftovers::reserve`]). `&[]` in a CLI
+/// that names them in `ProfileHost::reserved_names`, which also protects them
+/// from `profiles remove`; one given here must be named there.
 ///
 /// Reading the names needs the vault's key, so `args` is obeyed as `auth key`
 /// obeys it: `--no-dialog` fails with exit 3 rather than ask, `--wait` bounds
@@ -239,7 +236,7 @@ pub fn vault_leftovers(
     not_profiles: &[&str],
     found: &mut Leftovers,
 ) -> Result<(), CliError> {
-    for prefix in SHARED_PREFIXES.iter().chain(not_profiles) {
+    for prefix in not_profiles {
         found.reserve(prefix);
     }
     let failure = if args.no_dialog {
@@ -265,7 +262,8 @@ pub fn vault_leftovers(
         return Err(failure);
     }
     let listing = vault.list()?;
-    for (first, _) in listing.names.iter().filter_map(|n| n.split_once('/')) {
+    let names = listing.names.iter().filter(|n| !is_library_entry(n));
+    for (first, _) in names.filter_map(|n| n.split_once('/')) {
         if let Ok(storage) = StorageName::parse(first) {
             found.entry(storage);
         }

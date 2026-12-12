@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pk_cli_auth::key::KeyArgs;
 use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::{KeyStore, MemoryKeys, Vault};
 use pk_cli_config::profile::ProfileName;
@@ -956,6 +957,55 @@ fn a_lost_key_names_the_logouts_and_the_sign_in_that_recover_it() {
     .expect("the logout needs no key");
     h.signed_in();
     run(&h, DriveCommand::About, PROFILE).expect("a new key and a new sign-in");
+}
+
+/// `auth key` on a lost or a damaged key gives the advice `about` gives.
+#[test]
+fn auth_key_on_a_lost_key_names_the_commands_about_names() {
+    for damaged in [false, true] {
+        let h = Harness::new();
+        h.signed_in();
+        h.sign_in("adult2");
+        if damaged {
+            let junk = pk_cli_secrets::Secret::new("not a key");
+            h.keys.set("vault-key", &junk).unwrap();
+        } else {
+            h.keys.forget();
+        }
+        let about = run(&h, DriveCommand::About, PROFILE).unwrap_err();
+        let name = ProfileName::parse(PROFILE).unwrap();
+        let check = h
+            .vault()
+            .check_key(&KeyArgs::default())
+            .unwrap()
+            .map_failure(|e| h.cli().account(&name).in_commands(e));
+        let failure = check.failure().expect("the key is unusable");
+        assert!(
+            failure.remedy().unwrap().contains("logout --profile"),
+            "{failure}"
+        );
+        assert_eq!(check.to_json()["error"], about.to_json()["error"]);
+        assert_eq!(failure.exit_code(), about.exit_code());
+    }
+    // A key that reads is left as it is.
+    let h = Harness::new();
+    h.signed_in();
+    let check = h.vault().check_key(&KeyArgs::default()).unwrap();
+    assert!(check.map_failure(|_| unreachable!()).failure().is_none());
+}
+
+/// In a vault that also holds a CLI's own profile stored as `drive`, removing
+/// that profile leaves the Drive sign-ins working.
+#[test]
+fn a_cli_s_profile_stored_as_drive_is_removed_without_the_drive_sign_ins() {
+    let h = Harness::new();
+    h.signed_in();
+    let own = pk_cli_secrets::Secret::new("the CLI's");
+    h.vault().put("drive/session", &own).unwrap();
+    let storage = pk_cli_core::StorageName::parse("drive").unwrap();
+    assert_eq!(h.vault().remove_profile(&storage).unwrap().removed, 1);
+    assert!(!h.vault().contains("drive/session").unwrap());
+    run(&h, DriveCommand::About, PROFILE).expect("still signed in");
 }
 
 /// A keychain this process cannot reach (a macOS process left behind by a

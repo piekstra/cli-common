@@ -22,6 +22,10 @@
 //!   ask), removes what the CLI keeps ([`ProfileHost::remove_data`]), then
 //!   the config entry. Stopped in between, the profile is still listed and
 //!   the same command finishes it.
+//! - `add`, `adopt` and `rename` refuse a new name the CLI's vault uses for
+//!   something else ([`ProfileHost::reserved_names`]; exit 2). A profile from
+//!   before that rule keeps working, can be renamed away, and is removed
+//!   without deleting what is not its own.
 //! - `leftovers` lists what is kept under storage names no profile of this
 //!   config has, and removes one on request ([`leftovers`]).
 //! - `adopt <NAME>` names the sign-in a CLI kept before it had profiles
@@ -42,7 +46,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 use super::leftovers::{self, Leftover, Leftovers, LeftoversArgs};
-use super::{FlagHelp, ProfileName, Profiles, StoredProfile};
+use super::{reserved, FlagHelp, ProfileName, Profiles, StoredProfile};
 use crate::ConfigStore;
 
 /// `<bin> profiles …`.
@@ -196,6 +200,36 @@ pub trait ProfileHost {
         drop_entry()
     }
 
+    /// The first part of each vault entry the CLI keeps beside its profiles:
+    /// `&["client", "upload"]` for `client/secret` and an upload ledger from
+    /// before profiles, `upload/…`. Also that of its sign-in from before
+    /// profiles, when that is a vault entry with a `/`. `drive`, which
+    /// `pk-cli-drive` uses, is reserved without being named here.
+    ///
+    /// No profile is added, adopted or renamed to one, `profiles leftovers`
+    /// counts no entry under one, and a profile that is stored under one from
+    /// before v0.53.0 is removed through
+    /// [`remove_beside_reserved`](Self::remove_beside_reserved).
+    fn reserved_names(&self) -> &[&str] {
+        &[]
+    }
+
+    /// [`remove_data`](Self::remove_data) for a profile whose storage name is
+    /// one of [`reserved_names`](Self::reserved_names), so that the entries
+    /// under it are partly the profile's and partly not. The default refuses
+    /// (exit 1) with nothing removed, and names the way to do it by hand. A
+    /// CLI that can tell them apart does as in `remove_data`, with
+    /// `pk_cli_auth`'s `Vault::remove_profile_except` in place of
+    /// `remove_profile`.
+    fn remove_beside_reserved(
+        &self,
+        gone: &StoredProfile,
+        drop_entry: DropEntry<'_>,
+    ) -> Result<(), CliError> {
+        let _ = drop_entry;
+        Err(reserved::not_told_apart(self.bin(), gone))
+    }
+
     /// Name every storage name the CLI keeps something under to `found`,
     /// which leaves out the ones this config's profiles have:
     /// `pk_cli_auth::profile::vault_leftovers` does a vault's,
@@ -313,11 +347,12 @@ fn run_as(
         ProfilesCommand::Add { name } => {
             let name = ProfileName::parse(name)?;
             host.update(&mut |profiles| {
-                if profiles.add(name.clone()) {
-                    Ok(())
-                } else {
-                    Err(CliError::Usage(format!("profile `{name}` exists already")))
+                if profiles.contains(&name) {
+                    return Err(CliError::Usage(format!("profile `{name}` exists already")));
                 }
+                reserved::refuse(&name, host.reserved_names())?;
+                profiles.add(name.clone());
+                Ok(())
             })?;
             done(
                 common,
@@ -334,7 +369,12 @@ fn run_as(
         ProfilesCommand::Rename { from, to } => {
             let from = ProfileName::parse(from)?;
             let to = ProfileName::parse(to)?;
-            host.update(&mut |profiles| profiles.rename(&from, &to))?;
+            host.update(&mut |profiles| {
+                profiles.rename(&from, &to)?;
+                // After it, so an unknown `from` is named first. An error
+                // saves nothing.
+                reserved::refuse(&to, host.reserved_names())
+            })?;
             done(
                 common,
                 json!({"action": "renamed", "name": to.as_str(), "from": from.as_str()}),
@@ -349,7 +389,10 @@ fn run_as(
                 common.interactive(),
                 &format!("removing profile `{name}`"),
             )?;
-            let gone = host.load()?.stored(&name)?;
+            let profiles = host.load()?;
+            let gone = profiles.stored(&name)?;
+            reserved::refuse_adopted_by_another(&profiles, &gone)?;
+            let beside_reserved = host.reserved_names().contains(&gone.storage().as_str());
             confirm::confirm(
                 *force,
                 &format!("Remove profile `{name}` and its sign-in from this machine?"),
@@ -367,7 +410,11 @@ fn run_as(
                 dropped.set(true);
                 Ok(())
             };
-            host.remove_data(&gone, &drop_entry)?;
+            if beside_reserved {
+                host.remove_beside_reserved(&gone, &drop_entry)?;
+            } else {
+                host.remove_data(&gone, &drop_entry)?;
+            }
             if !dropped.get() {
                 drop_entry()?;
             }
@@ -381,6 +428,11 @@ fn run_as(
         ProfilesCommand::Leftovers(args) => leftovers::run(args, host, common),
         ProfilesCommand::Adopt { name } => {
             let name = ProfileName::parse(name)?;
+            // Before the look below, which may ask the person. The profile
+            // that adopted the sign-in already keeps the name it has.
+            if !host.load()?.contains(&name) {
+                reserved::refuse(&name, host.reserved_names())?;
+            }
             let Some(legacy) = host.legacy_credential()? else {
                 return Err(CliError::Usage(format!(
                     "{bin} holds no sign-in from before profiles to adopt"

@@ -167,6 +167,9 @@ impl Leftovers {
     /// The vault's entries under `prefix` are no profile's, though it could
     /// be a storage name: none is counted, so none is removed. A browser
     /// profile or a file under it is an earlier profile's and still listed.
+    /// [`run`](super::command::run) has reserved
+    /// [`ProfileHost::reserved_names`] already, and one reserved here must be
+    /// among them.
     pub fn reserve(&mut self, prefix: &str) {
         self.reserved.insert(prefix.to_string());
     }
@@ -296,7 +299,18 @@ pub(super) fn run(
 
 fn look(args: &LeftoversArgs, host: &impl ProfileHost) -> Result<Leftovers, CliError> {
     let mut found = Leftovers::new(host.bin(), &host.load()?)?;
+    let own = host.reserved_names();
+    for name in own {
+        found.reserve(name);
+    }
     host.leftovers(args, &mut found)?;
+    // One left out of `reserved_names` is not protected from `profiles
+    // remove`, so it fails the CLI's tests.
+    debug_assert!(
+        found.reserved.iter().all(|r| own.contains(&r.as_str())),
+        "`leftovers` reserves {:?}; name each in `ProfileHost::reserved_names`",
+        found.reserved
+    );
     Ok(found)
 }
 

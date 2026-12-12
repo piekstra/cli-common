@@ -30,11 +30,13 @@ pub mod command;
 mod file;
 mod flag;
 pub mod leftovers;
+mod reserved;
 
 pub(crate) use file::for_file;
 pub use file::NEWER_KEY;
 pub use flag::{DefaultHelp, FlagHelp, ProfileFlag};
 pub use pk_cli_core::StorageName;
+pub use reserved::is_library_entry;
 
 use std::collections::BTreeMap;
 use std::fmt;

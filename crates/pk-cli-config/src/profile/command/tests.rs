@@ -17,6 +17,10 @@ struct Host {
     saves: Cell<usize>,
     /// The storage name of each thing the CLI keeps.
     kept: RefCell<Vec<String>>,
+    /// The host removes a profile stored as a reserved name itself.
+    tells_apart: bool,
+    /// `leftovers` reserves a name `reserved_names` leaves out.
+    undeclared: bool,
     during: RefCell<Option<Concurrent>>,
 }
 
@@ -64,9 +68,25 @@ impl ProfileHost for Host {
         }
         drop_entry()
     }
+    fn reserved_names(&self) -> &[&str] {
+        &["client", "upload"]
+    }
+    fn remove_beside_reserved(
+        &self,
+        gone: &StoredProfile,
+        drop_entry: DropEntry<'_>,
+    ) -> Result<(), CliError> {
+        if !self.tells_apart {
+            return Err(reserved::not_told_apart(self.bin(), gone));
+        }
+        self.remove_data(gone, drop_entry)
+    }
     fn leftovers(&self, _: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
         for kept in self.kept.borrow().iter() {
             found.entry(StorageName::parse(kept).unwrap());
+        }
+        if self.undeclared {
+            found.reserve("ledger");
         }
         // The question is answered after this and before `remove_leftover`.
         self.concurrent_write();
@@ -526,4 +546,92 @@ fn a_leftover_a_profile_came_to_use_while_the_question_waited_stays() {
     assert_eq!(err.exit_code(), 2);
     assert!(err.to_string().contains("profile `adult1`"), "{err}");
     assert_eq!(*host.kept.borrow(), ["old"]);
+}
+
+#[test]
+fn a_new_name_is_never_a_reserved_one() {
+    let host = Host {
+        legacy: Some("session".into()),
+        ..Host::default()
+    };
+    add(&host, "adult1");
+    for reserved in ["drive", "client", "upload"] {
+        let before = (names(&host), host.saves.get());
+        let name = || reserved.to_string();
+        for cmd in [
+            ProfilesCommand::Add { name: name() },
+            ProfilesCommand::Adopt { name: name() },
+            ProfilesCommand::Rename {
+                from: "adult1".into(),
+                to: name(),
+            },
+        ] {
+            let err = run(&cmd, &host, &quiet_json()).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{cmd:?}");
+            assert!(
+                err.message().contains(&format!("`{reserved}` cannot be")),
+                "{cmd:?}: {err}"
+            );
+        }
+        assert_eq!((names(&host), host.saves.get()), before);
+    }
+    // The other mistake in the command is named first.
+    let err = rename(&host, "nobody", "drive").unwrap_err();
+    assert!(err.message().contains("no profile `nobody`"), "{err}");
+}
+
+#[test]
+fn a_profile_that_has_a_reserved_name_works_and_is_renamed_away() {
+    let host = Host {
+        legacy: Some("session".into()),
+        ..Host::default()
+    };
+    *host.profiles.borrow_mut() =
+        serde_json::from_str(r#"{"drive":{"legacy_credential":"session"},"upload":{}}"#).unwrap();
+    super::super::require(Some("drive"), &host.profiles.borrow(), "ex").unwrap();
+    let adopt = ProfilesCommand::Adopt {
+        name: "drive".into(),
+    };
+    run(&adopt, &host, &quiet_json()).expect("unchanged");
+    let again = ProfilesCommand::Add {
+        name: "upload".into(),
+    };
+    let err = run(&again, &host, &quiet_json()).unwrap_err();
+    assert!(err.message().contains("exists already"), "{err}");
+
+    rename(&host, "upload", "home").unwrap();
+    assert_eq!(stored(&host, "home").storage().as_str(), "upload");
+    // Its storage name is the reserved one still, and so is its removal.
+    let err = remove(&host, "home").unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert!(err.message().contains("nothing was removed"), "{err}");
+    assert!(host.removed.borrow().is_empty());
+    assert_eq!(names(&host), ["drive", "home"]);
+    // `drive` is the library's: the vault tells its entries apart.
+    remove(&host, "drive").unwrap();
+}
+
+#[test]
+fn a_host_that_tells_its_own_entries_apart_removes_the_profile() {
+    let host = Host {
+        tells_apart: true,
+        ..Host::default()
+    };
+    *host.profiles.borrow_mut() = serde_json::from_str(r#"{"upload":{}}"#).unwrap();
+    remove(&host, "upload").unwrap();
+    assert_eq!(host.removed.borrow().len(), 1);
+    assert!(names(&host).is_empty());
+}
+
+/// `profiles remove` would not protect it, so a CLI's tests stop on it.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "reserved_names")]
+fn a_name_leftovers_reserves_is_in_reserved_names() {
+    let host = Host {
+        undeclared: true,
+        ..Host::default()
+    };
+    let list = ProfilesCommand::Leftovers(LeftoversArgs::default());
+    let _ = run(&list, &host, &quiet_json());
 }

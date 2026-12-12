@@ -114,11 +114,15 @@ impl ProfileHost for Cli<'_> {
             )
             .map(drop)
     }
+    /// `upload/…` is a ledger from before profiles.
+    fn reserved_names(&self) -> &[&str] {
+        &["upload"]
+    }
     fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
         for storage in self.machine.browsers.borrow().iter() {
             found.browser_profile(storage.clone());
         }
-        vault_leftovers(&self.machine.vault, args, &["upload"], found)
+        vault_leftovers(&self.machine.vault, args, &[], found)
     }
     fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
         let mut browsers = self.machine.browsers.borrow_mut();
@@ -139,12 +143,15 @@ fn name(s: &str) -> ProfileName {
 
 impl Cli<'_> {
     fn profiles(&self, args: ProfilesCommand) {
+        self.try_profiles(args).unwrap();
+    }
+    fn try_profiles(&self, args: ProfilesCommand) -> Result<(), CliError> {
         let common = CommonArgs {
             json: true,
             quiet: true,
             ..CommonArgs::default()
         };
-        run(&args, self, &common).unwrap();
+        run(&args, self, &common)
     }
     fn add(&self, n: &str) {
         self.profiles(ProfilesCommand::Add { name: n.into() });
@@ -384,6 +391,10 @@ fn a_browser_profile_left_under_a_reserved_name_goes_alone() {
         let storage = StorageName::parse(reserved).unwrap();
         machine.browsers.borrow_mut().push(storage.clone());
         let mut found = Leftovers::new("ex", &cli.load().unwrap()).unwrap();
+        // As `run` does before it asks the host.
+        for own in cli.reserved_names() {
+            found.reserve(own);
+        }
         cli.leftovers(&LeftoversArgs::default(), &mut found)
             .unwrap();
         let listed = found.list().leftovers;
@@ -398,6 +409,13 @@ fn a_browser_profile_left_under_a_reserved_name_goes_alone() {
         }));
         assert!(machine.browsers.borrow().is_empty());
         assert_eq!(machine.vault.names().unwrap(), entries);
+        // Now only the entries are there, and they are no leftover.
+        let again = cli.try_profiles(ProfilesCommand::Leftovers(LeftoversArgs {
+            remove: Some(reserved.into()),
+            force: true,
+            ..LeftoversArgs::default()
+        }));
+        assert_eq!(again.unwrap_err().exit_code(), 4);
     }
 }
 
@@ -559,4 +577,121 @@ fn a_profile_whose_settings_do_not_read_is_still_signed_out_renamed_and_removed(
     cli.remove("adult3");
     assert_eq!(machine.vault.names().unwrap(), ["adult2/session"]);
     assert_eq!(cli.load().unwrap().names().count(), 1);
+}
+
+/// A profile named `drive` from before v0.53.0, stored under that name, in
+/// the vault `pk-cli-drive` keeps its own sign-ins in: removing it, renamed or
+/// not, deletes its entries and none of Drive's.
+#[test]
+fn removing_a_profile_stored_as_drive_keeps_the_drive_sign_ins() {
+    for renamed in [false, true] {
+        let machine = Machine::new();
+        let cli = machine.cli("config.json");
+        write(&cli.path, r#"{"profiles":{"drive":{}}}"#);
+        let drives = ["drive/work/client", "drive/work/token"];
+        for entry in drives {
+            machine.vault.put_json(entry, &"kept").unwrap();
+        }
+        cli.login("drive", "one");
+        machine
+            .vault
+            .put_json("drive/upload/1", &"its own")
+            .unwrap();
+        let n = if renamed { "home" } else { "drive" };
+        if renamed {
+            cli.rename("drive", "home");
+        }
+        assert_eq!(cli.whose(n).as_deref(), Some("one"));
+        cli.remove(n);
+        assert_eq!(machine.vault.names().unwrap(), drives, "renamed: {renamed}");
+        assert!(cli.load().unwrap().is_empty());
+    }
+}
+
+/// What an earlier profile stored as `drive` left is listed and removed; what
+/// `pk-cli-drive` keeps there is neither.
+#[test]
+fn a_leftover_under_drive_is_removed_and_the_drive_sign_ins_stay() {
+    let machine = Machine::new();
+    let cli = machine.cli("config.json");
+    for entry in ["drive/session", "drive/work/token"] {
+        machine.vault.put_json(entry, &"kept").unwrap();
+    }
+    let mut found = Leftovers::new("ex", &cli.load().unwrap()).unwrap();
+    cli.leftovers(&LeftoversArgs::default(), &mut found)
+        .unwrap();
+    assert_eq!(found.list().leftovers[0].entries, 1);
+    cli.profiles(ProfilesCommand::Leftovers(LeftoversArgs {
+        remove: Some("drive".into()),
+        force: true,
+        ..LeftoversArgs::default()
+    }));
+    assert_eq!(machine.vault.names().unwrap(), ["drive/work/token"]);
+}
+
+/// A name this CLI uses itself, under which it cannot say what is whose: the
+/// removal is refused with nothing deleted, and what the error advises works.
+#[test]
+fn a_profile_stored_under_the_cli_s_own_prefix_is_not_removed_blindly() {
+    let machine = Machine::new();
+    let cli = machine.cli("config.json");
+    write(&cli.path, r#"{"profiles":{"upload":{},"adult1":{}}}"#);
+    machine.vault.put_json("upload/1", &"ledger").unwrap();
+    cli.login("upload", "one");
+    cli.login("adult1", "two");
+    cli.rename("upload", "home");
+    let before = (machine.vault.names().unwrap(), cli.file());
+    let err = cli
+        .try_profiles(ProfilesCommand::Remove {
+            name: "home".into(),
+            force: true,
+        })
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    let said = err.remedy().unwrap();
+    assert!(
+        said.contains("`ex auth logout --profile home --forget`"),
+        "{said}"
+    );
+    assert!(said.contains("config file"), "{said}");
+    assert_eq!((machine.vault.names().unwrap(), cli.file()), before);
+
+    // `auth logout --forget` deletes the profile's slot; then the edit.
+    let Slot::Vault(entry) = Slot::of(&cli.load().unwrap(), &name("home"), "session").unwrap()
+    else {
+        panic!("not adopted")
+    };
+    machine.vault.delete(&entry).unwrap();
+    let mut config: serde_json::Value = serde_json::from_str(&cli.file()).unwrap();
+    config["profiles"].as_object_mut().unwrap().remove("home");
+    write(&cli.path, &config.to_string());
+    assert_eq!(cli.whose("adult1").as_deref(), Some("two"));
+    assert_eq!(
+        machine.vault.names().unwrap(),
+        ["adult1/session", "upload/1"]
+    );
+    cli.add("adult2");
+}
+
+/// The sign-in from before profiles was a vault entry under what is also an
+/// earlier profile's storage name.
+#[test]
+fn a_removal_never_takes_the_sign_in_another_profile_adopted() {
+    let machine = Machine::new();
+    let cli = machine.cli("config.json");
+    write(
+        &cli.path,
+        r#"{"profiles":{"work":{},"owner1":{"legacy_credential":"work/signin"}}}"#,
+    );
+    machine.vault.put_json("work/signin", &"owner1's").unwrap();
+    cli.login("work", "work's");
+    let before = (machine.vault.names().unwrap(), cli.file());
+    let remove = || ProfilesCommand::Remove {
+        name: "work".into(),
+        force: true,
+    };
+    let err = cli.try_profiles(remove()).unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert!(err.message().contains("`owner1`"), "{err}");
+    assert_eq!((machine.vault.names().unwrap(), cli.file()), before);
 }

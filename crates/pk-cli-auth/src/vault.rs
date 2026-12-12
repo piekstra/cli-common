@@ -85,6 +85,7 @@ use std::time::{Duration, Instant};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use pk_cli_config::profile::is_library_entry;
 use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::{CliError, Reason, StorageName};
 use pk_cli_secrets::{AskedRead, CredentialStore, QuietRead, Reach, Secret};
@@ -905,12 +906,33 @@ impl Vault {
     /// many files in the vault do not decrypt: those may hold this profile's
     /// entries and are left, since a file that does not decrypt names no
     /// profile.
+    ///
+    /// A profile from before v0.53.0 can be stored as `drive`, where
+    /// `pk-cli-drive` keeps its sign-ins: those stay ([`is_library_entry`]).
+    /// For a name the CLI itself uses for something else, `profiles remove`
+    /// calls `ProfileHost::remove_beside_reserved` and not this.
     pub fn remove_profile(&self, storage: &StorageName) -> Result<ProfileRemoval, CliError> {
+        self.remove_profile_except(storage, |_| false)
+    }
+
+    /// [`remove_profile`](Self::remove_profile), leaving each entry `keep`
+    /// answers `true` for, given what follows `<storage name>/`: for
+    /// `ProfileHost::remove_beside_reserved`, when the CLI keeps something
+    /// that is no profile's under the same first part
+    /// (`client/secret`: `|entry| entry == "secret"`).
+    pub fn remove_profile_except(
+        &self,
+        storage: &StorageName,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<ProfileRemoval, CliError> {
         let prefix = storage.entry("");
         let listing = self.list()?;
         let mut removed = 0;
-        for entry in listing.names.iter().filter(|n| n.starts_with(&prefix)) {
-            if self.delete(entry)? {
+        for name in &listing.names {
+            let own = name
+                .strip_prefix(&prefix)
+                .is_some_and(|entry| !is_library_entry(name) && !keep(entry));
+            if own && self.delete(name)? {
                 removed += 1;
             }
         }

@@ -155,6 +155,28 @@ impl KeyCheck {
         self
     }
 
+    /// The check with its failure, when there is one, as `say` words it. A
+    /// vault's lost or damaged key is
+    /// [`KEY_UNUSABLE`](crate::vault::KEY_UNUSABLE) with general advice
+    /// ([`REMEDY_CLEAR`](crate::vault::REMEDY_CLEAR)); a CLI gives the words
+    /// its other commands use for it, so `auth key` names the same commands.
+    /// With `pk-cli-drive`:
+    ///
+    /// ```ignore
+    /// vault
+    ///     .check_key(&args)?
+    ///     .in_command(&format!("{BIN} auth key --profile {name}"))
+    ///     .map_failure(|e| drive.account(&name).in_commands(e))
+    ///     .emit(json)
+    /// ```
+    ///
+    /// The exit code [`emit`](Self::emit) gives is that of the error `say`
+    /// returns.
+    pub fn map_failure(mut self, say: impl FnOnce(CliError) -> CliError) -> Self {
+        self.failure = self.failure.map(say);
+        self
+    }
+
     /// The one JSON document: this DTO, with the error contract's `error`
     /// object in it on a failure (DESIGN.md §1.4).
     pub fn to_json(&self) -> Value {

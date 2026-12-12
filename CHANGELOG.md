@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.55.0 — 2026-12-12
+
+No signature changed, and nothing new is required.
+
+- **Fixed: `profiles remove` could delete sign-ins that were not the profile's.** A profile from
+  before v0.53.0 is stored under its own name. Named `drive`, its removal deleted every
+  `drive/<Drive profile>/client` and `…/token` that `pk-cli-drive` keeps in the same vault, also
+  after a rename. `Vault::remove_profile` now leaves those.
+- **A CLI that keeps other entries with a `/` in its vault should name them**: the new
+  `ProfileHost::reserved_names`, none by default (`&["client", "upload"]` for `client/secret` and
+  `upload/…`). Until it does, removing an old profile of that name still deletes them. With it,
+  `profiles remove` of a profile stored there is refused (exit 1) with nothing deleted, and the
+  error names the way by hand. A CLI that can tell the entries apart implements
+  `ProfileHost::remove_beside_reserved` with the new `Vault::remove_profile_except`.
+- `profiles add`, `adopt` and `rename` refuse `drive` and the names in `reserved_names` for a
+  profile (exit 2). A profile that has one keeps working and can be renamed away.
+- `profiles remove` refuses (exit 1) a profile stored where the sign-in another profile adopted is
+  kept.
+- `vault_leftovers`: pass `&[]` and name the prefixes in `reserved_names`. One passed here and not
+  named there still works, but panics in a debug build, tests included. What an earlier profile
+  stored as `drive` left is now listed and removed, without `pk-cli-drive`'s entries.
+- New `KeyCheck::map_failure`: `auth key` on a lost or damaged key gives the remedy the CLI's other
+  commands give. With `pk-cli-drive`:
+  `.map_failure(|e| drive.account(&name).in_commands(e))`.
+- New `pk_cli_config::profile::is_library_entry`.
+
 ## v0.54.0 — 2026-12-12
 
 - **`profiles leftovers`** lists what is kept on this machine under storage names no profile of

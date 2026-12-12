@@ -1032,3 +1032,28 @@ fn a_taken_entry_is_deleted_before_the_key_is_read() {
     keys.reconnect();
     assert_eq!(vault.get("home/token").unwrap().unwrap().expose(), "two");
 }
+
+#[test]
+fn a_removed_profile_leaves_what_the_cli_keeps_beside_it() {
+    let tmp = TempDir::new();
+    let vault = tmp.vault_with(&Arc::new(MemoryKeys::new()));
+    for entry in [
+        "client/secret",
+        "client/signin",
+        "client/upload/secret",
+        "drive/client",
+        "drive/work/client",
+        "drive/work/token",
+    ] {
+        vault.put(entry, &secret("x")).unwrap();
+    }
+    let removed = vault
+        .remove_profile_except(&storage("client"), |entry| entry == "secret")
+        .unwrap();
+    assert_eq!(removed.removed, 2);
+    assert_eq!(vault.remove_profile(&storage("drive")).unwrap().removed, 1);
+    assert_eq!(
+        vault.names().unwrap(),
+        ["client/secret", "drive/work/client", "drive/work/token"]
+    );
+}

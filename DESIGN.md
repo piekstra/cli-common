@@ -1381,9 +1381,8 @@ asks, `--wait <SECONDS>` bounds the one read that may. `add` names the
 command.
 
 A CLI implements `ProfileHost::leftovers` with
-`pk_cli_auth::profile::vault_leftovers`, which takes the entries of its own
-that belong to no profile; `pk_cli_browser::named_profiles`, each given to
-`Leftovers::browser_profile`; and `Leftovers::file` for each file or index it
+`pk_cli_auth::profile::vault_leftovers`; `pk_cli_browser::named_profiles`,
+each given to `Leftovers::browser_profile`; and `Leftovers::file` for each file or index it
 names for a storage name. `remove_leftover` gets the `Leftover` listed and
 removes what it says: the browser profile with `forget_named_profile`, first,
 since it can be refused; the vault's entries with
@@ -1391,10 +1390,32 @@ since it can be refused; the vault's entries with
 never `Vault::remove_profile`; and the files.
 
 **Reserved names.** A vault may use a name a profile could have for something
-else: `drive/…` is `pk-cli-drive`'s, `upload/…` may be a CLI's own. No entry
-under it is counted, listed or removed. A browser profile or a file under it
-was an earlier profile's, so it is listed, with `entries` 0, and removed
-alone.
+else. `drive` is reserved in every CLI, since `pk-cli-drive` keeps
+`drive/<Drive profile>/client` and `…/token`. A CLI names its own in
+`ProfileHost::reserved_names` (`&["client", "upload"]` for `client/secret` and
+an upload ledger from before profiles), and that of its sign-in from before
+profiles when it is a vault entry with a `/`.
+
+- `add`, `adopt` and `rename` refuse a reserved name for a profile (exit 2).
+  One that has such a name already, from before v0.55.0, keeps working and can
+  be renamed away. It cannot be renamed back.
+- A profile from before v0.53.0 is stored under its own name, also after a
+  rename, so one can be stored under a reserved name. Removing it never deletes
+  what is not its own. Under `drive`, `Vault::remove_profile` leaves exactly
+  `pk-cli-drive`'s entries (`is_library_entry`). Under a name the CLI reserved,
+  `profiles remove` calls `ProfileHost::remove_beside_reserved`, not
+  `remove_data`. Its default refuses (exit 1) with nothing removed, and names
+  the way by hand: `auth logout --forget` for the sign-in alone, then the
+  profile's entry deleted from the config file. A CLI that can tell its entries
+  apart implements it with `Vault::remove_profile_except`.
+- A profile stored where the sign-in another profile adopted is kept is not
+  removed either (exit 1).
+- `profiles leftovers` leaves out `pk-cli-drive`'s entries, and every entry
+  under a name the CLI reserved. A browser profile or a file under such a name
+  was an earlier profile's, so it is listed, with `entries` 0, and removed
+  alone. `vault_leftovers` still takes prefixes of its own; each must be in
+  `reserved_names` too, and a debug build stops where one is not, since
+  `profiles remove` would not protect it.
 
 **Older releases refuse such a config.** A release before v0.53.0 takes the
 name for the storage name. After a rename it could open another account's
@@ -1421,7 +1442,9 @@ back the copy of the config file made before the first `add`, `adopt` or
 `rename` on v0.53.0 or later. With that copy, **a profile added since is not
 there and needs a new sign-in**, and one removed since is listed with no
 sign-in. Without a copy, removing every profile added or adopted since, and
-renaming the others back, makes the file readable again. **Removing an adopted
+renaming the others back, makes the file readable again (a profile that had a
+reserved name cannot be renamed back to it, so put back its `profiles` key by
+hand). **Removing an adopted
 profile deletes the sign-in from before profiles**, which adoption had left
 where it was, so it then has to be signed in again on the older release; where
 there is a copy of the config from before the adoption, put that back instead
@@ -1485,7 +1508,7 @@ secret in a file of its own:
 | An entry | `PKV1`, a 24-byte random nonce, and the XChaCha20-Poly1305 ciphertext of `{"name", "value"}`, in a file named by the SHA-256 of the name, so no name is on disk in the clear (the hash is unkeyed, so a reader of the owner-only directory could test a guessed name, never read one). The file name is the authenticated data and the decrypted name must be the one asked for, so a file copied over another reads as an error, never as the other entry. An error names the file and never a value |
 | Writes | to a temporary file, synced, renamed over the entry, and the directory synced: a crash leaves the old entry or the new one. Entries are apart, so a write to one never touches another; writes to one entry are serialised the way the CLI already serialises them (a session under `RefreshLock`) |
 | API | `get`, `put`, `delete` (no key needed), `take` and `open_taken` (a delete that keeps the sealed bytes in memory, opened after it, for a logout that also revokes), `contains` (whether an entry's file exists; reads no key and does not decrypt, so an entry sealed with a lost key still counts and `get` reports it), `names` (sorted) and `list` (the names, and apart from them the files that do not decrypt, so one damaged entry leaves the others listed), `get_json` and `put_json` (an entry that does not parse is an error, never `None`, as `CredentialStore::get_json`), `clear` (every entry and the key item, under the key lock: the reset after a lost or damaged key, safe against another run's write in flight), `clear_if_empty` (the key item, only when no entry file is left, looked at and removed under the same lock with no keychain read: what `auth logout --forget` calls after deleting its own profile's entries, so an entry no configured profile names keeps its key) |
-| `auth key` | `Vault::check_key` (`auth-key/v1`, §1.4): the key read from the keychain past the vault's cache, whether or not there are entries. At most one read may raise a dialog, and it is never tried again. On macOS a read with interaction turned off (`SecKeychainSetUserInteractionAllowed`) comes first and says whether a dialog is needed, and another follows a dialog that was answered: macOS does not report the button, and lets this binary read again without asking only after Always Allow. Neither can raise a dialog: macOS refuses them in milliseconds, for the access list, the partition list (a newly built binary) and a locked keychain alike. An item absent from a locked keychain is found absent without asking (`QuietRead::AbsentLocked`, told apart because storing one there would ask to unlock it). `--no-dialog` stops at the first; `--wait` bounds the one that may ask. The CLI dispatches it before anything else that opens the vault. A CLI whose `auth key` takes a profile says so in the remedy: `KeyCheck::in_command("<bin> auth key --profile <NAME>")`, and `QuietLoad::failure_in` for a quiet load; by default both name `auth key` alone. `KeyStore` gains `get_quiet`, `get_asking` and `keychain_service` with defaults that claim nothing, so a CLI's own store around a `CredentialStore` forwards them. A CLI with a keychain item and no vault checks the item with `key::check_item`. A vault's reads go through `pk-keyread` first (`keyread::ViaHelper`), so for a release-signed build a dialog is the helper's, asked once per vault: "macOS asked" then means the helper was granted, and later builds read with no dialog. `helper` and `helper_detail` (§1.4) say what the helper did; `KeyStore::helper` gives them (`keyread::HelperReport`), `None` by default |
+| `auth key` | `Vault::check_key` (`auth-key/v1`, §1.4): the key read from the keychain past the vault's cache, whether or not there are entries. At most one read may raise a dialog, and it is never tried again. On macOS a read with interaction turned off (`SecKeychainSetUserInteractionAllowed`) comes first and says whether a dialog is needed, and another follows a dialog that was answered: macOS does not report the button, and lets this binary read again without asking only after Always Allow. Neither can raise a dialog: macOS refuses them in milliseconds, for the access list, the partition list (a newly built binary) and a locked keychain alike. An item absent from a locked keychain is found absent without asking (`QuietRead::AbsentLocked`, told apart because storing one there would ask to unlock it). `--no-dialog` stops at the first; `--wait` bounds the one that may ask. The CLI dispatches it before anything else that opens the vault. A CLI whose `auth key` takes a profile says so in the remedy: `KeyCheck::in_command("<bin> auth key --profile <NAME>")`, and `QuietLoad::failure_in` for a quiet load; by default both name `auth key` alone. On a lost or damaged key its remedy is `REMEDY_CLEAR`, and a CLI whose other commands name their own gives `auth key` the same with `KeyCheck::map_failure` (with `pk-cli-drive`, `Account::in_commands`). `KeyStore` gains `get_quiet`, `get_asking` and `keychain_service` with defaults that claim nothing, so a CLI's own store around a `CredentialStore` forwards them. A CLI with a keychain item and no vault checks the item with `key::check_item`. A vault's reads go through `pk-keyread` first (`keyread::ViaHelper`), so for a release-signed build a dialog is the helper's, asked once per vault: "macOS asked" then means the helper was granted, and later builds read with no dialog. `helper` and `helper_detail` (§1.4) say what the helper did; `KeyStore::helper` gives them (`keyread::HelperReport`), `None` by default |
 | Remedies | an entry that does not decrypt is `REMEDY_DELETE_ENTRY` (that one sign-in; the others are unaffected); a missing or malformed key is `REMEDY_CLEAR` (`clear` and sign in again), reason `vault_key_unusable` (`KEY_UNUSABLE`), which a CLI matches to name its own commands. A CLI replaces each with its own command |
 | An unreachable keychain | not a lost key. A macOS process that outlived its login session finds no keychain item at all, the key included, and `SecKeychainCopySearchList` fails there with `errSecParam`; a process whose `HOME` is not its user's has no default keychain and finds none of that user's items either (`pk_cli_secrets::reach`). `CredentialStore` believes "no such item", a refusal or a failure only while the search list reads and a default keychain is there (no item is read, so no dialog); otherwise it fails with exit 5, reason `keychain_unreachable`, which advises no sign-out (`reach::unreachable`). `KeyStore::reach` (`CredentialStore`, `ViaHelper` and `Arc` forward it, and so should a CLI's own store around a `CredentialStore`; a store that answers `Unknown` is asked of the keychain directly when its `keychain_service` names one, and is otherwise treated as reachable) is asked again before the vault calls its key missing and before `delete` or `clear` remove anything: while the keychain is unreachable they remove nothing, and `load_key` and `load_key_quietly` fail rather than answer `Missing`. `MemoryKeys::cut_off` stands in for it in tests. `reach::login_session` (`launchctl managername`) says whether the process's session has ended, for a `doctor` row |
 | The key lock | waited for at most 30 seconds (`KEY_WAIT`, `wait_at_most`), then exit 5 naming the file, so a first write stalled on a keychain dialog never hangs another run |
