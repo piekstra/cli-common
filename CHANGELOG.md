@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.49.0 — 2026-12-11
+
+- `pk-cli-auth::otp::GroMailbox` names gro's account with `--profile`, as gro 2.x takes it
+  (DESIGN.md §2.5: no default profile). New `GroMailbox::profile(<name>)`. A mailbox with no profile
+  is refused with exit 2 before gro runs, rather than reading gro's active account. Breaking for a CLI
+  that used `GroMailbox::new()` alone: it now names the mailbox's profile.
+- `GroMailbox::credential_ref` is deprecated. It reads `<service>/<profile>` as `--profile <profile>`.
+  Nothing reaches gro through `GOOGLE_READONLY_CREDENTIAL_REF` any more.
+
 ## v0.48.0 — 2026-12-11
 
 - **Every account is a named profile, and `--profile` is required** (DESIGN.md §1.1, §1.2,

@@ -24,7 +24,7 @@
 //! let code = code_args.resolve()?;
 //! let store = pk_cli_secrets::CredentialStore::for_binary("demo");
 //! let slot = KeychainSlot::new(&store, "pending-login");
-//! let gro = GroMailbox::new();
+//! let gro = GroMailbox::new().profile("work")?; // the mailbox's gro profile
 //! let session = OtpLogin::new("demo", &portal, &slot)
 //!     .mailbox(&gro, MailQuery::new("from:no-reply@example.com")?)
 //!     .interactive(interactive)
