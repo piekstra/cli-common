@@ -192,7 +192,7 @@ pub fn run(
             if common.json {
                 output::json(&serde_json::to_value(&list).map_err(encode)?);
             } else if list.profiles.is_empty() {
-                eprintln!("no profiles; add one with `{bin} profiles add <NAME>`");
+                eprintln!("no profiles; {}", super::first_profile(&bin));
             } else {
                 for entry in &list.profiles {
                     println!("{}", entry.name);
