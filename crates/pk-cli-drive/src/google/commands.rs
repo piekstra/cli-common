@@ -994,6 +994,8 @@ impl DriveCli {
                     status.authenticated = false;
                     problem = Some(ANOTHER_ACCOUNT.to_string());
                 }
+                // The sign-in was not checked, and a new one needs the same key.
+                Err(e) if e.key_not_given() => return Err(e),
                 Err(e) if e.is_auth() => {
                     status.session_valid = Some(false);
                     status.authenticated = false;

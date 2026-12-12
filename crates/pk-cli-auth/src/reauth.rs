@@ -21,14 +21,17 @@
 //! Those rails are identical for every CLI in the family, so they live once,
 //! here, tested — rather than being re-derived per repo.
 
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 
 /// Run `op`; if it fails because the session has lapsed, re-authenticate with
 /// `reauth` and run `op` exactly once more.
 ///
 /// Only an auth error ([`CliError::is_auth`], typed or not) triggers recovery — an
 /// upstream error, a not-found, or a usage error is returned untouched, because retrying those either
-/// changes nothing or repeats a side effect.
+/// changes nothing or repeats a side effect. Nor do the two auth errors that no login
+/// mends: a key the keychain did not give ([`CliError::key_not_given`]), which the login
+/// would need as well, and a sign-in that is another account's
+/// ([`Reason::AccountMismatch`]), which it would replace.
 ///
 /// # Guarantees
 ///
@@ -66,6 +69,7 @@ pub fn with_reauth<T>(
     reauth: impl FnOnce() -> Result<(), CliError>,
 ) -> Result<T, CliError> {
     match op() {
+        Err(e) if e.key_not_given() || e.reason() == Some(Reason::AccountMismatch) => Err(e),
         Err(e) if e.is_auth() => {
             // The login error, when there is one, is the actionable message.
             reauth()?;
@@ -93,6 +97,24 @@ mod tests {
         .unwrap();
         assert_eq!(out, "data");
         assert!(!reauthed.get(), "must not log in when nothing was wrong");
+    }
+
+    /// A login needs the key that was not given, and would replace another
+    /// account's sign-in: the error is returned, and nothing is tried again.
+    #[test]
+    fn what_no_login_mends_never_reauthenticates() {
+        for reason in [Reason::KeyNotRead, Reason::AccountMismatch] {
+            let attempts = Cell::new(0);
+            let e = with_reauth(
+                || {
+                    attempts.set(attempts.get() + 1);
+                    Err::<(), _>(CliError::Auth("no".into()).because(reason))
+                },
+                || panic!("a login was made"),
+            )
+            .unwrap_err();
+            assert_eq!((e.reason(), attempts.get()), (Some(reason), 1));
+        }
     }
 
     /// A producer that types its cause must not lose the retry its exit code earns.

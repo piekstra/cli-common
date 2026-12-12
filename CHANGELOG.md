@@ -26,7 +26,11 @@ sign-in at its provider, and to keep to one account, once in the library.
   nothing once the profile is signed in to another (exit 3, `account_mismatch`). The token's vault
   entry now names its account, so a sign-in whose record in `drive.json` was not written is refused
   too: until now its tokens were used under the other account's name. Earlier releases read the entry
-  and keep the name in it.
+  and keep the name in it. `status` returns the keychain's error when the key was not given. It
+  reported the sign-in as lapsed, exit 0, and advised a new one.
+- **`reauth::with_reauth` does not log in for a key that was not given or for another account's
+  sign-in** (`account_mismatch`). It returns that error. A login needs the same key, or would replace
+  the other account's sign-in.
 - **A damaged keychain item is `credential_unreadable`**: one that is no text, or that Windows keeps in
   parts of which one is missing. It had no reason. For the vault's key it is `vault_key_unusable`, as a
   key that does not parse is. `Slot::held_json` answers `Held::Lost` for it, so a logout can clear it.

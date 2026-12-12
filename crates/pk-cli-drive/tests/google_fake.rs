@@ -3764,6 +3764,16 @@ fn a_key_that_is_not_given_changes_nothing() {
             let e = run(&h, DriveCommand::Client(import), profile).unwrap_err();
             assert!(e.key_not_given(), "{how:?}: {e}");
         }
+        // `status` did not check the sign-in, so it calls it neither valid nor
+        // lapsed, and names no new one.
+        let e = run(&h, DriveCommand::Status(StatusArgs::default()), "home").unwrap_err();
+        let code = match how {
+            Some(Refusal::Denied) => 1,
+            Some(_) => 3,
+            None => 5,
+        };
+        assert!(e.key_not_given() && e.exit_code() == code, "{how:?}: {e}");
+        assert!(!e.to_string().contains("drive login"), "{e}");
         assert!(!h.vault().contains(&client_entry(&name("other"))).unwrap());
         assert!(h.fake.requests().is_empty() && stored());
         assert_eq!(h.profiles().get(&name("home")).unwrap(), record);
