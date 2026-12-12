@@ -448,7 +448,8 @@ fn a_sign_in_kept_under_another_profile_is_not_adopted() {
     assert_eq!(err.exit_code(), 2);
     assert!(err.to_string().contains("under profile `home`"), "{err}");
     let remedy = err.remedy().unwrap();
-    assert!(remedy.contains("profiles add owner1"), "{remedy}");
+    assert!(remedy.contains("add profile `owner1`"), "{remedy}");
+    assert_eq!(err.reason(), Some(KEPT_UNDER_ANOTHER_PROFILE));
     assert_eq!(p, before);
     // Neither is under a profile: no prefix, and only the same letters.
     for free in [

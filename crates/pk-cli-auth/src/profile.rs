@@ -25,12 +25,18 @@ use std::time::Duration;
 use pk_cli_config::profile::command::DropEntry;
 use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{is_library_entry, ProfileName, Profiles, StorageName, StoredProfile};
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::CredentialStore;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::refresh_lock::RefreshLock;
 use crate::vault::{spared, ProfileRemoval, QuietLoad, Vault};
+
+/// Why [`SlotEntry::own`], [`Slot::get_json`] and [`Slot::set_json`] refuse an
+/// entry that is the sign-in another profile adopted
+/// ([`StoredProfile::adopter_of`] names it). The remedy says the way out in
+/// words; a CLI matches this to give it in its own commands.
+pub const ADOPTED_BY_ANOTHER_PROFILE: Reason = Reason::Provider("adopted_by_another_profile");
 
 /// Where one profile's credential lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,7 +81,8 @@ impl SlotEntry {
     }
 
     /// The name, to read or write the entry: `vault.get(entry.own()?)`. Exit
-    /// 1 for one that is another's ([`spared`](Self::spared)), naming both
+    /// 1 for one that is another's ([`spared`](Self::spared)). For one another
+    /// profile adopted ([`ADOPTED_BY_ANOTHER_PROFILE`]) it names both
     /// profiles and the way out: never an answer that reads as signed out,
     /// since signing in would then replace the other account's sign-in.
     pub fn own(&self) -> Result<&str, CliError> {
@@ -92,10 +99,12 @@ impl SlotEntry {
             "profile `{profile}` has no sign-in of its own: the vault entry `{name}` is the one \
              profile `{adopter}` adopted, and was not used"
         ))
+        .because(ADOPTED_BY_ANOTHER_PROFILE)
         .with_remedy(format!(
-            "for that account use `--profile {adopter}`. For another, run `profiles remove \
-             {profile}`, which leaves `{adopter}`'s sign-in and deletes the rest kept for \
-             `{profile}`, then `profiles add {profile}`, and sign it in"
+            "for that account use profile `{adopter}`. For another, remove profile `{profile}`, \
+             which leaves `{adopter}`'s sign-in and deletes the rest kept for `{profile}`, then \
+             add a profile under a new name and sign it in. If the removal is refused, do what \
+             its error says first"
         )))
     }
 }

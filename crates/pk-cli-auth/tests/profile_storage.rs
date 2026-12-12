@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use pk_cli_auth::profile::{
     remove_vault_leftover, store_renewal, store_signin, vault_leftovers, Slot,
+    ADOPTED_BY_ANOTHER_PROFILE,
 };
 use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::{MemoryKeys, Vault};
@@ -67,6 +68,7 @@ struct Cli<'a> {
     path: PathBuf,
     /// The sign-in from before profiles.
     legacy: Cell<&'static str>,
+    reserved: Cell<&'static [&'static str]>,
     /// Another command, run while a removal has deleted and still holds the
     /// lock.
     during_removal: Cell<Option<fn(&Cli<'_>)>>,
@@ -95,6 +97,7 @@ impl Machine {
                 .with_lock_dir(self.dir.path()),
             path,
             legacy: Cell::new("session"),
+            reserved: Cell::new(&["client", "upload"]),
             during_removal: Cell::new(None),
         }
     }
@@ -136,7 +139,7 @@ impl ProfileHost for Cli<'_> {
     /// `client/secret` is the OAuth client every profile uses, and
     /// `upload/…` a ledger from before profiles.
     fn reserved_names(&self) -> &[&str] {
-        &["client", "upload"]
+        self.reserved.get()
     }
     fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
         for storage in self.machine.browsers.borrow().iter() {
@@ -886,9 +889,15 @@ fn a_profile_never_uses_the_sign_in_another_adopted() {
         assert!(text.contains("profile `work`"), "{text}");
         assert!(text.contains("profile `owner1`"), "{text}");
         let remedy = failed.remedy().unwrap();
-        assert!(remedy.contains("--profile owner1"), "{remedy}");
-        assert!(remedy.contains("`profiles remove work`"), "{remedy}");
-        assert!(remedy.contains("`profiles add work`"), "{remedy}");
+        assert_eq!(failed.reason(), Some(ADOPTED_BY_ANOTHER_PROFILE));
+        for part in [
+            "use profile `owner1`",
+            "remove profile `work`",
+            "under a new name",
+            "If the removal is refused",
+        ] {
+            assert!(remedy.contains(part), "{remedy}");
+        }
     }
     assert_eq!(kept(), "owner1's");
     // A renewal that read nothing first writes nothing either.
@@ -909,11 +918,58 @@ fn a_profile_never_uses_the_sign_in_another_adopted() {
     // The way out the error names.
     cli.remove("work");
     assert_eq!(vault.names().unwrap(), ["work/session"]);
-    cli.add("work");
-    assert_eq!(read("work").unwrap(), None);
-    sign_in("work", "work's").unwrap();
-    assert_eq!(read("work").unwrap().as_deref(), Some("work's"));
+    cli.add("home");
+    assert_eq!(read("home").unwrap(), None);
+    sign_in("home", "home's").unwrap();
+    assert_eq!(read("home").unwrap().as_deref(), Some("home's"));
     assert_eq!(read("owner1").unwrap().as_deref(), Some("owner1, renewed"));
+}
+
+/// The same pair in a CLI that follows the rule to reserve the first part of
+/// its sign-in from before profiles: the removal is refused, and its remedy,
+/// then the rest of the way out, ends with two sign-ins.
+#[test]
+fn the_way_out_of_a_shared_sign_in_works_where_its_prefix_is_reserved() {
+    let machine = Machine::new();
+    let cli = pair(&machine);
+    cli.reserved.set(&["work"]);
+    let vault = &machine.vault;
+    let keychain = CredentialStore::new("pk-cli-auth-test.pair-reserved");
+    let read = |n: &str| slot(&cli, n).get_json::<String>(&keychain, vault);
+    assert_eq!(
+        read("work").unwrap_err().reason(),
+        Some(ADOPTED_BY_ANOTHER_PROFILE)
+    );
+
+    let before = (cli.file(), vault.names().unwrap());
+    let refused = cli
+        .try_profiles(ProfilesCommand::Remove {
+            name: "work".into(),
+            force: true,
+        })
+        .unwrap_err();
+    assert_eq!(refused.exit_code(), 1);
+    assert_eq!((cli.file(), vault.names().unwrap()), before);
+    let remedy = refused.remedy().unwrap();
+    assert!(
+        remedy.contains("`ex auth logout --profile work --forget`"),
+        "{remedy}"
+    );
+    cli.logout_forget("work");
+    cli.edit(|profiles| drop(profiles.remove("work").unwrap()));
+
+    // The old name is reserved, so the way out asks for a new one.
+    let same = ProfilesCommand::Add {
+        name: "work".into(),
+    };
+    assert_eq!(cli.try_profiles(same).unwrap_err().exit_code(), 2);
+    cli.add("home");
+    assert_eq!(read("home").unwrap(), None);
+    cli.login("home", "home's");
+    assert_eq!(read("home").unwrap().as_deref(), Some("home's"));
+    assert_eq!(read("owner1").unwrap().as_deref(), Some("owner1's"));
+    // What the removal's remedy says is left.
+    assert!(vault.contains("work/draft").unwrap());
 }
 
 /// `adopt` run while `work` is being removed finds it still configured, so

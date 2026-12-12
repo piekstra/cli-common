@@ -41,7 +41,7 @@ pub use reserved::is_library_entry;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -58,6 +58,12 @@ pub const LEGACY_KEY: &str = "legacy_credential";
 /// profile's name. Beside [`LEGACY_KEY`], and like it never among a CLI's
 /// own settings.
 pub const STORAGE_KEY: &str = "storage_name";
+
+/// Why [`Profiles::adopt_legacy`] refuses a sign-in that is kept under
+/// another profile's storage name. `profiles adopt` matches it to name the
+/// CLI's own command in the remedy; so does a command of the CLI's own that
+/// adopts.
+pub const KEPT_UNDER_ANOTHER_PROFILE: Reason = Reason::Provider("kept_under_another_profile");
 
 /// A profile's name: 1 to [`MAX_LEN`] lowercase ASCII letters, digits, `-`
 /// or `_`, starting with a letter or a digit. Lowercase only, so two names
@@ -298,9 +304,9 @@ impl Profiles {
     /// [`Profiles::legacy_credential`] to find it. Only one profile may own
     /// it. `false` when `name` adopted it already.
     ///
-    /// Exit 2, with nothing changed, for a vault entry under another
-    /// profile's storage name (`work/session`, and a profile stored as
-    /// `work`): the two would share one sign-in. Call it inside the config's
+    /// Exit 2 ([`KEPT_UNDER_ANOTHER_PROFILE`]), with nothing changed, for
+    /// a vault entry under another profile's storage name (`work/session`,
+    /// and a profile stored as `work`): the two would share one sign-in. Call it inside the config's
     /// locked update, as `profiles adopt` does. That profile is configured
     /// until `profiles remove` has deleted what it keeps, so nothing is
     /// adopted from under a removal that is running.
@@ -326,9 +332,10 @@ impl Profiles {
                         "the earlier sign-in `{legacy}` is kept under profile `{other}`, so \
                          profile `{name}` cannot adopt it; nothing was changed"
                     ))
+                    .because(KEPT_UNDER_ANOTHER_PROFILE)
                     .with_remedy(format!(
                         "use profile `{other}` if the sign-in is its own; for another account, \
-                         `profiles add {name}` and sign that in"
+                         add profile `{name}` instead of adopting, and sign it in"
                     )));
                 }
             }

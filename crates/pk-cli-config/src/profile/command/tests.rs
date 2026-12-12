@@ -737,6 +737,9 @@ fn adopt_refuses_what_is_kept_under_another_profile() {
     let err = run(&adopt, &host, &quiet_json()).unwrap_err();
     assert_eq!(err.exit_code(), 2);
     assert!(err.to_string().contains("under profile `work`"), "{err}");
+    assert_eq!(err.reason(), Some(KEPT_UNDER_ANOTHER_PROFILE));
+    let remedy = err.remedy().unwrap();
+    assert!(remedy.contains("`ex profiles add owner1`"), "{remedy}");
     assert_eq!(*host.profiles.borrow(), before);
     assert_eq!(host.saves.get(), 0);
     // Nor while `work` is being removed: it is listed until that is done.

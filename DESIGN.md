@@ -1421,14 +1421,21 @@ profiles when it is a vault entry with a `/`.
   `remove_profile_except`, with the check `remove_beside_reserved` uses.
 - **`adopt` refuses a sign-in kept under another profile's storage name**
   (`work/signin`, and a profile stored as `work`): exit 2, nothing changed,
-  naming that profile. `Profiles::adopt_legacy` checks it, under the config's
-  lock, so a command of the CLI's own that calls it does too. A profile being
+  naming that profile, reason `kept_under_another_profile`
+  (`KEPT_UNDER_ANOTHER_PROFILE`). `Profiles::adopt_legacy` checks it, under the config's
+  lock, so a command of the CLI's own that calls it does too, and matches the
+  reason to name its own commands, as `profiles adopt` does. A profile being
   removed is configured until `drop_entry`, after its data is deleted, so
   nothing is adopted from under a removal.
 - A config an earlier release wrote can have such a pair. The profile that did
   not adopt the entry then neither reads nor writes it: `Slot::get_json` and
-  `Slot::set_json` are exit 1, naming both profiles and the way out
-  (`profiles remove work`, then `profiles add work`). It never reads as signed
+  `Slot::set_json` are exit 1, reason `adopted_by_another_profile`
+  (`ADOPTED_BY_ANOTHER_PROFILE`), naming both profiles and the way out:
+  `<bin> profiles remove work`, then `<bin> profiles add <NEW_NAME>`, and sign
+  that in. A new name, since `work` may be reserved. Where it is, the removal
+  can be refused, and its own remedy (by hand, above) comes first. The error
+  says this in words, as the library has no binary name there; a CLI matches
+  the reason to name its own commands. It never reads as signed
   out, since signing in would replace the other account's sign-in. The profile
   that adopted it works as before. A CLI that calls the vault itself takes the
   name from `SlotEntry::own()`, not from the entry as a `&str`, which is not

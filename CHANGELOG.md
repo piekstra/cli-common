@@ -30,8 +30,12 @@ entry `work/…` while a profile is stored as `work`. `Profiles::adopt_legacy` c
 own command that calls it does too. A profile being removed is listed until what it keeps is
 deleted, so nothing is adopted from under a removal. In a config that has such a pair from an
 earlier release, the profile that did not adopt the entry gets exit 1 from `Slot::get_json` and
-`Slot::set_json`, never "signed out": the error names both profiles and the way out
-(`profiles remove`, then `profiles add`). The one that adopted it works as before.
+`Slot::set_json`, never "signed out": the error names both profiles and the way out, which is
+`<bin> profiles remove <NAME>`, then `<bin> profiles add <NEW_NAME>`. Where that removal is refused,
+its own remedy comes first. The one that adopted it works as before. Both errors have a reason a CLI
+can match to name its own commands: `profile::KEPT_UNDER_ANOTHER_PROFILE` in `pk-cli-config`
+(`kept_under_another_profile`) and `profile::ADOPTED_BY_ANOTHER_PROFILE` in `pk-cli-auth`
+(`adopted_by_another_profile`).
 
 - **Fixed: `profiles remove` could delete sign-ins that were not the profile's.** A profile from
   before v0.53.0 is stored under its own name. Named `drive`, its removal deleted every

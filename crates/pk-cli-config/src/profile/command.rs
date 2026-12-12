@@ -46,7 +46,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 use super::leftovers::{self, Leftover, Leftovers, LeftoversArgs};
-use super::{reserved, FlagHelp, ProfileName, Profiles, StoredProfile};
+use super::{reserved, FlagHelp, ProfileName, Profiles, StoredProfile, KEPT_UNDER_ANOTHER_PROFILE};
 use crate::ConfigStore;
 
 /// `<bin> profiles …`.
@@ -244,7 +244,10 @@ pub trait ProfileHost {
     /// which leaves any vault entry the logout does not name. So a CLI that
     /// keeps more than a sign-in for a profile implements this: as
     /// `remove_data`, with `pk_cli_auth`'s `Vault::remove_profile_except` in
-    /// place of `remove_profile`.
+    /// place of `Vault::remove_owned`. That leaves the sign-in the profile
+    /// adopted itself, so `gone.legacy_credential()` is deleted by its full
+    /// name as well: `Vault::delete` for a vault entry, the CLI's
+    /// `CredentialStore` for a keychain item.
     fn remove_beside_reserved(
         &self,
         gone: &StoredProfile,
@@ -504,6 +507,13 @@ fn run_as(
             host.update(&mut |profiles| {
                 added = profiles.adopt_legacy(name.clone(), &legacy)?;
                 Ok(())
+            })
+            .map_err(|e| match e.reason() {
+                Some(KEPT_UNDER_ANOTHER_PROFILE) => e.with_remedy(format!(
+                    "use that profile if the sign-in is its own; for another account, add one \
+                     with `{bin} profiles add {name}` and sign it in"
+                )),
+                _ => e,
             })?;
             done(
                 common,
