@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.52.0 — 2026-12-12
+
+pk-cli-drive:
+
+- **Breaking for an exhaustive match: `ProfilesCommand` has a `Rename` variant.**
+- New `profiles rename <FROM> <TO>`: the sign-in, the OAuth client and the record move to the new
+  name with no new sign-in. Refused when `TO` exists or the vault holds entries under it. A rename
+  that stopped partway loses nothing, and running it again finishes it. Addresses, settings and
+  scripts that name the old profile must be changed by hand.
+- `logout --forget` and `profiles remove` delete the vault's key item once the vault holds no entry
+  (`Vault::clear_if_empty`). It used to stay in the keychain. With any entry left, the key stays.
+- Every refusal over a profile lists the configured names: a missing, malformed or unknown
+  `--profile`, the no longer read `<PREFIX>_DRIVE_PROFILE`, a store on a profile that is not
+  configured, and `profiles remove` with no name. The remedy is to pass the flag; `login` is named
+  only for an unknown profile or when none is configured.
+- `client import --from-cli` waits for the other CLI's keychain dialog no longer than this CLI's
+  vault waits for its own (`Vault::bound_key_reads`). It used to wait without limit. A CLI that
+  bounds only its first read, with `load_key`, sets `bound_key_reads` too to be covered.
+- `client import` stores the client under the token-refresh lock, so it cannot interleave with a
+  renewal or a rename.
+- New `DriveCli::require_configured` (the check `DriveCli::drive` makes, for a CLI that confirms
+  before it opens a store) and `DriveCli::configured_names`.
+
+pk-cli-auth:
+
+- New `KeyCheck::in_command` and `QuietLoad::failure_in`: the remedy for a keychain dialog names the
+  CLI's own command, such as `gdrv auth key --profile home`. A CLI whose `auth key` requires
+  `--profile` should use them, since the remedy's bare `auth key` is refused there. The default text
+  is unchanged.
+- New `Vault::key_read_bound`.
+
 ## v0.51.0 — 2026-12-12
 
 - New `Vault::clear_if_empty`: deletes the vault's key item only when no entry is left, deciding and

@@ -144,6 +144,17 @@ impl KeyCheck {
         self.failure.as_ref()
     }
 
+    /// The check with its remedy naming the CLI's own command for `auth key`
+    /// as the person types it. A CLI whose `auth key` takes a profile gives
+    /// `gdrv auth key --profile home`, since `auth key` alone would be refused;
+    /// one whose `auth key` takes none needs no call.
+    pub fn in_command(mut self, auth_key: &str) -> Self {
+        if self.outcome == KeyOutcome::NeedsDialog {
+            self.failure = Some(needs_dialog(auth_key));
+        }
+        self
+    }
+
     /// The one JSON document: this DTO, with the error contract's `error`
     /// object in it on a failure (DESIGN.md §1.4).
     pub fn to_json(&self) -> Value {
@@ -266,7 +277,7 @@ pub fn check_item(
         End::Found(item) => (KeyOutcome::Read, judge(Some(&item)).err()),
         End::Absent => (KeyOutcome::Absent, judge(None).err()),
         End::Refused(status) => (KeyOutcome::Refused, Some(refused(status))),
-        End::NeedsDialog => (KeyOutcome::NeedsDialog, Some(needs_dialog())),
+        End::NeedsDialog => (KeyOutcome::NeedsDialog, Some(needs_dialog("auth key"))),
         End::Unanswered(secs) => (KeyOutcome::NoAnswer, Some(no_answer(secs))),
         End::Failed(e) => (KeyOutcome::Failed, Some(e)),
     };
@@ -341,12 +352,12 @@ fn refused(status: i32) -> CliError {
     )
 }
 
-fn needs_dialog() -> CliError {
+fn needs_dialog(auth_key: &str) -> CliError {
     unread(
         "this build may not read the key until someone answers the keychain's dialog; none was \
          raised"
             .into(),
-        "run `auth key` at the screen without --no-dialog and choose Always Allow",
+        &format!("run `{auth_key}` at the screen without --no-dialog and choose Always Allow"),
     )
 }
 

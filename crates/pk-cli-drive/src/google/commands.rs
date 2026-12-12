@@ -16,7 +16,7 @@ use pk_cli_auth::oauth::{self, AuthorizationCodeFlow, OAuthClient, TokenSet};
 use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::Vault;
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
-use pk_cli_config::profile::{self, ProfileName};
+use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_core::{block_on, confirm, output, CliError, Reason};
 use serde_json::{json, Value};
 
@@ -25,7 +25,7 @@ use super::api::{Api, Retry};
 use super::client::{id_hint, DesktopClient, StoredClient};
 use super::drive::{Drive, DriveSpec};
 use super::endpoints::Endpoints;
-use super::profiles::{client_entry, token_entry, DriveProfile, ProfileStore};
+use super::profiles::{client_entry, token_entry, DriveProfile, ProfileStore, Renaming};
 
 /// A Drive scope a profile asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -255,6 +255,14 @@ struct RequiredFolder {
 pub enum ProfilesCommand {
     /// The Drive profiles (profile-list/v1). Reads no keychain.
     List,
+    /// Rename a Drive profile with its sign-in and its OAuth client. No new
+    /// sign-in. Addresses and settings that name the old one must be changed.
+    Rename {
+        /// The profile's name now.
+        from: String,
+        /// Its new name: 1 to 32 lowercase letters, digits, `-` or `_`.
+        to: String,
+    },
     /// Remove a Drive profile: its sign-in, its OAuth client and its record.
     /// The profile is NAME, or else the one the profile flag names.
     Remove {
@@ -370,7 +378,9 @@ impl DriveCli {
 
     /// Open another family CLI's sign-ins with `open` instead of
     /// [`OtherCli::for_binary`]: a test's, or a CLI's test mode, which keeps
-    /// every vault it touches apart from the real ones.
+    /// every vault it touches apart from the real ones. Either way, reads of
+    /// that vault's key are bounded as this CLI's own vault bounds its
+    /// ([`Vault::bound_key_reads`]), unless it has a bound already.
     pub fn with_other_cli(
         mut self,
         open: impl Fn(&str) -> Result<OtherCli, CliError> + 'static,
@@ -428,20 +438,94 @@ impl DriveCli {
     }
 
     /// A configured Drive profile, named by `given` (`--profile`) alone.
-    /// Missing or unknown is exit 2 naming the configured ones and the
-    /// command that adds one; `<PREFIX>_DRIVE_PROFILE` is no longer read, and
-    /// a run that sets it without the flag is told so.
+    /// Missing, malformed or unknown is exit 2 naming the configured ones.
+    /// The remedy is to pass the flag, or, for a name that is not configured
+    /// or with none configured, the sign-in that adds one.
+    /// `<PREFIX>_DRIVE_PROFILE` is no longer read, and a run that sets it
+    /// without the flag is told so.
     pub fn profile(&self, given: Option<&str>) -> Result<ProfileName, CliError> {
-        let configured = self.store.load()?;
-        #[allow(deprecated)]
-        profile::resolve(given, &self.profile_env(), &configured, &self.bin).map_err(|e| {
-            let hint = match given.map(ProfileName::parse) {
-                Some(Ok(name)) => self.login_command(&name),
-                _ => format!("{} login {} <NAME>", self.command, self.profile_flag),
+        let flag = &self.profile_flag;
+        let names = self.configured_names()?;
+        let pass = format!("pass `{flag} <NAME>`");
+        let Some(raw) = given.filter(|g| !g.is_empty()) else {
+            let env = self.profile_env();
+            let why = if std::env::var_os(&env).is_some_and(|v| !v.is_empty()) {
+                format!("{env} is no longer read: a Drive profile is named by `{flag} <NAME>` only")
+            } else {
+                format!(
+                    "this command acts on an account and needs `{flag} <NAME>`; there is no \
+                     default profile"
+                )
             };
-            CliError::Usage(e.message().to_string())
-                .with_remedy(format!("sign a Drive profile in with `{hint}`"))
+            return Err(CliError::Usage(format!("{why}; {names}")).with_remedy(
+                if self.has_profiles()? {
+                    pass
+                } else {
+                    self.sign_in_one()
+                },
+            ));
+        };
+        let name = ProfileName::parse(raw).map_err(|e| {
+            let remedy = if self.has_profiles().unwrap_or(false) {
+                pass
+            } else {
+                self.sign_in_one()
+            };
+            CliError::Usage(format!("{}; {names}", e.message())).with_remedy(remedy)
+        })?;
+        if self.store.get(&name)?.is_some() {
+            return Ok(name);
+        }
+        Err(
+            CliError::Usage(format!("no Drive profile `{name}`; {names}")).with_remedy(format!(
+                "name a configured profile with `{flag}`, or sign this one in with `{}`",
+                self.login_command(&name)
+            )),
+        )
+    }
+
+    fn sign_in_one(&self) -> String {
+        format!(
+            "sign a Drive profile in with `{} login {} <NAME>`",
+            self.command, self.profile_flag
+        )
+    }
+
+    fn has_profiles(&self) -> Result<bool, CliError> {
+        Ok(!self.store.load()?.is_empty())
+    }
+
+    /// The configured Drive profiles in words, for an error that must list
+    /// them: `configured: adult1, adult2`, or `no Drive profile is
+    /// configured`. Reads `drive.json` alone.
+    pub fn configured_names(&self) -> Result<String, CliError> {
+        let profiles = self.store.load()?;
+        let names: Vec<&str> = profiles.names().map(ProfileName::as_str).collect();
+        Ok(if names.is_empty() {
+            "no Drive profile is configured".into()
+        } else {
+            format!("configured: {}", names.join(", "))
         })
+    }
+
+    /// `name`, from an address or a setting, must be configured: otherwise
+    /// exit 2, reason `no_credential`, naming the configured ones and the
+    /// sign-in that adds it. [`DriveCli::drive`] asks first; a CLI that
+    /// confirms before it opens a store asks before that. Reads `drive.json`
+    /// alone.
+    pub fn require_configured(&self, name: &ProfileName) -> Result<(), CliError> {
+        if self.store.get(name)?.is_some() {
+            return Ok(());
+        }
+        Err(CliError::Usage(format!(
+            "Drive profile `{name}` is not configured on this machine; {}",
+            self.configured_names()?
+        ))
+        .because(Reason::NoCredential)
+        .with_remedy(format!(
+            "name a configured profile, or sign this one in with `{}`",
+            self.login_command(name)
+        )))
     }
 
     /// The token source for a profile.
@@ -470,20 +554,10 @@ impl DriveCli {
         Ok(api)
     }
 
-    /// The store at `spec`. Its profile must be configured: one that is not
-    /// is exit 2 naming the sign-in that adds it. Nothing is read yet.
+    /// The store at `spec`. Its profile must be configured
+    /// ([`DriveCli::require_configured`]). Nothing is read yet.
     pub fn drive(&self, spec: &DriveSpec) -> Result<Drive, CliError> {
-        if self.store.get(spec.profile())?.is_none() {
-            return Err(CliError::Usage(format!(
-                "Drive profile `{}` is not configured on this machine",
-                spec.profile()
-            ))
-            .because(Reason::NoCredential)
-            .with_remedy(format!(
-                "sign it in with `{}`",
-                self.login_command(spec.profile())
-            )));
-        }
+        self.require_configured(spec.profile())?;
         Ok(Drive::new(self.api(spec.profile())?, spec.clone()).temp_prefix(self.bin.clone()))
     }
 
@@ -522,20 +596,24 @@ impl DriveCli {
                 json_mode,
             ),
             DriveCommand::Profiles(ProfilesCommand::List) => self.list(json_mode),
+            DriveCommand::Profiles(ProfilesCommand::Rename { from, to }) => {
+                self.one_name(from, profile)?;
+                self.rename(from, to, json_mode)
+            }
             DriveCommand::Profiles(ProfilesCommand::Remove { name, force }) => {
-                let name = match (name.as_deref(), profile) {
-                    (Some(a), Some(b)) if a != b => {
-                        return Err(CliError::Usage(format!(
-                            "two profiles named: `{a}` and {} `{b}`; name one",
-                            self.profile_flag
-                        )))
+                let flag = profile.filter(|p| !p.is_empty());
+                let name = match (name.as_deref().filter(|n| !n.is_empty()), flag) {
+                    (Some(given), _) => {
+                        self.one_name(given, flag)?;
+                        given
                     }
-                    (Some(a), _) | (None, Some(a)) => a,
+                    (None, Some(given)) => given,
                     (None, None) => {
                         return Err(CliError::Usage(format!(
-                            "name the profile to remove: `{} profiles remove <NAME>`",
-                            self.command
-                        )))
+                            "name the Drive profile to remove; {}",
+                            self.configured_names()?
+                        ))
+                        .with_remedy(format!("run `{} profiles remove <NAME>`", self.command)))
                     }
                 };
                 self.remove(name, *force, interactive, json_mode)
@@ -544,6 +622,18 @@ impl DriveCli {
                 self.folder_create(profile, name, json_mode)
             }
             DriveCommand::Folder(FolderCommand::List) => self.folder_list(profile, json_mode),
+        }
+    }
+
+    /// `given`, a command's own argument, and the profile flag, when both are
+    /// there, must name one profile.
+    fn one_name(&self, given: &str, flag: Option<&str>) -> Result<(), CliError> {
+        match flag.filter(|f| !f.is_empty()) {
+            Some(f) if f != given => Err(CliError::Usage(format!(
+                "two profiles named: `{given}` and {} `{f}`; name one",
+                self.profile_flag
+            ))),
+            _ => Ok(()),
         }
     }
 
@@ -953,10 +1043,9 @@ impl DriveCli {
             }
         }
         let lock = RefreshLock::at(self.lock_path.clone());
-        let signed_out = lock.forget(|| self.vault.delete(&token_entry(&name)))?;
+        let signed_out = self.delete_entries(&lock, &name, args.forget)?;
         if args.forget {
-            self.vault.delete(&client_entry(&name))?;
-            self.store.remove(&name)?;
+            self.drop_record(&name)?;
         }
         let payload = json!({
             "profile": name.as_str(),
@@ -985,6 +1074,185 @@ impl DriveCli {
             );
         });
         Ok(())
+    }
+
+    /// Delete `name`'s tokens, and with `client` its OAuth client. Whether it
+    /// was signed in. A rename that took the sign-in to another name while
+    /// this waited for it is an error: the sign-in is still there.
+    fn delete_entries(
+        &self,
+        lock: &RefreshLock,
+        name: &ProfileName,
+        client: bool,
+    ) -> Result<bool, CliError> {
+        let signed_out = lock.forget(|| {
+            let signed_in = self.vault.delete(&token_entry(name))?;
+            if client {
+                self.vault.delete(&client_entry(name))?;
+            }
+            Ok(signed_in)
+        })?;
+        if self.store.get(name)?.is_none() {
+            return Err(self.gone_meanwhile(name));
+        }
+        Ok(signed_out)
+    }
+
+    /// The last of a profile whose entries are deleted: the vault's key, once
+    /// nothing in the vault needs it, then the record. In that order, a
+    /// failure leaves the profile configured, and running the command again
+    /// finishes it.
+    fn drop_record(&self, name: &ProfileName) -> Result<(), CliError> {
+        self.vault.clear_if_empty()?;
+        if self.store.remove(name)? {
+            Ok(())
+        } else {
+            Err(self.gone_meanwhile(name))
+        }
+    }
+
+    fn gone_meanwhile(&self, name: &ProfileName) -> CliError {
+        CliError::Other(format!(
+            "another command renamed or removed Drive profile `{name}` while this one ran; {}",
+            self.configured_names().unwrap_or_default()
+        ))
+        .with_remedy(format!(
+            "`{} profiles list` shows what is there now; run this again for the new name",
+            self.command
+        ))
+    }
+
+    /// `profiles rename`: every entry stays under a configured name at each
+    /// step, so a run that stops partway leaves nothing behind that
+    /// `profiles list` does not show, and the same command finishes it.
+    ///
+    /// Under the refresh lock, which a renewal, a sign-in and an import take
+    /// too: `to` is recorded with `from`'s record and marked as being renamed
+    /// from it; the entries are copied and read back; `from`'s are deleted;
+    /// `from`'s record and the mark go in one update.
+    fn rename(&self, from: &str, to: &str, json_mode: bool) -> Result<(), CliError> {
+        let from = ProfileName::parse(from)?;
+        let to = ProfileName::parse(to)?;
+        RefreshLock::at(self.lock_path.clone())
+            .hold(|| self.rename_locked(&from, &to))
+            .map_err(|e| self.account(&from).in_commands(e))?;
+        output::emit(
+            json_mode,
+            "profile-change",
+            json!({"action": "renamed", "name": to.as_str(), "from": from.as_str()}),
+            |_| println!("Renamed Drive profile `{from}` to `{to}`."),
+        );
+        eprintln!(
+            "note: an address ({prefix}{from}/…), setting or script that names `{from}` must \
+             name `{to}` now",
+            prefix = super::drive::SPEC_PREFIX
+        );
+        Ok(())
+    }
+
+    fn rename_locked(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
+        let configured = self.store.load()?;
+        let mut resuming = false;
+        for name in configured.names() {
+            let Some(old) = self.renaming_from(&configured, name)? else {
+                continue;
+            };
+            if name == to && old == *from {
+                resuming = true;
+            } else if [from, to].iter().any(|n| *n == name || **n == old) {
+                return Err(CliError::Usage(format!(
+                    "renaming Drive profile `{old}` to `{name}` did not finish; nothing was \
+                     changed"
+                ))
+                .with_remedy(format!(
+                    "run `{} profiles rename {old} {name}` to finish it first",
+                    self.command
+                )));
+            }
+        }
+        if !configured.contains(from) && !resuming {
+            return Err(CliError::Usage(format!(
+                "no Drive profile `{from}` to rename; {}",
+                self.configured_names()?
+            ))
+            .with_remedy("name a configured profile"));
+        }
+        if configured.contains(to) && !resuming {
+            return Err(CliError::Usage(format!(
+                "Drive profile `{to}` exists already; {}",
+                self.configured_names()?
+            ))
+            .with_remedy("choose another name; nothing was changed"));
+        }
+        let entries = [
+            (client_entry(from), client_entry(to)),
+            (token_entry(from), token_entry(to)),
+        ];
+        if !resuming {
+            for (_, target) in &entries {
+                if self.vault.contains(target)? {
+                    return Err(CliError::Usage(format!(
+                        "the vault already holds entries under `{to}`, which is not a \
+                         configured Drive profile; nothing was changed"
+                    ))
+                    .with_remedy("choose another name"));
+                }
+            }
+        }
+        // Read before anything is written: a key that does not read changes
+        // nothing.
+        let mut values = Vec::new();
+        for (source, target) in &entries {
+            if let Some(value) = self.vault.get(source)? {
+                values.push((target, value));
+            }
+        }
+        if !resuming {
+            self.store.update(|profiles| {
+                let record = profiles.settings::<DriveProfile>(from)?;
+                if !profiles.contains(from) || !profiles.add(to.clone()) {
+                    return Err(self.gone_meanwhile(from));
+                }
+                let marked = Renaming {
+                    record,
+                    renaming_from: Some(from.clone()),
+                };
+                profiles.set_settings(to, &marked)
+            })?;
+        }
+        for (target, value) in values {
+            self.vault.put(target, &value)?;
+            if self.vault.get(target)?.as_ref().map(|v| v.expose()) != Some(value.expose()) {
+                return Err(CliError::Other(format!(
+                    "a sign-in copied to Drive profile `{to}` did not read back; `{from}` keeps \
+                     its own"
+                ))
+                .with_remedy(format!(
+                    "run `{} profiles rename {from} {to}` again to finish",
+                    self.command
+                )));
+            }
+        }
+        for (source, _) in &entries {
+            self.vault.delete(source)?;
+        }
+        self.store.update(|profiles| {
+            let mut now = profiles.settings::<Renaming>(to)?;
+            if now.renaming_from.take().as_ref() != Some(from) {
+                return Err(self.gone_meanwhile(to));
+            }
+            profiles.remove(from);
+            profiles.set_settings(to, &now)
+        })
+    }
+
+    /// The profile a rename to `name` started from and did not finish.
+    fn renaming_from(
+        &self,
+        profiles: &Profiles,
+        name: &ProfileName,
+    ) -> Result<Option<ProfileName>, CliError> {
+        Ok(profiles.settings::<Renaming>(name)?.renaming_from)
     }
 
     fn about(&self, given: Option<&str>, json_mode: bool) -> Result<(), CliError> {
@@ -1112,7 +1380,12 @@ impl DriveCli {
                  `--from-profile <NAME>` instead"
             )));
         }
-        let other = (self.other_cli)(bin)?;
+        let mut other = (self.other_cli)(bin)?;
+        // Its key sits behind a dialog of its own: the wait this CLI puts on
+        // its own vault's reads holds for that one too.
+        if let (Some(wait), None) = (self.vault.key_read_bound(), other.vault.key_read_bound()) {
+            other.vault = other.vault.bound_key_reads(wait);
+        }
         let configured = other.profiles.load()?;
         let mut holding = Vec::new();
         for name in configured.names() {
@@ -1170,14 +1443,9 @@ impl DriveCli {
         }
         let configured = self.store.load()?;
         if !configured.contains(&from) {
-            let names: Vec<&str> = configured.names().map(ProfileName::as_str).collect();
             return Err(CliError::Usage(format!(
-                "no Drive profile `{from}` to copy a client from; configured: {}",
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(", ")
-                }
+                "no Drive profile `{from}` to copy a client from; {}",
+                self.configured_names()?
             )));
         }
         let stored = self
@@ -1220,37 +1488,42 @@ impl DriveCli {
                 })?,
         };
         let file = source.file;
-        let mut record = self.store.get(&name)?.unwrap_or_default();
-        let changed = record
-            .client_id
-            .as_deref()
-            .is_some_and(|id| id != client.client_id());
-        if changed && !overwrite {
-            return Err(CliError::Usage(format!(
-                "Drive profile `{name}` already has another OAuth client ({}); nothing was changed",
-                record.client_id.as_deref().map(id_hint).unwrap_or_default()
-            ))
-            .with_remedy(
-                "pass --overwrite to replace it; the profile's sign-in is removed with it",
-            ));
-        }
-        if changed {
-            record.scopes.clear();
-            record.signed_in_at = None;
-        }
-        // The new client and its record first, the old sign-in last: a
-        // failure between leaves a token Google refuses for the new client
-        // (exit 3, naming the sign-in), never a profile that lost its
-        // sign-in while still naming the old client.
-        self.vault
-            .put_json(&client_entry(&name), &client.to_stored())
-            .map_err(|e| self.account(&name).in_commands(e))?;
-        record.client_id = Some(client.client_id().to_string());
-        self.store.put(&name, &record)?;
-        if changed {
-            let lock = RefreshLock::at(self.lock_path.clone());
-            lock.forget(|| self.vault.delete(&token_entry(&name)))?;
-        }
+        // Under the refresh lock, so neither a renewal nor a rename has the
+        // profile half changed meanwhile.
+        RefreshLock::at(self.lock_path.clone()).hold(|| {
+            let mut record = self.store.get(&name)?.unwrap_or_default();
+            let changed = record
+                .client_id
+                .as_deref()
+                .is_some_and(|id| id != client.client_id());
+            if changed && !overwrite {
+                return Err(CliError::Usage(format!(
+                    "Drive profile `{name}` already has another OAuth client ({}); nothing was \
+                     changed",
+                    record.client_id.as_deref().map(id_hint).unwrap_or_default()
+                ))
+                .with_remedy(
+                    "pass --overwrite to replace it; the profile's sign-in is removed with it",
+                ));
+            }
+            if changed {
+                record.scopes.clear();
+                record.signed_in_at = None;
+            }
+            // The new client and its record first, the old sign-in last: a
+            // failure between leaves a token Google refuses for the new client
+            // (exit 3, naming the sign-in), never a profile that lost its
+            // sign-in while still naming the old client.
+            self.vault
+                .put_json(&client_entry(&name), &client.to_stored())
+                .map_err(|e| self.account(&name).in_commands(e))?;
+            record.client_id = Some(client.client_id().to_string());
+            self.store.put(&name, &record)?;
+            if changed {
+                self.vault.delete(&token_entry(&name))?;
+            }
+            Ok(())
+        })?;
         let mut payload = json!({
             "profile": name.as_str(),
             "client": client.id_hint(),
@@ -1295,6 +1568,15 @@ impl DriveCli {
                 "client": record.client_id.as_deref().map(id_hint),
             }));
         }
+        for to in profiles.names() {
+            if let Some(from) = self.renaming_from(&profiles, to)? {
+                eprintln!(
+                    "warning: renaming Drive profile `{from}` to `{to}` did not finish: run `{} \
+                     profiles rename {from} {to}` again",
+                    self.command
+                );
+            }
+        }
         if json_mode {
             output::json(&json!({"schema": "profile-list/v1", "profiles": items}));
         } else if items.is_empty() {
@@ -1329,14 +1611,9 @@ impl DriveCli {
         let name = ProfileName::parse(name)?;
         let configured = self.store.load()?;
         if !configured.contains(&name) {
-            let names: Vec<&str> = configured.names().map(ProfileName::as_str).collect();
             return Err(CliError::Usage(format!(
-                "no Drive profile `{name}`; configured: {}",
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(", ")
-                }
+                "no Drive profile `{name}`; {}",
+                self.configured_names()?
             )));
         }
         confirm::require_confirmable(
@@ -1349,9 +1626,8 @@ impl DriveCli {
             &format!("Remove Drive profile `{name}`, its sign-in and its OAuth client, from this machine?"),
         )?;
         let lock = RefreshLock::at(self.lock_path.clone());
-        lock.forget(|| self.vault.delete(&token_entry(&name)))?;
-        self.vault.delete(&client_entry(&name))?;
-        self.store.remove(&name)?;
+        self.delete_entries(&lock, &name, true)?;
+        self.drop_record(&name)?;
         output::emit(
             json_mode,
             "drive-profile-removed",

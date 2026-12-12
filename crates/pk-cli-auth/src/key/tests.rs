@@ -199,6 +199,11 @@ fn no_dialog_raises_none_and_says_one_is_needed() {
     assert_eq!(blocked.dialog_needed, Some(true));
     assert_eq!(blocked.failure().unwrap().exit_code(), 3);
     assert_eq!(keys.counts(), (0, 1));
+    let remedy = |check: &KeyCheck| check.failure().unwrap().remedy().unwrap().to_string();
+    assert!(remedy(&blocked).contains("`auth key`"));
+    let named = blocked.in_command("gdrv auth key --profile home");
+    assert!(remedy(&named).contains("`gdrv auth key --profile home`"));
+    assert_eq!(named.failure().unwrap().exit_code(), 3);
     // Once a person has answered, it reads.
     assert!(check(&keys, &KeyArgs::default()).read);
     assert!(check(&keys, &no_dialog()).read);
@@ -556,6 +561,13 @@ fn a_load_that_stops_a_command_says_how_it_fails() {
     }
     let remedy = |load: QuietLoad| load.failure().unwrap().remedy().unwrap().to_string();
     assert!(remedy(QuietLoad::NeedsPerson).contains("`auth key`"));
+    assert_eq!(
+        QuietLoad::NeedsPerson
+            .failure_in("gdrv auth key --profile <NAME>")
+            .unwrap()
+            .remedy(),
+        Some("run `gdrv auth key --profile <NAME>` at the screen and choose Always Allow")
+    );
     assert!(remedy(QuietLoad::EmptyLocked).contains("unlock the login keychain"));
     assert_eq!(remedy(QuietLoad::Missing), REMEDY_CLEAR);
     assert!(remedy(QuietLoad::Unsupported).contains("update this CLI"));

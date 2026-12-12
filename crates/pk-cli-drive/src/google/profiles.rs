@@ -29,6 +29,18 @@ pub struct DriveProfile {
     pub signed_in_at: Option<String>,
 }
 
+/// A record as `profiles rename` writes it while it runs: the new name's,
+/// marked with the old one until everything has moved. Any other write of the
+/// record ([`ProfileStore::put`]: a sign-in, an import) drops the mark, and the
+/// profile is then one of its own.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Renaming {
+    #[serde(flatten)]
+    pub(crate) record: DriveProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) renaming_from: Option<ProfileName>,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ProfileFile {
     #[serde(default)]
@@ -131,9 +143,20 @@ impl ProfileStore {
         })
     }
 
-    /// Remove `name`; `false` when it was not there.
+    /// Remove `name`; `false` when it was not there. A profile an unfinished
+    /// rename was making from it is then one of its own.
     pub fn remove(&self, name: &ProfileName) -> Result<bool, CliError> {
-        self.update(|profiles| Ok(profiles.remove(name)))
+        self.update(|profiles| {
+            let names: Vec<ProfileName> = profiles.names().cloned().collect();
+            for other in &names {
+                let mut now = profiles.settings::<Renaming>(other)?;
+                if now.renaming_from.as_ref() == Some(name) {
+                    now.renaming_from = None;
+                    profiles.set_settings(other, &now)?;
+                }
+            }
+            Ok(profiles.remove(name))
+        })
     }
 }
 

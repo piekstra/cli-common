@@ -484,6 +484,14 @@ impl QuietLoad {
     /// A later answer gets its words here, so a CLI that calls this needs no
     /// arm for it.
     pub fn failure(self) -> Option<CliError> {
+        self.failure_in("auth key")
+    }
+
+    /// [`failure`](Self::failure), its remedy naming the CLI's own command
+    /// for `auth key` as the person types it. A CLI whose `auth key` takes a
+    /// profile gives `gdrv auth key --profile <NAME>`, with the name where it
+    /// knows it, since `auth key` alone would be refused.
+    pub fn failure_in(self, auth_key: &str) -> Option<CliError> {
         match self {
             Self::Loaded | Self::Empty => None,
             Self::EmptyLocked => Some(
@@ -499,7 +507,7 @@ impl QuietLoad {
             Self::NeedsPerson => Some(key::unread(
                 "the vault's key cannot be used until someone answers the keychain at the screen"
                     .into(),
-                "run `auth key` at the screen and choose Always Allow",
+                &format!("run `{auth_key}` at the screen and choose Always Allow"),
             )),
             Self::Unsupported => Some(
                 CliError::Keychain(
@@ -613,6 +621,12 @@ impl Vault {
     pub fn bound_key_reads(mut self, wait: Duration) -> Self {
         self.read_bound = Some(wait);
         self
+    }
+
+    /// The bound [`Vault::bound_key_reads`] set, if it did: for a caller that
+    /// opens a second vault and holds its reads to the same wait.
+    pub fn key_read_bound(&self) -> Option<Duration> {
+        self.read_bound
     }
 
     /// Read the key into this vault's cache now, waiting at most `wait` for
