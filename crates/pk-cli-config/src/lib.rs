@@ -195,9 +195,12 @@ impl ConfigStore {
     /// config file linked into a dotfiles checkout leaves no lock file in
     /// the checkout. (Where `~/.config/<app>` itself is a link into one, the
     /// checkout is the app's directory and the lock is in it.) With no home
-    /// directory, or one the lock cannot be created in, it is the config
-    /// file's own directory instead. [`ConfigStore::with_lock_dir`] names
-    /// one directory and has no fallback.
+    /// directory, or where no lock file is there and one cannot be created,
+    /// it is the config file's own directory instead. A lock file that
+    /// exists and will not open, or may exist in a directory that cannot be
+    /// searched, is never worked around: an update that changes something
+    /// fails. [`ConfigStore::with_lock_dir`] names one directory and has no
+    /// fallback.
     ///
     /// **Which.** `<file>.lock` when the config file is in the lock's
     /// directory (the usual `config.json.lock`), else `<file>.<hash>.lock`,
