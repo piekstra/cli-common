@@ -3831,8 +3831,8 @@ fn tokens_of_an_account_the_record_does_not_name_are_not_used() {
     h.profiles().put(&name(PROFILE), &of_first).unwrap();
     for drive in [&started, &h.drive()] {
         let e = refused_for_the_account(&h, drive);
-        assert!(e.message().contains(ANOTHER), "{e}");
-        assert!(e.remedy().unwrap().contains("login"), "{e}");
+        assert!(e.message().contains(ANOTHER));
+        assert!(e.remedy().unwrap().contains("login"));
     }
     // The second write lands: a new run goes on, and the first still does not.
     h.profiles().put(&name(PROFILE), &of_another).unwrap();
