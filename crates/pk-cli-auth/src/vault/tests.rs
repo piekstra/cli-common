@@ -926,3 +926,40 @@ fn a_rename_cut_short_finishes_when_run_again_and_a_conflict_writes_nothing() {
         "a conflict moves nothing"
     );
 }
+
+#[test]
+fn a_damaged_entry_is_counted_and_left_while_the_rest_move_or_go() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let vault = tmp.vault_with(&keys);
+    vault.put("work/token", &secret("t")).unwrap();
+    vault.put("work/refresh", &secret("r")).unwrap();
+    vault.put("home/token", &secret("h")).unwrap();
+    let damaged = vault.entry_path("work/refresh");
+    fs::write(&damaged, b"PKV1 damaged").unwrap();
+
+    let moved = vault.rename_profile("work", "job").unwrap();
+    assert_eq!(
+        moved,
+        ProfileMove {
+            moved: 1,
+            unreadable: 1
+        }
+    );
+    assert_eq!(vault.names().unwrap(), ["home/token", "job/token"]);
+    assert!(
+        damaged.exists(),
+        "a file that does not decrypt is left alone"
+    );
+
+    let removed = vault.remove_profile("job").unwrap();
+    assert_eq!(
+        removed,
+        ProfileMove {
+            moved: 1,
+            unreadable: 1
+        }
+    );
+    assert_eq!(vault.names().unwrap(), ["home/token"]);
+    assert!(damaged.exists());
+}

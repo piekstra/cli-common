@@ -129,9 +129,11 @@ fn profiles_are_added_renamed_listed_and_removed() {
         Some(2)
     );
     assert_eq!(home.run(&["profiles", "add", "Bad"]).status.code(), Some(2));
-    // `rename` and `remove` move the profile's keychain item, which a test
-    // never touches; `pk-cli-config`'s own tests cover them over a stand-in
-    // host. Here: the change document, and the refusal before any read.
+    // `rename` and `remove` move the profile's keychain item, which this
+    // black-box test never touches: the binary's unit tests cover the
+    // example's `Host::rename_data` over an in-memory key store and a temp
+    // browser root. Here: the change document, and the refusal before any
+    // read.
     let out = home.run(&["profiles", "add", "parent", "--json"]);
     let change: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(change["schema"], "profile-change/v1");

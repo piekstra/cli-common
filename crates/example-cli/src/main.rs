@@ -337,7 +337,10 @@ fn credential_account(cfg: &Config, profile: &ProfileName) -> String {
 /// one keychain item per profile.
 struct Host<'a> {
     store: &'a ConfigStore,
-    creds: &'a CredentialStore,
+    creds: &'a dyn KeyStore,
+    /// Moves the browser profile kept for a profile: under the per-user data
+    /// dir in the binary, under a temp root in the tests.
+    rename_browser: &'a dyn Fn(&str, &str) -> Result<bool, BrowserError>,
 }
 
 impl ProfileHost for Host<'_> {
@@ -356,7 +359,7 @@ impl ProfileHost for Host<'_> {
         // The browser profile first: it is the step that refuses (a Chrome
         // still open on it), and refusing before the credential moves
         // leaves everything under the old name.
-        pk_cli_browser::rename_named_profile(BIN, from.as_str(), to.as_str())?;
+        (self.rename_browser)(from.as_str(), to.as_str())?;
         let cfg: Config = self.store.load()?;
         if cfg.profiles.legacy_credential(from).is_some() {
             // The adopted item stays where it is: the profile points at it.
@@ -466,6 +469,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             &Host {
                 store: &store,
                 creds: &creds,
+                rename_browser: &|from, to| pk_cli_browser::rename_named_profile(BIN, from, to),
             },
             &cli.common,
         ),
@@ -960,6 +964,97 @@ fn config(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temp directory of the test's own, removed when it ends.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "example-cli-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn name(n: &str) -> ProfileName {
+        ProfileName::parse(n).unwrap()
+    }
+
+    fn browser_dir(root: &std::path::Path, profile: &str) -> std::path::PathBuf {
+        root.join(format!("piekstra.{BIN}"))
+            .join(format!("browser-profile-{profile}"))
+    }
+
+    /// `Host::rename_data` moves the browser profile first, for a plain
+    /// profile and an adopted one alike; then a plain profile's credential
+    /// is copied and the old one deleted, and an adopted one's stays where
+    /// it is. A run cut short in the credential step finishes when run again.
+    #[test]
+    fn a_rename_moves_the_browser_profile_then_the_credential_and_resumes() {
+        let tmp = Scratch::new("rename");
+        let root = tmp.0.join("browser");
+        let store = ConfigStore::new(BIN).with_override(Some(tmp.0.join("config.json")));
+        let mut profiles = Profiles::default();
+        profiles.add(name("work"));
+        profiles.adopt_legacy(name("old"), "demo").unwrap();
+        let cfg = Config {
+            username: Some("demo".into()),
+            profiles,
+            ..Config::default()
+        };
+        store.save(&cfg).unwrap();
+        for p in ["work", "old"] {
+            std::fs::create_dir_all(browser_dir(&root, p)).unwrap();
+        }
+        let keys = pk_cli_auth::vault::MemoryKeys::new();
+        keys.set("work/demo", &pk_cli_secrets::Secret::new("work-secret"))
+            .unwrap();
+        keys.set("demo", &pk_cli_secrets::Secret::new("legacy-secret"))
+            .unwrap();
+        let rename =
+            |from: &str, to: &str| pk_cli_browser::rename_named_profile_in(&root, BIN, from, to);
+        let host = Host {
+            store: &store,
+            creds: &keys,
+            rename_browser: &rename,
+        };
+
+        // The keychain is out of reach: the browser profile has moved, the
+        // credential has not, and the error says so.
+        keys.cut_off();
+        assert!(host.rename_data(&name("work"), &name("job")).is_err());
+        assert!(browser_dir(&root, "job").is_dir());
+        assert!(!browser_dir(&root, "work").exists());
+        keys.reconnect();
+        assert!(keys.get("work/demo").unwrap().is_some());
+
+        // Run again, it finishes: the browser step finds nothing left to
+        // move, and the credential is copied, then the old one deleted.
+        host.rename_data(&name("work"), &name("job")).unwrap();
+        assert_eq!(
+            keys.get("job/demo").unwrap().unwrap().expose(),
+            "work-secret"
+        );
+        assert!(keys.get("work/demo").unwrap().is_none());
+
+        // An adopted profile's browser profile moves; its credential stays.
+        host.rename_data(&name("old"), &name("owner1")).unwrap();
+        assert!(browser_dir(&root, "owner1").is_dir());
+        assert!(!browser_dir(&root, "old").exists());
+        assert_eq!(keys.get("demo").unwrap().unwrap().expose(), "legacy-secret");
+        assert!(keys.get("owner1/demo").unwrap().is_none());
+    }
 
     /// A config written before the Drive API store can still hold `remote`:
     /// `state` names it rather than reading `data_root` or reporting no store.
