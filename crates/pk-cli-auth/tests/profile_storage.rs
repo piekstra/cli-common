@@ -2,16 +2,17 @@
 //! config file and a vault of the test's own: no case may reach another
 //! account's sign-in.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pk_cli_auth::profile::{store_signin, vault_leftovers, Slot};
+use pk_cli_auth::profile::{remove_vault_leftover, store_signin, vault_leftovers, Slot};
 use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::{MemoryKeys, Vault};
 use pk_cli_config::profile::command::{
     run, update_in, Change, DropEntry, ProfileHost, ProfilesCommand,
 };
-use pk_cli_config::profile::leftovers::{Leftovers, LeftoversArgs};
+use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{
     require, DefaultHelp, ProfileName, Profiles, StorageName, StoredProfile, NEWER_KEY,
 };
@@ -50,6 +51,8 @@ struct Machine {
     dir: tempfile::TempDir,
     vault: Vault,
     keys: Arc<MemoryKeys>,
+    /// The storage names a browser profile is kept under.
+    browsers: RefCell<Vec<StorageName>>,
 }
 
 /// The CLI run with one config file.
@@ -64,7 +67,12 @@ impl Machine {
         let dir = tempfile::tempdir().unwrap();
         let keys = Arc::new(MemoryKeys::new());
         let vault = Vault::new(Arc::clone(&keys), dir.path().join("vault"));
-        Self { dir, vault, keys }
+        Self {
+            dir,
+            vault,
+            keys,
+            browsers: RefCell::default(),
+        }
     }
 
     fn cli(&self, file: &str) -> Cli<'_> {
@@ -107,12 +115,17 @@ impl ProfileHost for Cli<'_> {
             .map(drop)
     }
     fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
-        vault_leftovers(&self.machine.vault, args, &[], found)
+        for storage in self.machine.browsers.borrow().iter() {
+            found.browser_profile(storage.clone());
+        }
+        vault_leftovers(&self.machine.vault, args, &["upload"], found)
     }
-    fn remove_leftover(&self, storage: &StorageName) -> Result<(), CliError> {
+    fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
+        let mut browsers = self.machine.browsers.borrow_mut();
+        browsers.retain(|b| *b != left.storage_name);
         self.machine
             .lock()
-            .forget(|| self.machine.vault.remove_profile(storage))
+            .forget(|| remove_vault_leftover(&self.machine.vault, left))
             .map(drop)
     }
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {
@@ -349,11 +362,43 @@ fn what_is_left_behind_is_never_attached_to_a_new_profile() {
     cli.remove("adult1");
     assert_eq!(machine.vault.names().unwrap().len(), 1);
     cli.profiles(ProfilesCommand::Leftovers(LeftoversArgs {
-        delete: Some(gone.storage().to_string()),
+        remove: Some(gone.storage().to_string()),
         force: true,
         ..LeftoversArgs::default()
     }));
     assert!(machine.vault.names().unwrap().is_empty());
+}
+
+/// An older release's profile named `drive` left its browser profile, and the
+/// vault keeps `drive/…` for `pk-cli-drive`: only the browser profile goes.
+/// The same for a name the CLI uses itself.
+#[test]
+fn a_browser_profile_left_under_a_reserved_name_goes_alone() {
+    let machine = Machine::new();
+    let cli = machine.cli("config.json");
+    let entries = ["drive/work/client", "drive/work/token", "upload/1"];
+    for entry in entries {
+        machine.vault.put_json(entry, &"kept").unwrap();
+    }
+    for reserved in ["drive", "upload"] {
+        let storage = StorageName::parse(reserved).unwrap();
+        machine.browsers.borrow_mut().push(storage.clone());
+        let mut found = Leftovers::new("ex", &cli.load().unwrap()).unwrap();
+        cli.leftovers(&LeftoversArgs::default(), &mut found)
+            .unwrap();
+        let listed = found.list().leftovers;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].storage_name, storage);
+        assert_eq!((listed[0].entries, listed[0].browser_profile), (0, true));
+
+        cli.profiles(ProfilesCommand::Leftovers(LeftoversArgs {
+            remove: Some(reserved.into()),
+            force: true,
+            ..LeftoversArgs::default()
+        }));
+        assert!(machine.browsers.borrow().is_empty());
+        assert_eq!(machine.vault.names().unwrap(), entries);
+    }
 }
 
 #[test]

@@ -23,7 +23,7 @@
 //!   the config entry. Stopped in between, the profile is still listed and
 //!   the same command finishes it.
 //! - `leftovers` lists what is kept under storage names no profile of this
-//!   config has, and deletes one on request ([`leftovers`]).
+//!   config has, and removes one on request ([`leftovers`]).
 //! - `adopt <NAME>` names the sign-in a CLI kept before it had profiles
 //!   ([`ProfileHost::legacy_credential`]) as profile `<NAME>`, leaving the
 //!   credential where it is. A CLI that had profiles from the start uses
@@ -41,8 +41,8 @@ use pk_cli_core::{confirm, output, CliError, CommonArgs};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
-use super::leftovers::{self, Leftovers, LeftoversArgs};
-use super::{FlagHelp, ProfileName, Profiles, StorageName, StoredProfile};
+use super::leftovers::{self, Leftover, Leftovers, LeftoversArgs};
+use super::{FlagHelp, ProfileName, Profiles, StoredProfile};
 use crate::ConfigStore;
 
 /// `<bin> profiles …`.
@@ -75,7 +75,7 @@ pub enum ProfilesCommand {
         force: bool,
     },
     /// What is kept on this machine under storage names no profile of this
-    /// config has (profile-leftovers/v1), and deleting it by that name.
+    /// config has (profile-leftovers/v1), and removing it by that name.
     Leftovers(LeftoversArgs),
     /// Name the sign-in this CLI kept before it had profiles as profile
     /// <NAME>. The credential stays where it is, so the keychain asks for
@@ -116,7 +116,7 @@ pub enum ProfilesWithoutAdopt {
         force: bool,
     },
     /// What is kept on this machine under storage names no profile of this
-    /// config has (profile-leftovers/v1), and deleting it by that name.
+    /// config has (profile-leftovers/v1), and removing it by that name.
     Leftovers(LeftoversArgs),
 }
 
@@ -198,16 +198,23 @@ pub trait ProfileHost {
 
     /// Name every storage name the CLI keeps something under to `found`,
     /// which leaves out the ones this config's profiles have:
-    /// `pk_cli_auth::profile::vault_leftovers` does a vault's, and
-    /// `pk_cli_browser::named_profiles` gives the browser profiles'. `args`
+    /// `pk_cli_auth::profile::vault_leftovers` does a vault's,
+    /// `pk_cli_browser::named_profiles` gives the browser profiles'
+    /// ([`Leftovers::browser_profile`]), and [`Leftovers::file`] takes each
+    /// file or index the CLI names for a storage name. `args`
     /// says what the read of a vault's key may ask of a person. Required, so
     /// that a CLI never reports nothing left when it did not look.
     fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError>;
 
-    /// Delete everything the CLI keeps under `storage`, which no profile of
-    /// this config has, with the same calls [`ProfileHost::remove_data`]
-    /// makes. `profiles leftovers --delete` has asked already.
-    fn remove_leftover(&self, storage: &StorageName) -> Result<(), CliError>;
+    /// Delete what `left` says is there, and nothing it does not say: no
+    /// profile of this config has its storage name, but the vault may use
+    /// that name for something else, whose entries `left` does not count
+    /// ([`Leftovers::reserve`]). So the vault's part goes through
+    /// `pk_cli_auth::profile::remove_vault_leftover`, never
+    /// `Vault::remove_profile`. The browser profile goes first: it is the
+    /// part that can be refused. `profiles leftovers --remove` has asked
+    /// already.
+    fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError>;
 
     /// Where the CLI kept its one sign-in before it had profiles (a keychain
     /// account, a vault entry), when it holds one; `None` when it holds none

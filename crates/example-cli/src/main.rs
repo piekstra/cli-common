@@ -41,7 +41,7 @@ use pk_cli_auth::vault::KeyStore;
 use pk_cli_auth::{key, AuthStatus, KeyArgs, LoginArgs, LogoutArgs, SetCredentialArgs};
 use pk_cli_browser::{BrowserArgs, BrowserError, Capture, Captured, Confirm, HostRule, Launch};
 use pk_cli_config::profile::command::{update_in, Change, DropEntry, ProfileHost, ProfilesCommand};
-use pk_cli_config::profile::leftovers::{Leftovers, LeftoversArgs};
+use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{
     DefaultHelp, FlagHelp, ProfileArg, Profiles, StorageName, StoredProfile,
 };
@@ -418,15 +418,17 @@ impl ProfileHost for Host<'_> {
         Ok(())
     }
     /// The browser profiles alone: a keychain cannot list its items. A CLI
-    /// with a vault calls `pk_cli_auth::profile::vault_leftovers` too.
+    /// with a vault calls `pk_cli_auth::profile::vault_leftovers` too, and
+    /// `remove_vault_leftover` below; one that keeps files by storage name
+    /// names each with `found.file`.
     fn leftovers(&self, _: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
         for storage in (self.browsers)()? {
             found.browser_profile(storage);
         }
         Ok(())
     }
-    fn remove_leftover(&self, storage: &StorageName) -> Result<(), CliError> {
-        (self.forget_browser)(storage)?;
+    fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
+        (self.forget_browser)(&left.storage_name)?;
         Ok(())
     }
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {

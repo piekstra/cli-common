@@ -1359,23 +1359,40 @@ command read wrongly, up to one person's sign-in under another's name.
 
 **What is left behind.** A config made anew, a removal interrupted at the
 wrong moment or an older release can leave entries no profile finds.
-`profiles leftovers` lists them by storage name (`profile-leftovers/v1`:
-`storage_name`, the count of vault `entries`, `browser_profile`, and the
-vault's files that do not decrypt), and `profiles leftovers --delete
-<STORAGE_NAME>` deletes one, after asking (`--force`; exit 6 when it cannot
-ask). Both warn that another `--config` may have a profile stored under that
-name, which the command cannot see; that is why nothing is ever deleted
-unasked. A storage name a profile of this config has is refused (exit 2), and
+`profiles leftovers` lists them by storage name, and `profiles leftovers
+--remove <STORAGE_NAME>` removes one, after asking (`--force`; exit 6 when it
+cannot ask). The documents:
+
+| Document | Fields |
+|---|---|
+| `profile-leftovers/v1` | `leftovers`, sorted by storage name: each `storage_name`, `entries` (the count of vault entries), `browser_profile` (whether there is one), `files` (the count of files and indexes the CLI keeps under that name). `unreadable`: the count of the vault's files that do not decrypt, which name no profile. The text table has the columns of `leftovers` |
+| `profile-leftover-removed/v1` | `storage_name`, the one whose data was removed |
+
+Both commands warn that another `--config` may have a profile stored under that
+name, which they cannot see; that is why nothing is ever removed unasked. A storage name a profile of this config has is refused (exit 2), and
 so is the vault prefix of an adopted sign-in. While a profile's `storage_name`
 or `legacy_credential` does not read, the whole command is refused (exit 1):
 what that profile keeps would look like a leftover. A keychain item cannot be
 listed, so one that an adopted profile left is not found.
 Listing reads the vault's key, under `auth key`'s rules: `--no-dialog` never
 asks, `--wait <SECONDS>` bounds the one read that may. `add` names the
-command. A CLI implements `ProfileHost::leftovers` with
+command.
+
+A CLI implements `ProfileHost::leftovers` with
 `pk_cli_auth::profile::vault_leftovers`, which takes the entries of its own
-that belong to no profile, and `pk_cli_browser::named_profiles`; and
-`remove_leftover` with what `remove_data` calls.
+that belong to no profile; `pk_cli_browser::named_profiles`, each given to
+`Leftovers::browser_profile`; and `Leftovers::file` for each file or index it
+names for a storage name. `remove_leftover` gets the `Leftover` listed and
+removes what it says: the browser profile with `forget_named_profile`, first,
+since it can be refused; the vault's entries with
+`pk_cli_auth::profile::remove_vault_leftover` inside `RefreshLock::forget`,
+never `Vault::remove_profile`; and the files.
+
+**Reserved names.** A vault may use a name a profile could have for something
+else: `drive/…` is `pk-cli-drive`'s, `upload/…` may be a CLI's own. No entry
+under it is counted, listed or removed. A browser profile or a file under it
+was an earlier profile's, so it is listed, with `entries` 0, and removed
+alone.
 
 **Older releases refuse such a config.** A release before v0.53.0 takes the
 name for the storage name. After a rename it could open another account's

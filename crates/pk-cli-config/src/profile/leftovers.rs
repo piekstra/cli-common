@@ -1,13 +1,13 @@
 //! `profiles leftovers`: what is kept on this machine under storage names no
-//! profile of this config has, and deleting it by storage name.
+//! profile of this config has, and removing it by storage name.
 //!
 //! Something is left behind when a config is made anew, when a removal is
 //! interrupted at the wrong moment, or by an older release. No profile ever
-//! finds it, so it does no harm but stay. Nothing deletes it unasked:
+//! finds it, so it does no harm but stay. Nothing removes it unasked:
 //! another `--config` may have a profile stored under that name, and this
 //! command cannot see it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pk_cli_core::{confirm, output, CliError, CommonArgs};
 use serde::{Deserialize, Serialize};
@@ -20,11 +20,12 @@ use super::{ProfileName, Profiles, StorageName, LEGACY_KEY};
 /// one and never again.
 #[derive(clap::Args, Debug, Default, Clone)]
 pub struct LeftoversArgs {
-    /// Delete what is kept under this storage name. Asks first.
+    /// Remove what is kept under this storage name. Asks first
+    /// (profile-leftover-removed/v1).
     #[arg(long, value_name = "STORAGE_NAME")]
-    pub delete: Option<String>,
-    /// Delete without asking.
-    #[arg(long, requires = "delete")]
+    pub remove: Option<String>,
+    /// Remove without asking.
+    #[arg(long, requires = "remove")]
     pub force: bool,
     /// Raise no keychain dialog: exit 3 if reading the key would need one.
     #[arg(long)]
@@ -58,9 +59,60 @@ impl LeftoverList {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Leftover {
     pub storage_name: StorageName,
-    /// Vault entries.
+    /// Vault entries. None is counted under a name the vault uses for
+    /// something else ([`Leftovers::reserve`]).
     pub entries: usize,
     pub browser_profile: bool,
+    /// Files and indexes the CLI keeps under the storage name.
+    pub files: usize,
+}
+
+impl Leftover {
+    const COLUMNS: [&'static str; 4] = ["storage_name", "entries", "browser_profile", "files"];
+
+    /// What is there, for the question before it is removed.
+    fn what(&self) -> String {
+        let count = |n: usize, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {many}")),
+        };
+        [
+            count(self.entries, "vault entry", "vault entries"),
+            self.browser_profile.then(|| "a browser profile".into()),
+            count(self.files, "file", "files"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+}
+
+/// `profiles leftovers --remove <STORAGE_NAME> --json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LeftoverRemoved {
+    pub schema: String,
+    pub storage_name: StorageName,
+}
+
+impl LeftoverRemoved {
+    pub const SCHEMA: &'static str = "profile-leftover-removed/v1";
+
+    fn new(storage_name: StorageName) -> Self {
+        Self {
+            schema: Self::SCHEMA.to_string(),
+            storage_name,
+        }
+    }
+}
+
+/// What was found under one storage name.
+#[derive(Debug, Default)]
+struct Found {
+    entries: usize,
+    browser_profile: bool,
+    files: usize,
 }
 
 /// What [`ProfileHost::leftovers`] finds, less what a profile of this config
@@ -69,7 +121,11 @@ pub struct Leftover {
 pub struct Leftovers {
     /// What a profile uses, and which profile.
     used: BTreeMap<String, ProfileName>,
-    found: BTreeMap<StorageName, (usize, bool)>,
+    /// What the vault uses for something that is no profile's.
+    reserved: BTreeSet<String>,
+    found: BTreeMap<StorageName, Found>,
+    /// `<bin> profiles leftovers`.
+    command: String,
     unreadable: usize,
 }
 
@@ -77,8 +133,9 @@ impl Leftovers {
     /// What `profiles` use, which is never a leftover: their storage names,
     /// and the prefix of an adopted sign-in that is a vault entry. A profile
     /// whose storage name or adopted sign-in does not read is an error: what
-    /// it keeps would look like a leftover.
-    pub fn new(profiles: &Profiles) -> Result<Self, CliError> {
+    /// it keeps would look like a leftover. `bin` is
+    /// [`ProfileHost::bin`], for remedies.
+    pub fn new(bin: &str, profiles: &Profiles) -> Result<Self, CliError> {
         let mut used = BTreeMap::new();
         for (name, entry) in &profiles.0 {
             let stored = profiles.stored(name)?;
@@ -95,22 +152,43 @@ impl Leftovers {
         }
         Ok(Self {
             used,
+            reserved: BTreeSet::new(),
             found: BTreeMap::new(),
+            command: format!("{bin} profiles leftovers"),
             unreadable: 0,
         })
+    }
+
+    /// This command as the person types it, `<bin> profiles leftovers`.
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// The vault's entries under `prefix` are no profile's, though it could
+    /// be a storage name: none is counted, so none is removed. A browser
+    /// profile or a file under it is an earlier profile's and still listed.
+    pub fn reserve(&mut self, prefix: &str) {
+        self.reserved.insert(prefix.to_string());
     }
 
     /// A vault entry kept under `storage`.
     pub fn entry(&mut self, storage: StorageName) {
         if let Some(found) = self.found(storage) {
-            found.0 += 1;
+            found.entries += 1;
         }
     }
 
     /// A browser profile kept under `storage`.
     pub fn browser_profile(&mut self, storage: StorageName) {
         if let Some(found) = self.found(storage) {
-            found.1 = true;
+            found.browser_profile = true;
+        }
+    }
+
+    /// A file or an index kept under `storage`: call it once for each.
+    pub fn file(&mut self, storage: StorageName) {
+        if let Some(found) = self.found(storage) {
+            found.files += 1;
         }
     }
 
@@ -119,7 +197,7 @@ impl Leftovers {
         self.unreadable += files;
     }
 
-    fn found(&mut self, storage: StorageName) -> Option<&mut (usize, bool)> {
+    fn found(&mut self, storage: StorageName) -> Option<&mut Found> {
         (!self.used.contains_key(storage.as_str())).then(|| self.found.entry(storage).or_default())
     }
 
@@ -129,11 +207,16 @@ impl Leftovers {
             leftovers: self
                 .found
                 .iter()
-                .map(|(storage_name, &(entries, browser_profile))| Leftover {
+                .map(|(storage_name, found)| Leftover {
                     storage_name: storage_name.clone(),
-                    entries,
-                    browser_profile,
+                    entries: match self.reserved.contains(storage_name.as_str()) {
+                        true => 0,
+                        false => found.entries,
+                    },
+                    browser_profile: found.browser_profile,
+                    files: found.files,
                 })
+                .filter(|l| l.entries > 0 || l.browser_profile || l.files > 0)
                 .collect(),
             unreadable: self.unreadable,
         }
@@ -149,19 +232,15 @@ pub(super) fn run(
     common: &CommonArgs,
 ) -> Result<(), CliError> {
     let bin = host.bin();
-    let Some(wanted) = &args.delete else {
+    let Some(wanted) = &args.remove else {
         let list = look(args, host)?.list();
         if common.json {
-            output::json(&serde_json::to_value(&list).map_err(super::command::encode)?);
+            output::json(&value(&list)?);
             return Ok(());
         }
-        for left in &list.leftovers {
-            let browser = if left.browser_profile {
-                ", a browser profile"
-            } else {
-                ""
-            };
-            println!("{}  {} stored{browser}", left.storage_name, left.entries);
+        // An empty list prints no row, as every list does.
+        if !list.leftovers.is_empty() {
+            output::table(&rows(&list)?);
         }
         if common.quiet {
             return Ok(());
@@ -170,8 +249,8 @@ pub(super) fn run(
             eprintln!("found nothing that no profile of this config has");
         } else {
             eprintln!(
-                "no profile of this config has these. Before deleting one with `{bin} profiles \
-                 leftovers --delete <STORAGE_NAME>`: {SHARED}"
+                "no profile of this config has these. Before removing one with `{bin} profiles \
+                 leftovers --remove <STORAGE_NAME>`: {SHARED}"
             );
         }
         if list.unreadable > 0 {
@@ -187,44 +266,59 @@ pub(super) fn run(
     confirm::require_confirmable(
         args.force,
         common.interactive(),
-        &format!("deleting what is kept under `{storage}`"),
+        &format!("removing what is kept under `{storage}`"),
     )?;
     refuse_used(host, &storage)?;
-    if !look(args, host)?.found.contains_key(&storage) {
+    let left = look(args, host)?.list().leftovers;
+    let Some(left) = left.into_iter().find(|l| l.storage_name == storage) else {
         return Err(
             CliError::NotFound(format!("nothing is kept under `{storage}`"))
                 .with_remedy(format!("`{bin} profiles leftovers` lists what is")),
         );
-    }
+    };
     confirm::confirm(
         args.force,
-        &format!("Delete what is kept under `{storage}`? This cannot be undone, and {SHARED}."),
+        &format!(
+            "Remove what is kept under `{storage}` ({})? This cannot be undone, and {SHARED}.",
+            left.what()
+        ),
     )?;
     // A person can take a while to answer.
     refuse_used(host, &storage)?;
-    host.remove_leftover(&storage)?;
-    output::emit(
-        common.json,
-        "profile-leftover-deleted",
-        serde_json::json!({ "storage_name": storage }),
-        |_| {
-            if !common.quiet {
-                eprintln!("deleted what was kept under `{storage}`");
-            }
-        },
-    );
+    host.remove_leftover(&left)?;
+    if common.json {
+        output::json(&value(&LeftoverRemoved::new(storage))?);
+    } else if !common.quiet {
+        eprintln!("removed what was kept under `{storage}`");
+    }
     Ok(())
 }
 
 fn look(args: &LeftoversArgs, host: &impl ProfileHost) -> Result<Leftovers, CliError> {
-    let mut found = Leftovers::new(&host.load()?)?;
+    let mut found = Leftovers::new(host.bin(), &host.load()?)?;
     host.leftovers(args, &mut found)?;
     Ok(found)
 }
 
+fn value(v: &impl Serialize) -> Result<serde_json::Value, CliError> {
+    serde_json::to_value(v).map_err(super::command::encode)
+}
+
+/// The text table's rows: the JSON's fields, in its order.
+fn rows(list: &LeftoverList) -> Result<Vec<serde_json::Value>, CliError> {
+    let items = list.leftovers.iter().map(value);
+    Ok(output::table_view(
+        &items.collect::<Result<Vec<_>, _>>()?,
+        &Leftover::COLUMNS,
+    ))
+}
+
 /// Refuse a storage name that a profile uses, by the config as it is now.
 fn refuse_used(host: &impl ProfileHost, storage: &StorageName) -> Result<(), CliError> {
-    match Leftovers::new(&host.load()?)?.used.get(storage.as_str()) {
+    match Leftovers::new(host.bin(), &host.load()?)?
+        .used
+        .get(storage.as_str())
+    {
         None => Ok(()),
         Some(name) => Err(CliError::Usage(format!(
             "`{storage}` is where profile `{name}` is stored, not a leftover"
@@ -235,3 +329,6 @@ fn refuse_used(host: &impl ProfileHost, storage: &StorageName) -> Result<(), Cli
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests;

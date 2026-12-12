@@ -21,14 +21,14 @@
 use std::time::Duration;
 
 use pk_cli_config::profile::command::DropEntry;
-use pk_cli_config::profile::leftovers::{Leftovers, LeftoversArgs};
+use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_core::CliError;
 use pk_cli_secrets::CredentialStore;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::refresh_lock::RefreshLock;
-use crate::vault::{QuietLoad, Vault};
+use crate::vault::{ProfileRemoval, QuietLoad, Vault};
 
 /// Where one profile's credential lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,7 +217,7 @@ pub fn remove_with_browser<T, E: Into<CliError>>(
 }
 
 /// What other crates keep in a CLI's vault under a first part that is no
-/// storage name: `pk-cli-drive`'s `drive/<its own profile>/…`.
+/// profile's: `pk-cli-drive`'s `drive/<its own profile>/…`.
 const SHARED_PREFIXES: [&str; 1] = ["drive"];
 
 /// The vault's part of `profiles leftovers`: every entry `<storage name>/…`.
@@ -225,7 +225,9 @@ const SHARED_PREFIXES: [&str; 1] = ["drive"];
 /// no profile: an upload ledger from before profiles (`upload`), or the
 /// sign-in from before profiles while no profile has adopted it. An entry
 /// with no `/`, or whose first part is no storage name (`_shared/…`), is left
-/// out already.
+/// out already. They are reserved in `found` ([`Leftovers::reserve`]), so
+/// [`remove_vault_leftover`] leaves them too when an earlier profile's browser
+/// profile has the same name.
 ///
 /// Reading the names needs the vault's key, so `args` is obeyed as `auth key`
 /// obeys it: `--no-dialog` fails with exit 3 rather than ask, `--wait` bounds
@@ -237,10 +239,21 @@ pub fn vault_leftovers(
     not_profiles: &[&str],
     found: &mut Leftovers,
 ) -> Result<(), CliError> {
+    for prefix in SHARED_PREFIXES.iter().chain(not_profiles) {
+        found.reserve(prefix);
+    }
     let failure = if args.no_dialog {
         match vault.load_key_quietly()? {
             // Nothing is stored, which is all that is asked here.
             QuietLoad::EmptyLocked => None,
+            // `auth key` may not be this CLI's, or may want a profile.
+            asks @ (QuietLoad::NeedsPerson | QuietLoad::Unsupported) => asks.failure().map(|e| {
+                e.with_remedy(format!(
+                    "run `{}` at the screen without `--no-dialog`, and answer the keychain \
+                         with Always Allow",
+                    found.command()
+                ))
+            }),
             other => other.failure(),
         }
     } else if let Some(seconds) = args.wait {
@@ -253,15 +266,23 @@ pub fn vault_leftovers(
     }
     let listing = vault.list()?;
     for (first, _) in listing.names.iter().filter_map(|n| n.split_once('/')) {
-        if SHARED_PREFIXES.contains(&first) || not_profiles.contains(&first) {
-            continue;
-        }
         if let Ok(storage) = StorageName::parse(first) {
             found.entry(storage);
         }
     }
     found.unreadable(listing.unreadable.len());
     Ok(())
+}
+
+/// The vault's part of `ProfileHost::remove_leftover`, inside
+/// [`RefreshLock::forget`]: deletes the entries [`vault_leftovers`] counted.
+/// With none counted it does not touch the vault, so a browser profile left
+/// under a name the vault uses for something else (`drive`) goes alone.
+pub fn remove_vault_leftover(vault: &Vault, left: &Leftover) -> Result<ProfileRemoval, CliError> {
+    if left.entries == 0 {
+        return Ok(ProfileRemoval::default());
+    }
+    vault.remove_profile(&left.storage_name)
 }
 
 #[cfg(test)]

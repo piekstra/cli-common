@@ -1,4 +1,5 @@
 use super::*;
+use crate::profile::StorageName;
 use std::cell::{Cell, RefCell};
 
 /// Another command's write, landing while `remove_data` runs unlocked.
@@ -67,10 +68,14 @@ impl ProfileHost for Host {
         for kept in self.kept.borrow().iter() {
             found.entry(StorageName::parse(kept).unwrap());
         }
+        // The question is answered after this and before `remove_leftover`.
+        self.concurrent_write();
         Ok(())
     }
-    fn remove_leftover(&self, storage: &StorageName) -> Result<(), CliError> {
-        self.kept.borrow_mut().retain(|k| k != storage.as_str());
+    fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
+        self.kept
+            .borrow_mut()
+            .retain(|k| k != left.storage_name.as_str());
         Ok(())
     }
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {
@@ -429,7 +434,7 @@ fn leftovers_are_what_no_profile_has_and_go_only_by_name_on_request() {
         .map(String::from)
         .to_vec();
     let look = || {
-        let mut found = Leftovers::new(&host.profiles.borrow()).unwrap();
+        let mut found = Leftovers::new("ex", &host.profiles.borrow()).unwrap();
         host.leftovers(&LeftoversArgs::default(), &mut found)
             .unwrap();
         found.browser_profile(StorageName::parse("old").unwrap());
@@ -441,33 +446,33 @@ fn leftovers_are_what_no_profile_has_and_go_only_by_name_on_request() {
         json!({
             "schema": "profile-leftovers/v1",
             "leftovers": [
-                {"storage_name": "old", "entries": 1, "browser_profile": true},
-                {"storage_name": "work.0", "entries": 2, "browser_profile": false}
+                {"storage_name": "old", "entries": 1, "browser_profile": true, "files": 0},
+                {"storage_name": "work.0", "entries": 2, "browser_profile": false, "files": 0}
             ],
             "unreadable": 0
         })
     );
 
-    let delete = |storage: &str, force: bool| {
+    let remove = |storage: &str, force: bool| {
         let args = LeftoversArgs {
-            delete: Some(storage.into()),
+            remove: Some(storage.into()),
             force,
             ..LeftoversArgs::default()
         };
         run(&ProfilesCommand::Leftovers(args), &host, &quiet_json())
     };
-    assert_eq!(delete("work.0", false).unwrap_err().exit_code(), 6);
-    let configured = delete(&work, true).unwrap_err();
+    assert_eq!(remove("work.0", false).unwrap_err().exit_code(), 6);
+    let configured = remove(&work, true).unwrap_err();
     assert_eq!(configured.exit_code(), 2);
     assert!(configured.to_string().contains("profile `work`"));
-    let adopted = delete("threads", true).unwrap_err();
+    let adopted = remove("threads", true).unwrap_err();
     assert_eq!(adopted.exit_code(), 2);
     assert!(adopted.to_string().contains("profile `owner1`"));
-    assert_eq!(delete("nobody", true).unwrap_err().exit_code(), 4);
+    assert_eq!(remove("nobody", true).unwrap_err().exit_code(), 4);
     assert_eq!(host.kept.borrow().len(), 5);
-    delete("work.0", true).unwrap();
+    remove("work.0", true).unwrap();
     assert_eq!(*host.kept.borrow(), [work.as_str(), "threads", "old"]);
-    // Listing deletes nothing.
+    // Listing removes nothing.
     run(
         &ProfilesCommand::Leftovers(LeftoversArgs::default()),
         &host,
@@ -478,7 +483,7 @@ fn leftovers_are_what_no_profile_has_and_go_only_by_name_on_request() {
 }
 
 /// What a profile keeps whose entry was damaged by hand would look like a
-/// leftover, so nothing is listed or deleted until it is mended.
+/// leftover, so nothing is listed or removed until it is mended.
 #[test]
 fn leftovers_refuse_a_config_with_a_damaged_profile() {
     for damaged in [
@@ -489,10 +494,10 @@ fn leftovers_refuse_a_config_with_a_damaged_profile() {
         let host = Host::default();
         *host.profiles.borrow_mut() = serde_json::from_str(damaged).unwrap();
         *host.kept.borrow_mut() = vec!["work.0".into()];
-        for delete in [None, Some("work.0".to_string())] {
+        for remove in [None, Some("work.0".to_string())] {
             let args = LeftoversArgs {
-                force: delete.is_some(),
-                delete,
+                force: remove.is_some(),
+                remove,
                 ..LeftoversArgs::default()
             };
             let err = run(&ProfilesCommand::Leftovers(args), &host, &quiet_json()).unwrap_err();
@@ -501,4 +506,24 @@ fn leftovers_refuse_a_config_with_a_damaged_profile() {
         }
         assert_eq!(host.kept.borrow().len(), 1);
     }
+}
+
+/// A profile adopts the earlier sign-in, kept under the same prefix, while
+/// the question waits for its answer: what was asked about is no leftover now.
+#[test]
+fn a_leftover_a_profile_came_to_use_while_the_question_waited_stays() {
+    let host = Host::default();
+    *host.kept.borrow_mut() = vec!["old".into()];
+    host.meanwhile(|p| {
+        p.adopt_legacy(n("adult1"), "old/session").unwrap();
+    });
+    let args = LeftoversArgs {
+        remove: Some("old".into()),
+        force: true,
+        ..LeftoversArgs::default()
+    };
+    let err = run(&ProfilesCommand::Leftovers(args), &host, &quiet_json()).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains("profile `adult1`"), "{err}");
+    assert_eq!(*host.kept.borrow(), ["old"]);
 }

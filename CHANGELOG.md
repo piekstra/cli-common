@@ -3,19 +3,24 @@
 ## v0.54.0 — 2026-12-12
 
 - **`profiles leftovers`** lists what is kept on this machine under storage names no profile of
-  this config has (`profile-leftovers/v1`), and `--delete <STORAGE_NAME>` deletes one after asking
-  (`--force`; exit 6 when it cannot ask). It warns that another `--config` may have a profile
-  stored there. Listing reads the vault's key under `auth key`'s rules: `--no-dialog`, `--wait`.
-  `profiles add` names it.
+  this config has (`profile-leftovers/v1`: vault entries, browser profiles and files), and
+  `--remove <STORAGE_NAME>` removes one after asking (`profile-leftover-removed/v1`; `--force`;
+  exit 6 when it cannot ask). It warns that another `--config` may have a profile stored there.
+  Listing reads the vault's key under `auth key`'s rules: `--no-dialog`, `--wait`. `profiles add`
+  names it.
   It refuses a storage name a profile uses and an adopted sign-in's vault prefix, and refuses
   altogether (exit 1) while a profile's `storage_name` or `legacy_credential` does not read. A
   keychain item cannot be listed, so it does not find one an adopted profile left.
 - **Breaking: `ProfileHost` has two more required methods**, so no CLI reports nothing left without
-  looking. `leftovers(&self, args, found)` calls `pk_cli_auth::profile::vault_leftovers(&vault,
-  args, &["upload"], found)`, whose list is the first part of the CLI's own vault entries that
-  belong to no profile, and `found.browser_profile(…)` for each of
-  `pk_cli_browser::named_profiles(BIN)`. `remove_leftover(&self, storage)` deletes with the calls
-  `remove_data` makes, in `RefreshLock::forget`.
+  looking (DESIGN.md §2.5):
+  - `leftovers(&self, args, found)` calls `pk_cli_auth::profile::vault_leftovers(&vault, args,
+    &["upload"], found)`, whose list is the first part of the CLI's own vault entries that belong
+    to no profile; `found.browser_profile(…)` for each of `pk_cli_browser::named_profiles(BIN)`;
+    and `found.file(…)` for each file or index the CLI names for a storage name.
+  - `remove_leftover(&self, left: &Leftover)` deletes what `left` says is there: the browser
+    profile first, then the vault's entries with `pk_cli_auth::profile::remove_vault_leftover`
+    inside `RefreshLock::forget`, then the files. Not `Vault::remove_profile`: an earlier profile's
+    browser profile may have a name the vault uses for something else, such as `drive`.
 - New `pk_cli_browser::named_profiles` (and `named_profiles_in`, for tests).
 
 ## v0.53.0 — 2026-12-12
