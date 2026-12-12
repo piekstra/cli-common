@@ -463,3 +463,41 @@ fn a_mistyped_prompt_answer_is_exit_2_and_the_login_stays_parked() {
     assert!(slot.peek().is_some(), "resumable with --code");
     assert!(provider.redeemed.borrow().is_empty());
 }
+
+/// A parked login in the vault: a damaged one is nothing parked, and a key that
+/// is lost or was not given is an error.
+#[test]
+fn a_vault_slot_parks_beside_the_sign_ins() {
+    use crate::vault::{MemoryKeys, Refusal, Vault, KEY_UNUSABLE};
+    let dir = tempfile::tempdir().unwrap();
+    let keys = std::sync::Arc::new(MemoryKeys::new());
+    let open = || Vault::new(keys.clone(), dir.path().join("vault"));
+    let vault = open();
+    let entry = "pending/work.0a1b";
+    let slot = VaultSlot::new(&vault, entry);
+    check_slot_contract(&slot);
+    vault
+        .put("work.0a1b/session", &pk_cli_secrets::Secret::new("kept"))
+        .unwrap();
+    slot.save(&ParkedLogin::new("parked", 1_000)).unwrap();
+
+    for how in Refusal::ALL {
+        keys.refuse(how);
+        let fresh = open();
+        let e = VaultSlot::new(&fresh, entry).load().unwrap_err();
+        assert!(e.key_not_given(), "{how:?}");
+        keys.reconnect();
+    }
+    vault
+        .put(entry, &pk_cli_secrets::Secret::new("{nope"))
+        .unwrap();
+    assert_eq!(slot.load().unwrap(), None);
+    slot.clear().unwrap();
+    assert_eq!(vault.names().unwrap(), ["work.0a1b/session"]);
+
+    slot.save(&ParkedLogin::new("parked", 1_000)).unwrap();
+    keys.forget();
+    let fresh = open();
+    let e = VaultSlot::new(&fresh, entry).load().unwrap_err();
+    assert_eq!(e.reason(), Some(KEY_UNUSABLE));
+}

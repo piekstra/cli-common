@@ -45,13 +45,17 @@
 //!
 //! ```no_run
 //! # use pk_cli_core::CliError;
-//! # use pk_cli_auth::refresh_lock::RefreshLock;
-//! # struct Session { refresh_token: String }
+//! # use pk_cli_auth::refresh_lock::{RefreshLock, Renewing};
+//! # struct Session { refresh_token: String, account: String }
+//! # let account = String::new();
 //! # fn read_keychain() -> Result<Session, CliError> { todo!() }
 //! # fn post_grant(_: &Session) -> Result<Session, CliError> { todo!() }
 //! # fn write_keychain(_: &Session) -> Result<(), CliError> { todo!() }
 //! # let presented = String::new();
 //! let session = RefreshLock::for_binary("svc")?.renew(
+//!     // A sign-in to another account may have been stored since this command
+//!     // started: `account` is the one it runs for.
+//!     Renewing::For(&|latest: &Session| Ok(latest.account == account)),
 //!     read_keychain,
 //!     // What the provider just refused was issued against `presented`. If the
 //!     // stored token moved on, another process renewed while this one waited.
@@ -68,9 +72,10 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use pk_cli_core::{lock_file, CliError};
+use pk_cli_core::{lock_file, CliError, Reason};
 
 /// How long a contender waits by default: past the 60 s timeout on
 /// `pk_cli_http`'s clients, so it outlasts a holder whose grant takes all of it.
@@ -80,6 +85,61 @@ pub const DEFAULT_WAIT: Duration = Duration::from_secs(75);
 pub const SIGNIN_PATIENCE: u32 = 4;
 
 const POLL_EVERY: Duration = Duration::from_millis(100);
+
+/// The reason of a logout or removal that deleted what was stored and could not
+/// have the lock: a renewal in flight can store it again, and running the same
+/// command again settles it. An error of [`RefreshLock::forget`],
+/// [`forget_then`](RefreshLock::forget_then) or
+/// [`forget_for_binary`](RefreshLock::forget_for_binary) without it means that
+/// the delete itself failed.
+pub const DELETED_UNSETTLED: Reason = Reason::Provider("deleted_lock_held");
+
+/// Whose session [`RefreshLock::renew`] may go on with. The caller has to say,
+/// since a session of another account looks like any other.
+pub enum Renewing<'a, S> {
+    /// Only one this answers `true` for: it is the account's the command started
+    /// for. Compare what the session says of its account with what was read at
+    /// the start, never with the config as it is now. Its error is returned, for
+    /// a check that has to ask the provider.
+    For(&'a dyn Fn(&S) -> Result<bool, CliError>),
+    /// Any: what `read` reads is kept under a key that names the account (an
+    /// account's id, not a profile's name or storage name), so it can be no
+    /// other's.
+    KeyNamesTheAccount,
+}
+
+impl<S> Renewing<'_, S> {
+    /// Refuse `latest` when it is another account's, as [`RefreshLock::renew`]
+    /// does: for a session read again without the lock.
+    pub fn check(&self, latest: &S) -> Result<(), CliError> {
+        match self {
+            Self::KeyNamesTheAccount => Ok(()),
+            Self::For(same) if same(latest)? => Ok(()),
+            Self::For(_) => Err(CliError::Auth(
+                "this profile was signed in to another account while the command ran; it stopped, \
+                 and nothing was sent for that account"
+                    .into(),
+            )
+            .because(Reason::AccountMismatch)
+            .with_remedy("run the command again to use the account that is signed in now")),
+        }
+    }
+}
+
+/// What [`RefreshLock::forget_settling`] did: the stored session is deleted.
+#[derive(Debug)]
+pub struct Forgotten<T> {
+    /// What the first `delete` answered.
+    pub found: T,
+    /// What the second answered, when another process held the lock and then
+    /// freed it: what that one had stored.
+    pub again: Option<T>,
+    /// Why the delete is not settled, if it is not: the lock was not had, so a
+    /// renewal in flight can store the session again, and `drop_entry` did not
+    /// run. Exit 5, reason [`DELETED_UNSETTLED`]. What follows a logout still
+    /// follows (the browser profile, the provider's side); then return this.
+    pub unsettled: Option<CliError>,
+}
 
 /// The lock every process of one CLI contends on before it renews or replaces
 /// the session it shares with the others. See the [module docs](self).
@@ -113,6 +173,18 @@ impl RefreshLock {
             path: path.into(),
             wait: DEFAULT_WAIT,
         }
+    }
+
+    /// A lock of a test's own, in the system's temporary directory. Tests run at
+    /// once, and two that share a lock file wait for each other, or find it held
+    /// by a test that holds it on purpose.
+    pub fn for_test() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self::at(std::env::temp_dir().join(format!(
+            "pk-cli-refresh-lock-{}-{n}.lock",
+            std::process::id()
+        )))
     }
 
     /// Wait at most `wait` for the lock instead of [`DEFAULT_WAIT`].
@@ -239,7 +311,29 @@ impl RefreshLock {
         delete: impl Fn() -> Result<T, CliError>,
         drop_entry: impl FnOnce() -> Result<(), CliError>,
     ) -> Result<T, CliError> {
-        let settle = |found: T| drop_entry().map(|()| found);
+        let done = self.forget_settling(delete, drop_entry)?;
+        match done.unsettled {
+            None => Ok(done.found),
+            Some(e) => Err(e),
+        }
+    }
+
+    /// [`forget_then`](Self::forget_then), telling a delete that failed from
+    /// one that was done without the lock. An error is `delete`'s, with the
+    /// session still stored, or `drop_entry`'s. One that ran while another
+    /// process kept the lock past the wait is [`Forgotten::unsettled`].
+    pub fn forget_settling<T>(
+        &self,
+        delete: impl Fn() -> Result<T, CliError>,
+        drop_entry: impl FnOnce() -> Result<(), CliError>,
+    ) -> Result<Forgotten<T>, CliError> {
+        let settle = |found: T| {
+            drop_entry().map(|()| Forgotten {
+                found,
+                again: None,
+                unsettled: None,
+            })
+        };
         match self.acquire_within(Duration::ZERO, || {}) {
             Ok(_held) => return settle(delete()?),
             Err(Refused::Broken(why)) => return settle(forget_unlocked(&why, delete)?),
@@ -255,24 +349,40 @@ impl RefreshLock {
         );
         match self.acquire() {
             Ok(_held) => {
-                delete()?;
-                settle(found)
+                let again = Some(delete()?);
+                settle(found).map(|done| Forgotten { again, ..done })
             }
-            Err(Refused::Held(why)) => Err(CliError::Upstream(format!(
-                "the stored session is deleted, but {why}, and a renewal in flight can store it \
-                 again: run the same command again in a minute"
-            ))),
+            Err(Refused::Held(why)) => Ok(Forgotten {
+                found,
+                again: None,
+                unsettled: Some(
+                    CliError::Upstream(format!(
+                        "the stored session is deleted, but {why}, and a renewal in flight can \
+                         store it again: run the same command again in a minute"
+                    ))
+                    .because(DELETED_UNSETTLED),
+                ),
+            }),
             Err(Refused::Broken(why)) => {
-                forget_unlocked(&why, delete)?;
-                settle(found)
+                let again = Some(forget_unlocked(&why, delete)?);
+                settle(found).map(|done| Forgotten { again, ..done })
             }
         }
     }
 
-    /// One renewal under the lock: `read` the stored session, ask `due` whether
+    /// One renewal under the lock: `read` the stored session, check that it is
+    /// still the account's this command runs for (`renewing`), ask `due` whether
     /// it still needs renewing, and if so `grant`, which posts the grant and
     /// stores the result. Returns what `grant` returned, or what `read` found
     /// when another process had already renewed.
+    ///
+    /// A command can run for long, and another can sign the same profile in as
+    /// another account meanwhile. The session it stored is then no renewal of this
+    /// command's: going on with it would read one person's data, or write, as
+    /// another. So what `read` returned is checked before `grant` is called and
+    /// also when nothing is due, and a session for another account is an error
+    /// (exit 3, reason [`Reason::AccountMismatch`]) with nothing sent. A command
+    /// that can go on with the session it has uses [`hold`](Self::hold).
     ///
     /// `due` is the caller's rule: a CLI that renews after the provider refused
     /// a token compares the stored refresh token with the one behind the
@@ -283,12 +393,14 @@ impl RefreshLock {
     /// there, not `store_signin`.
     pub fn renew<S>(
         &self,
+        renewing: Renewing<'_, S>,
         read: impl FnOnce() -> Result<S, CliError>,
         due: impl FnOnce(&S) -> bool,
         grant: impl FnOnce(S) -> Result<S, CliError>,
     ) -> Result<S, CliError> {
         self.hold(|| {
             let latest = read()?;
+            renewing.check(&latest)?;
             if due(&latest) {
                 grant(latest)
             } else {
@@ -370,7 +482,8 @@ fn forget_without_home<T>(
     Err(CliError::Upstream(format!(
         "the stored session is deleted, but {no_home}, so a renewal in another process cannot be \
          ruled out: run this logout again from an environment with a home directory"
-    )))
+    ))
+    .because(DELETED_UNSETTLED))
 }
 
 fn path_under(home: &Path, bin: &str) -> PathBuf {
@@ -391,7 +504,6 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
     use std::time::Instant;
 
@@ -423,6 +535,7 @@ mod tests {
         let read = || Ok(fs::read_to_string(&session).unwrap());
         lock_in(dir)
             .renew(
+                Renewing::KeyNamesTheAccount,
                 read,
                 |latest| latest == FIRST_TOKEN,
                 |latest| {
@@ -523,6 +636,7 @@ mod tests {
                 std::thread::spawn(move || {
                     start.wait();
                     RefreshLock::at(path).renew(
+                        Renewing::KeyNamesTheAccount,
                         || Ok(stored.lock().unwrap().clone()),
                         |latest| latest == FIRST_TOKEN,
                         |_| {
@@ -546,6 +660,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let session = lock_in(dir.path())
             .renew(
+                Renewing::KeyNamesTheAccount,
                 || Ok("dummy-refresh-2".to_string()),
                 |latest| latest == FIRST_TOKEN,
                 |_| panic!("the stored token changed, so no grant may be posted"),
@@ -559,6 +674,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let session = lock_in(dir.path())
             .renew(
+                Renewing::KeyNamesTheAccount,
                 || Ok(FIRST_TOKEN.to_string()),
                 |latest| latest == FIRST_TOKEN,
                 |latest| Ok(format!("{latest}-renewed")),
@@ -651,6 +767,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = lock_in(dir.path())
             .renew(
+                Renewing::KeyNamesTheAccount,
                 || Ok(FIRST_TOKEN.to_string()),
                 |_| true,
                 |_| Err(CliError::Auth("the provider refused it".into())),
@@ -684,8 +801,13 @@ mod tests {
     fn the_file_stays_empty_and_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let lock = lock_in(dir.path());
-        lock.renew(|| Ok(FIRST_TOKEN.to_string()), |_| true, Ok)
-            .unwrap();
+        lock.renew(
+            Renewing::KeyNamesTheAccount,
+            || Ok(FIRST_TOKEN.to_string()),
+            |_| true,
+            Ok,
+        )
+        .unwrap();
         let metadata = fs::metadata(lock.path()).unwrap();
         assert_eq!(metadata.len(), 0, "the lock file must hold no secret");
         #[cfg(unix)]
@@ -930,5 +1052,99 @@ mod tests {
             Some(PathBuf::from("C:\\h"))
         );
         assert_eq!(home(&[("XDG_CONFIG_HOME", "/x")]), None);
+    }
+
+    /// A session stored meanwhile for another account is never gone on with:
+    /// not renewed when it is due, and not handed out when it is not.
+    #[test]
+    fn a_renewal_takes_no_other_accounts_session() {
+        let dir = tempfile::tempdir().unwrap();
+        for due in [true, false] {
+            let grants = std::cell::Cell::new(0);
+            let renew = |account: &'static str| {
+                lock_in(dir.path()).renew(
+                    Renewing::For(&|stored: &(&str, u32)| Ok(stored.0 == "started")),
+                    || Ok((account, 1)),
+                    |_| due,
+                    |latest| {
+                        grants.set(grants.get() + 1);
+                        Ok((latest.0, 2))
+                    },
+                )
+            };
+            let e = renew("another").unwrap_err();
+            assert_eq!(
+                (e.exit_code(), e.reason()),
+                (3, Some(Reason::AccountMismatch))
+            );
+            assert_eq!(grants.get(), 0);
+            assert_eq!(renew("started").unwrap().1, if due { 2 } else { 1 });
+        }
+        // The check can ask the provider, and then its error is the answer.
+        let asks = |_: &u32| Err(CliError::Upstream("HTTP 503".into()));
+        let e = lock_in(dir.path())
+            .renew(
+                Renewing::For(&asks),
+                || Ok(1),
+                |_| true,
+                |_| panic!("renewed"),
+            )
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 5);
+    }
+
+    /// Deleted without the lock, not deleted, and deleted twice are told apart.
+    #[test]
+    fn a_forget_says_what_was_deleted_and_whether_that_is_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = lock_in(dir.path()).wait_at_most(Duration::from_millis(40));
+        let done = free.forget_settling(|| Ok(1), || Ok(())).unwrap();
+        assert_eq!((done.found, done.again), (1, None));
+        assert!(done.unsettled.is_none());
+
+        let holder = lock_in(dir.path());
+        holder
+            .hold(|| {
+                let done = free
+                    .forget_settling(|| Ok(1), || panic!("the entry was dropped"))
+                    .unwrap();
+                let e = done.unsettled.unwrap();
+                assert_eq!((e.exit_code(), e.reason()), (5, Some(DELETED_UNSETTLED)));
+                // As `forget` has always answered, now with the reason.
+                let e = free.forget(|| Ok(1)).unwrap_err();
+                assert_eq!((e.exit_code(), e.reason()), (5, Some(DELETED_UNSETTLED)));
+                let failed = || Err::<(), _>(CliError::Upstream("offline".into()));
+                assert_eq!(free.forget(failed).unwrap_err().reason(), None);
+                Ok(())
+            })
+            .unwrap();
+
+        // Freed during the wait: the second delete's own answer too.
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let holder = lock_in(dir.path());
+        let thread = std::thread::spawn(move || {
+            holder
+                .hold(|| {
+                    held.send(()).unwrap();
+                    gone.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        is_held.recv().unwrap();
+        let runs = std::cell::Cell::new(0);
+        let done = lock_in(dir.path())
+            .forget_settling(
+                || {
+                    runs.set(runs.get() + 1);
+                    let _ = go.send(());
+                    Ok(runs.get())
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        thread.join().unwrap();
+        assert_eq!((done.found, done.again), (1, Some(2)));
     }
 }

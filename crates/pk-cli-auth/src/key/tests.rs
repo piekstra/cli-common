@@ -185,7 +185,7 @@ fn a_refusal_is_exit_3_and_is_not_tried_again() {
     assert_eq!(keys.counts(), (1, 1));
     let failure = refused.failure().unwrap();
     assert_eq!(failure.exit_code(), 3);
-    assert_eq!(failure.reason(), Some(Reason::CredentialUnreadable));
+    assert_eq!(failure.reason(), Some(Reason::KeyNotRead));
     assert!(failure.message().contains("-128"), "{failure}");
     assert!(failure.remedy().unwrap().contains("Always Allow"));
 }
@@ -358,7 +358,7 @@ fn the_json_is_one_document_with_no_key_in_it() {
     assert_eq!(refused["source"], "none");
     assert_eq!(refused["outcome"], "refused");
     assert_eq!(refused["error"]["code"], "auth");
-    assert_eq!(refused["error"]["reason"], "credential_unreadable");
+    assert_eq!(refused["error"]["reason"], "key_not_read");
     assert!(refused["error"]["remedy"].is_string());
     assert!(refused.get("grant").is_none());
     // A driver reads it back, minus what only the producer holds.
@@ -536,7 +536,7 @@ fn a_quiet_load_leaves_an_open_dialog_alone() {
 /// gives, the same in every CLI.
 #[test]
 fn a_load_that_stops_a_command_says_how_it_fails() {
-    let unreadable = Some(Reason::CredentialUnreadable);
+    let unreadable = Some(Reason::KeyNotRead);
     for (failure, exit, reason) in [
         (QuietLoad::NeedsPerson.failure(), 3, unreadable),
         (

@@ -502,6 +502,46 @@ fn a_key_item_that_is_not_a_key_is_an_error() {
     assert!(err.to_string().contains("not a vault key"), "{err}");
 }
 
+/// A key item that is no text, which the keychain read itself refuses.
+struct NotText;
+
+impl KeyStore for NotText {
+    fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+        Err(CliError::Keychain("not UTF-8".into()).because(Reason::CredentialUnreadable))
+    }
+    fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+        panic!("a key was written over it")
+    }
+    fn delete(&self, _: &str) -> Result<bool, CliError> {
+        Ok(true)
+    }
+}
+
+/// The vault's key is lost then, with the remedy of that, as one that does not
+/// parse: it is no damaged entry that a new sign-in replaces.
+#[test]
+fn a_key_item_that_is_no_text_is_a_lost_key() {
+    let tmp = TempDir::new();
+    tmp.vault_with(&Arc::new(MemoryKeys::new()))
+        .put("a", &secret("x"))
+        .unwrap();
+    let vault = || Vault::new(NotText, tmp.0.join("vault"));
+    let lost = |e: &CliError| {
+        assert_eq!(
+            (e.reason(), e.remedy()),
+            (Some(KEY_UNUSABLE), Some(REMEDY_CLEAR))
+        );
+    };
+    match vault().read_key().unwrap() {
+        KeyState::Lost(e) => lost(&e),
+        other => panic!("{other:?}"),
+    }
+    lost(&vault().before_signin().unwrap_err());
+    lost(&vault().get("a").unwrap_err());
+    let check = vault().check_key(&KeyArgs::default()).unwrap();
+    lost(check.failure().unwrap());
+}
+
 #[test]
 fn no_name_or_value_is_on_disk_in_the_clear() {
     let tmp = TempDir::new();
@@ -1143,4 +1183,168 @@ fn a_removed_profile_takes_its_own_adopted_sign_in_and_no_one_else_s() {
             }
         );
     }
+}
+
+/// Puts a keychain in one of the ways a key is not given.
+type Stop = fn(&MemoryKeys);
+
+/// Each of those ways, its name and its exit code.
+fn not_given() -> Vec<(&'static str, Stop, i32)> {
+    vec![
+        ("denied", |k| k.refuse(Refusal::Denied), 1),
+        ("refused", |k| k.refuse(Refusal::Refused), 3),
+        ("unanswered", |k| k.refuse(Refusal::Unanswered), 3),
+        ("unreachable", |k| k.cut_off(), 5),
+    ]
+}
+
+/// A key that was not given is an error of its own kind, with the exit code it
+/// always had, from every read; nothing is called lost and nothing is written.
+#[test]
+fn a_key_that_is_not_given_is_never_a_lost_one() {
+    for (how, stop, exit) in not_given() {
+        let tmp = TempDir::new();
+        let keys = Arc::new(MemoryKeys::new());
+        tmp.vault_with(&keys)
+            .put("a/session", &secret("1"))
+            .unwrap();
+        stop(&keys);
+        let fresh = || tmp.vault_with(&keys);
+        let errors = [
+            fresh().get("a/session").unwrap_err(),
+            fresh().names().unwrap_err(),
+            fresh().get_json::<String>("a/session").unwrap_err(),
+            fresh().held_json::<String>("a/session").unwrap_err(),
+            fresh().read_key().unwrap_err(),
+            fresh().before_signin().unwrap_err(),
+            fresh().put("b/session", &secret("2")).unwrap_err(),
+        ];
+        for e in errors {
+            assert_eq!(e.exit_code(), exit, "{how}: {e}");
+            assert!(e.key_not_given(), "{how}: {:?}", e.reason());
+        }
+        keys.reconnect();
+        assert_eq!(fresh().names().unwrap(), ["a/session"], "{how}");
+        assert_eq!(fresh().read_key().unwrap(), KeyState::Read);
+    }
+    // The next read alone.
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let vault = tmp.vault_with(&keys);
+    vault.put("a/session", &secret("1")).unwrap();
+    keys.refuse_next(Refusal::Denied);
+    let fresh = tmp.vault_with(&keys);
+    assert!(fresh.read_key().unwrap_err().key_not_given());
+    assert_eq!(fresh.read_key().unwrap(), KeyState::Read);
+}
+
+/// Nothing, held, and the three kinds of lost: no key, no decrypting, no
+/// parsing.
+#[test]
+fn an_entry_is_nothing_held_or_lost() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let vault = tmp.vault_with(&keys);
+    assert_eq!(vault.held_json::<u32>("a").unwrap(), Held::Nothing);
+    vault.put_json("a", &7).unwrap();
+    assert_eq!(vault.held_json::<u32>("a").unwrap(), Held::Is(7));
+    assert_eq!(
+        vault.held_json::<u32>("a").unwrap().into_result(),
+        Ok(Some(7))
+    );
+
+    let lost = |held: Held<u32>| match held {
+        Held::Lost(e) => e,
+        held => panic!("{held:?}"),
+    };
+    vault.put("a", &secret("seven")).unwrap();
+    let e = lost(vault.held_json("a").unwrap());
+    assert_eq!(e.reason(), Some(Reason::CredentialUnreadable));
+    assert!(!e.to_string().contains("seven"), "{e}");
+    // This build cannot use it, and it is not lost: the parser's own error.
+    let newer = |_: &Secret| Err::<Option<u32>, _>(CliError::Other("newer".into()));
+    assert_eq!(vault.held("a", newer).unwrap_err().message(), "newer");
+
+    fs::write(vault.entry_path("a"), b"PKV1 damaged").unwrap();
+    let e = lost(vault.held_json("a").unwrap());
+    assert_eq!(e.reason(), Some(Reason::CredentialUnreadable));
+    assert_eq!(e.remedy(), Some(REMEDY_DELETE_ENTRY));
+    // That is the entry's fault: others are still stored.
+    vault.before_signin().unwrap();
+
+    keys.forget();
+    let fresh = tmp.vault_with(&keys);
+    let held = fresh.held_json::<u32>("a").unwrap();
+    let e = lost(held.map_lost(|e| e.with_remedy("mine")));
+    assert_eq!((e.reason(), e.remedy()), (Some(KEY_UNUSABLE), Some("mine")));
+    assert!(matches!(fresh.read_key().unwrap(), KeyState::Lost(_)));
+    assert_eq!(
+        fresh.before_signin().unwrap_err().reason(),
+        Some(KEY_UNUSABLE)
+    );
+}
+
+/// A keychain that is only locked, or that cannot be read quietly, and has no
+/// key.
+struct Locked(QuietRead);
+
+impl KeyStore for Locked {
+    fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+        Ok(None)
+    }
+    fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+        panic!("the keychain was written")
+    }
+    fn delete(&self, _: &str) -> Result<bool, CliError> {
+        panic!("the keychain was written")
+    }
+    fn get_quiet(&self, _: &str) -> Result<QuietRead, CliError> {
+        Ok(match self.0 {
+            QuietRead::AbsentLocked => QuietRead::AbsentLocked,
+            _ => QuietRead::Unsupported,
+        })
+    }
+}
+
+/// The first sign-in ever raises no dialog before it starts and makes no key, and
+/// only a keychain out of reach stops it.
+#[test]
+fn a_first_sign_in_raises_no_dialog() {
+    for quiet in [QuietRead::AbsentLocked, QuietRead::Unsupported] {
+        let tmp = TempDir::new();
+        let vault = Vault::new(Locked(quiet), tmp.0.join("vault"));
+        vault.before_signin().unwrap();
+        assert_eq!(vault.read_key().unwrap(), KeyState::NoEntries);
+    }
+    for how in Refusal::ALL {
+        let (tmp, keys) = (TempDir::new(), Arc::new(MemoryKeys::new()));
+        keys.refuse(how);
+        tmp.vault_with(&keys).before_signin().unwrap();
+        assert_eq!(keys.writes(), 0);
+        // The key a logout left with no entry is read, and asked for now rather
+        // than after the sign-in. Every other command leaves it be.
+        keys.reconnect();
+        let vault = tmp.vault_with(&keys);
+        vault.put("a/session", &secret("1")).unwrap();
+        vault.delete("a/session").unwrap();
+        keys.refuse(how);
+        let fresh = tmp.vault_with(&keys);
+        let reads = keys.reads();
+        assert_eq!(fresh.read_key().unwrap(), KeyState::NoEntries);
+        assert_eq!(keys.reads(), reads);
+        assert!(fresh.before_signin().unwrap_err().key_not_given());
+        keys.reconnect();
+        fresh.before_signin().unwrap();
+        let reads = keys.reads();
+        fresh.put("a/session", &secret("2")).unwrap();
+        assert_eq!(keys.reads(), reads, "the write asked again");
+    }
+    let (tmp, keys) = (TempDir::new(), Arc::new(MemoryKeys::new()));
+    keys.cut_off();
+    let e = tmp.vault_with(&keys).before_signin().unwrap_err();
+    assert_eq!((e.exit_code(), e.key_not_given()), (5, true));
+    assert_eq!(
+        tmp.vault_with(&keys).reachable().unwrap_err().exit_code(),
+        5
+    );
 }

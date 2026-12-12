@@ -26,7 +26,7 @@
 
 use std::path::PathBuf;
 
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::{AskedRead, QuietRead, Secret};
 
 use serde::{Deserialize, Serialize};
@@ -203,6 +203,7 @@ fn ask_helper(_helper: &std::path::Path, _quiet: bool, _leaf: &str) -> Said {
 
 fn declined() -> CliError {
     CliError::Keychain("the keychain dialog for pk-keyread was declined".into())
+        .because(Reason::KeyNotRead)
 }
 
 impl<K: KeyStore> KeyStore for ViaHelper<K> {

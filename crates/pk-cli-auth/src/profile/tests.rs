@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use super::*;
+use crate::refresh_lock::Renewing;
 use crate::vault::MemoryKeys;
 
 fn name(s: &str) -> ProfileName {
@@ -243,6 +244,7 @@ fn a_renewal_stores_under_the_lock_it_holds_while_its_profile_is_there() {
     // config's lock, not this one.
     let renew = |meanwhile: &dyn Fn(&mut Profiles)| {
         lock.renew(
+            Renewing::KeyNamesTheAccount,
             || Ok(vault.get_json::<u32>(&session)?.unwrap_or_default()),
             |_| true,
             |latest| {
@@ -336,6 +338,7 @@ impl Browsing {
         remove_with_browser(
             &lock(&self.dir),
             &self.started,
+            || Ok(()),
             |storage| self.forget(storage),
             || Ok(self.stored.take()),
             &|| self.drop_entry(),
@@ -447,6 +450,7 @@ fn a_removal_during_a_browser_sign_in_leaves_no_browser_profile() {
     remove_with_browser(
         &lock(&cli.dir),
         &cli.started,
+        || Ok(()),
         |storage| {
             let gone = cli.forget(storage);
             forgets.set(forgets.get() + 1);
@@ -518,6 +522,7 @@ fn a_removal_refused_by_an_open_browser_keeps_the_profile_listed() {
         let err = remove_with_browser(
             &lock(&cli.dir),
             &cli.started,
+            || Ok(()),
             |_| {
                 forgets.set(forgets.get() + 1);
                 if forgets.get() == refuse_at {
@@ -692,5 +697,100 @@ fn a_slot_leaves_the_sign_in_another_profile_adopted() {
         assert_eq!(slot.delete(&keychain, &vault).unwrap(), !left, "{at}");
         assert_eq!(vault.contains(&at).unwrap(), left, "{at}");
         assert!(!slot.delete(&keychain, &vault).unwrap());
+    }
+}
+
+/// A keychain that would make the delete fail stops a removal before the browser
+/// profile goes.
+#[test]
+fn a_removal_checks_the_keychain_before_the_browser_profile_goes() {
+    use crate::vault::{Refusal, Vault};
+    use std::sync::Arc;
+    for how in Refusal::ALL.map(Some).into_iter().chain([None]) {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryKeys::new());
+        let open = || Vault::new(keys.clone(), dir.path().join("vault"));
+        let mut profiles = Profiles::default();
+        profiles.add(name("adult1"));
+        let gone = profiles.stored(&name("adult1")).unwrap();
+        let entry = gone.storage().entry("session");
+        open()
+            .put(&entry, &pk_cli_secrets::Secret::new("s"))
+            .unwrap();
+        match how {
+            Some(how) => keys.refuse(how),
+            None => keys.cut_off(),
+        }
+        let (browser, dropped) = (Cell::new(true), Cell::new(false));
+        let remove = |vault: &Vault| {
+            remove_with_browser(
+                &lock(&dir),
+                &gone,
+                || vault.read_key().map(drop),
+                |_| Ok::<_, CliError>(browser.replace(false)),
+                || vault.remove_owned(&gone),
+                &|| {
+                    dropped.set(true);
+                    Ok(())
+                },
+            )
+        };
+        let e = remove(&open()).unwrap_err();
+        assert!(e.key_not_given(), "{how:?}: {e}");
+        assert!(browser.get() && !dropped.get());
+        // By name it needs no key, only a keychain in reach.
+        assert_eq!(open().reachable().is_ok(), how.is_some());
+        keys.reconnect();
+        assert!(open().contains(&entry).unwrap());
+        remove(&open()).unwrap();
+        assert!(!browser.get() && dropped.get() && !open().contains(&entry).unwrap());
+    }
+}
+
+/// [`Slot::held_json`] over the vault, as [`Vault::held`] answers.
+#[test]
+fn a_slot_is_nothing_held_or_lost() {
+    use crate::vault::{Held, Refusal, Vault};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let keys = Arc::new(MemoryKeys::new());
+    let vault = Vault::new(keys.clone(), dir.path().join("vault"));
+    // Never read: the slot is a vault entry.
+    let keychain = CredentialStore::new("piekstra.pk-cli-auth.tests");
+    let slot = Slot::Vault("work/session".into());
+    let held = |vault: &Vault| slot.held_json::<u32>(&keychain, vault);
+    assert_eq!(held(&vault).unwrap(), Held::Nothing);
+    vault.put_json("work/session", &7).unwrap();
+    assert_eq!(held(&vault).unwrap(), Held::Is(7));
+    for how in Refusal::ALL {
+        keys.refuse(how);
+        let fresh = Vault::new(keys.clone(), vault.dir());
+        assert!(held(&fresh).unwrap_err().key_not_given());
+    }
+    vault
+        .put("work/session", &pk_cli_secrets::Secret::new("seven"))
+        .unwrap();
+    assert!(matches!(held(&vault).unwrap(), Held::Lost(_)));
+}
+
+/// A keychain item that is damaged is lost, so a logout can clear it: one that is
+/// no text, one that Windows keeps in parts of which one is missing, and one that is
+/// not the JSON asked for. One the keychain did not give is an error.
+#[test]
+fn a_damaged_keychain_item_is_lost_and_one_not_given_is_an_error() {
+    use crate::vault::Held;
+    use pk_cli_secrets::Secret;
+    let held = |read| held_item::<u32>(read);
+    assert_eq!(held(Ok(None)).unwrap(), Held::Nothing);
+    assert_eq!(held(Ok(Some(Secret::new("7")))).unwrap(), Held::Is(7));
+    let failed = |reason| Err(CliError::Keychain("reading".into()).because(reason));
+    for lost in [
+        Ok(Some(Secret::new("seven"))),
+        failed(Reason::CredentialUnreadable),
+    ] {
+        assert!(matches!(held(lost).unwrap(), Held::Lost(_)));
+    }
+    for reason in [Reason::KeyNotRead, Reason::KeychainUnreachable] {
+        assert!(held(failed(reason)).unwrap_err().key_not_given());
     }
 }

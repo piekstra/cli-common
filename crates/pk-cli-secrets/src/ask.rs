@@ -109,7 +109,7 @@ mod macos {
     use core_foundation::base::{CFTypeRef, TCFType};
     use keyring::macos::{MacCredential, MacKeychainDomain};
     use keyring::Entry;
-    use pk_cli_core::CliError;
+    use pk_cli_core::{CliError, Reason};
     use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
     use security_framework::os::macos::passwords::find_generic_password;
 
@@ -148,6 +148,7 @@ mod macos {
     fn login() -> Result<SecKeychain, CliError> {
         SecKeychain::default_for_domain(SecPreferencesDomain::User)
             .map_err(|e| CliError::Keychain(format!("opening the login keychain: {e}")))
+            .map_err(|e| e.because(Reason::KeyNotRead))
     }
 
     /// Two quiet reads at once would turn the dialogs back on under each
@@ -206,10 +207,16 @@ mod macos {
         match answer {
             Ok((bytes, _item)) => String::from_utf8(bytes.to_owned())
                 .map(|text| AskedRead::Found(Secret::new(text)))
-                .map_err(|_| CliError::Keychain("reading credential: not UTF-8".into())),
+                .map_err(|_| {
+                    CliError::Keychain("reading credential: not UTF-8".into())
+                        .because(Reason::CredentialUnreadable)
+                }),
             Err(e) if e.code() == ITEM_NOT_FOUND => Ok(AskedRead::Absent),
             Err(e) if is_refusal(e.code()) => Ok(AskedRead::Refused { status: e.code() }),
-            Err(e) => Err(CliError::Keychain(format!("reading credential: {e}"))),
+            Err(e) => {
+                Err(CliError::Keychain(format!("reading credential: {e}"))
+                    .because(Reason::KeyNotRead))
+            }
         }
     }
 

@@ -279,16 +279,11 @@ pub(super) fn run(
                 .with_remedy(format!("`{bin} profiles leftovers` lists what is")),
         );
     };
-    confirm::confirm(
-        args.force,
-        &format!(
-            "Remove what is kept under `{storage}` ({})? This cannot be undone, and {SHARED}.",
-            left.what()
-        ),
-    )?;
+    confirm::confirm(args.force, &question(&left, host.ends_signins()))?;
     // A person can take a while to answer.
     refuse_used(host, &storage)?;
-    host.remove_leftover(&left)?;
+    host.remove_leftover(&left)
+        .map_err(|e| host.leftovers_failure(e))?;
     if common.json {
         output::json(&value(&LeftoverRemoved::new(storage))?);
     } else if !common.quiet {
@@ -297,13 +292,28 @@ pub(super) fn run(
     Ok(())
 }
 
+/// What a person is asked before `left` goes. `ends`:
+/// [`ProfileHost::ends_signins`].
+fn question(left: &Leftover, ends: bool) -> String {
+    let shared = match ends {
+        true => format!("{SHARED} and which would be signed out too"),
+        false => SHARED.to_string(),
+    };
+    format!(
+        "Remove what is kept under `{}` ({})? This cannot be undone, and {shared}.",
+        left.storage_name,
+        left.what()
+    )
+}
+
 fn look(args: &LeftoversArgs, host: &impl ProfileHost) -> Result<Leftovers, CliError> {
     let mut found = Leftovers::new(host.bin(), &host.load()?)?;
     let own = host.reserved_names();
     for name in own {
         found.reserve(name);
     }
-    host.leftovers(args, &mut found)?;
+    host.leftovers(args, &mut found)
+        .map_err(|e| host.leftovers_failure(e))?;
     // One left out of `reserved_names` is not protected from `profiles
     // remove`, so it fails the CLI's tests.
     debug_assert!(

@@ -172,10 +172,12 @@ that finishes after it signs the profile in again.
 A `logout` or `profiles remove` deletes at once, whoever holds the
 token-refresh lock, and once more when the lock frees, in case a renewal
 stored the sign-in again. It is exit 5 when the lock stays held past the wait:
-run it again. `--revoke` calls Google after the sign-in is deleted here, so a
-second run has nothing left to revoke. When the call fails, the error is exit 1
-(a retry does not help) and names the Google account and the page where its
-owner removes the app's access. `--revoke` with no sign-in stored is exit 0
+run it again. `--revoke` calls Google while the sign-in is still stored, then
+deletes it. If the keychain does not give the key, nothing is revoked or
+deleted: run it again once it is allowed. A run cut off before the delete is
+finished by the same command. When the call to Google fails, the sign-in is
+deleted all the same, so a second run cannot revoke it: the error is exit 1 and
+names the Google account and the page where its owner removes the app's access. `--revoke` with no sign-in stored is exit 0
 with `revoked` false, and stderr names that page.
 
 A store opened on a profile that is not configured is exit 2 listing the
@@ -184,6 +186,14 @@ asks for a confirmation first calls `DriveCli::require_configured` before it. A 
 naming `client import`, and `--from-profile` for each profile it could copy
 one from. A refused refresh (revoked, or unused for six months)
 is exit 3 naming the sign-in.
+
+A store or command that started for one Google account sends nothing once
+another command has signed the profile in to a different one: exit 3, reason
+`account_mismatch`. Run it again to use the account signed in now. The account
+is kept in the token's own vault entry, written with it; an entry from before
+v0.56.0 has none, and the profile's record in `drive.json` is asked. Where the
+two differ, a sign-in stored its token and not its record: nothing is sent
+either, with the same reason, until the profile is signed in again.
 
 ## The store
 

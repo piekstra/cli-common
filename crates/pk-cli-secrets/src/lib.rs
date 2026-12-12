@@ -59,7 +59,7 @@ use std::fmt;
 use std::io::Read;
 
 use keyring::Entry;
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use zeroize::Zeroize;
@@ -321,9 +321,7 @@ impl ItemStore for OsItems<'_> {
         match self.0.entry(account)?.get_password() {
             Ok(p) => Ok(Some(Secret::new(p))),
             Err(keyring::Error::NoEntry) => believed(None),
-            Err(e) => Err(reached_or(CliError::Keychain(format!(
-                "reading credential: {e}"
-            )))),
+            Err(e) => Err(reached_or(not_given(&e))),
         }
     }
     fn set(&self, account: &str, secret: &Secret) -> Result<(), CliError> {
@@ -341,6 +339,15 @@ impl ItemStore for OsItems<'_> {
             )))),
         }
     }
+}
+
+/// A read that failed: the keychain did not give the item, unless it gave one
+/// that is no text, which no later read gets past.
+fn not_given(e: &keyring::Error) -> CliError {
+    CliError::Keychain(format!("reading credential: {e}")).because(match e {
+        keyring::Error::BadEncoding(_) => Reason::CredentialUnreadable,
+        _ => Reason::KeyNotRead,
+    })
 }
 
 /// "No such item", believed only while the keychain is reachable: a process
@@ -407,6 +414,7 @@ fn decode<T: DeserializeOwned>(service: &str, account: &str, raw: &str) -> Resul
             "stored item `{account}` under `{service}` is not the shape this build expects ({e}); \
              clear it with `auth logout --forget` and log in again"
         ))
+        .because(Reason::CredentialUnreadable)
     })
 }
 
@@ -579,7 +587,8 @@ pub(crate) mod tests {
     #[test]
     fn decode_names_the_item_and_is_a_keychain_error() {
         let err = decode::<Session>("piekstra.tplc", "session", "{not json").unwrap_err();
-        assert!(matches!(err, CliError::Keychain(_)));
+        assert!(matches!(err.base(), CliError::Keychain(_)));
+        assert_eq!(err.reason(), Some(Reason::CredentialUnreadable));
         let msg = err.to_string();
         assert!(msg.contains("`session`"), "{msg}");
         assert!(msg.contains("`piekstra.tplc`"), "{msg}");
@@ -587,6 +596,19 @@ pub(crate) mod tests {
         // is the realistic failure and must not read as valid.
         assert!(decode::<Session>("s", "a", "aas_et/raw-token").is_err());
         assert!(decode::<Session>("s", "a", "").is_err());
+    }
+
+    /// An item that is no text is damaged, and any other failure says nothing of
+    /// what is stored.
+    #[test]
+    fn a_read_that_fails_is_damage_only_for_an_item_that_is_no_text() {
+        let reason = |e: keyring::Error| not_given(&e).reason();
+        assert_eq!(
+            reason(keyring::Error::BadEncoding(vec![0xff])),
+            Some(Reason::CredentialUnreadable)
+        );
+        let refused = keyring::Error::NoStorageAccess("locked".into());
+        assert_eq!(reason(refused), Some(Reason::KeyNotRead));
     }
 
     #[test]
@@ -616,7 +638,8 @@ pub(crate) mod tests {
     fn get_json_refuses_to_call_an_unreadable_item_absent() {
         let store = MemStore::new("piekstra.x").with("session", "not-json");
         let err = get_json::<Session>(&store, "session").unwrap_err();
-        assert!(matches!(err, CliError::Keychain(_)));
+        assert!(matches!(err.base(), CliError::Keychain(_)));
+        assert_eq!(err.reason(), Some(Reason::CredentialUnreadable));
         // And it is still there for the user to deal with.
         assert_eq!(store.raw("session").as_deref(), Some("not-json"));
     }

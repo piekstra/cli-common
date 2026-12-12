@@ -68,13 +68,16 @@
 //!
 //! ```no_run
 //! # use pk_cli_auth::oauth::{ClientAuth, OAuthClient, TokenRequest, TokenSet};
-//! # use pk_cli_auth::refresh_lock::RefreshLock;
+//! # use pk_cli_auth::refresh_lock::{RefreshLock, Renewing};
 //! # use pk_cli_core::{block_on, CliError};
 //! # fn read() -> Result<TokenSet, CliError> { unimplemented!() }
 //! # fn write(_: &TokenSet) -> Result<(), CliError> { Ok(()) }
 //! # fn now() -> u64 { 0 }
 //! # fn renew<T: pk_cli_core::transport::Transport>(client: &OAuthClient<T>, refused_access_token: &str) -> Result<TokenSet, CliError> {
 //! RefreshLock::for_binary("example")?.renew(
+//!     // This CLI keeps its tokens under the account's id. One that keeps them
+//!     // under a profile gives `Renewing::For`.
+//!     Renewing::KeyNamesTheAccount,
 //!     read,
 //!     |latest| latest.access_token == refused_access_token,
 //!     |latest| {

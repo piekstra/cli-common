@@ -87,7 +87,13 @@ impl ProfileHost for Host {
         }
         self.remove_data(gone, drop_entry)
     }
+    fn leftovers_failure(&self, e: CliError) -> CliError {
+        e.with_remedy("ex auth reset")
+    }
     fn leftovers(&self, _: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
+        if self.kept.borrow().iter().any(|k| k == "lost") {
+            return Err(CliError::Keychain("the key is lost".into()));
+        }
         for kept in self.kept.borrow().iter() {
             found.entry(StorageName::parse(kept).unwrap());
         }
@@ -99,6 +105,9 @@ impl ProfileHost for Host {
         Ok(())
     }
     fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
+        if left.storage_name.as_str() == "stuck" {
+            return Err(CliError::Keychain("the key is lost".into()));
+        }
         self.kept
             .borrow_mut()
             .retain(|k| k != left.storage_name.as_str());
@@ -781,4 +790,23 @@ fn a_command_of_the_cli_s_own_refuses_a_reserved_name_as_add_does() {
     *host.profiles.borrow_mut() = serde_json::from_str(r#"{"drive":{}}"#).unwrap();
     migrate(&host, "drive").unwrap();
     assert_eq!(names(&host), ["drive"]);
+}
+
+/// The CLI gives its own command for what stopped `leftovers`, in the list and
+/// in the removal.
+#[test]
+fn a_failure_of_leftovers_has_the_clis_own_remedy() {
+    let host = Host::default();
+    let leftovers = |remove: Option<&str>| {
+        let args = LeftoversArgs {
+            remove: remove.map(str::to_string),
+            force: remove.is_some(),
+            ..LeftoversArgs::default()
+        };
+        run(&ProfilesCommand::Leftovers(args), &host, &quiet_json()).unwrap_err()
+    };
+    *host.kept.borrow_mut() = vec!["stuck".into()];
+    assert_eq!(leftovers(Some("stuck")).remedy(), Some("ex auth reset"));
+    *host.kept.borrow_mut() = vec!["lost".into()];
+    assert_eq!(leftovers(None).remedy(), Some("ex auth reset"));
 }

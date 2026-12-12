@@ -1,5 +1,70 @@
 # Changelog
 
+## v0.56.0 — 2026-12-12
+
+What each CLI wrote for itself to tell a lost sign-in from a keychain that did not answer, to end a
+sign-in at its provider, and to keep to one account, once in the library.
+
+**Breaking in behaviour**
+
+- **`error.reason` of a key the keychain did not give is `key_not_read`**, which was
+  `credential_unreadable` for a refusal, an unanswered dialog and `auth key --no-dialog`, and nothing
+  for a denied dialog. Exit codes are as before: 1 for denied, 3 for refused and not answered. A
+  keychain out of reach is still exit 5, `keychain_unreachable`. `credential_unreadable` now means a
+  damaged credential alone, and an entry or item that does not decrypt or parse has it (it had no
+  reason). Code that matched `Reason::CredentialUnreadable` for "nobody answered" matches
+  `Reason::KeyNotRead`, or asks `CliError::key_not_given`. It still compiles and silently stops
+  matching, in an MCP server that answers "a dialog is open" for one: `grep -rn CredentialUnreadable`.
+- **The pattern `CliError::Keychain(_)` silently stops matching** a failed keychain read and an item that
+  does not parse, though it still compiles: those errors now have a reason, which makes them
+  `CliError::Detailed`. Match on `e.base()`. `grep -rn 'CliError::Keychain(' src` finds the places: the
+  ones in a `match` or a `matches!` need the change, and the ones that build an error do not.
+- **pk-cli-drive: `logout --revoke` revokes while the sign-in is still stored**, and a key that is not
+  given stops it with nothing changed. It deleted first and then could not revoke. A revocation that
+  fails still deletes the sign-in, exit 1. `login` and `client import` check that the result can be
+  stored before anyone signs in. A store or command that was started for one Google account sends
+  nothing once the profile is signed in to another (exit 3, `account_mismatch`). The token's vault
+  entry now names its account, so a sign-in whose record in `drive.json` was not written is refused
+  too: until now its tokens were used under the other account's name. Earlier releases read the entry
+  and keep the name in it. `status` returns the keychain's error when the key was not given. It
+  reported the sign-in as lapsed, exit 0, and advised a new one.
+- **`reauth::with_reauth` does not log in for a key that was not given or for another account's
+  sign-in** (`account_mismatch`). It returns that error. A login needs the same key, or would replace
+  the other account's sign-in.
+- **A damaged keychain item is `credential_unreadable`**: one that is no text, or that Windows keeps in
+  parts of which one is missing. It had no reason. For the vault's key it is `vault_key_unusable`, as a
+  key that does not parse is. `Slot::held_json` answers `Held::Lost` for it, so a logout can clear it.
+
+**Breaking to compile**
+
+| Code | Change to |
+|---|---|
+| `lock.renew(read, due, grant)` | `lock.renew(renewing, read, due, grant)`: `Renewing::For(&\|s\| …)` answers whether a stored session is for the account the command started for, and `Renewing::KeyNamesTheAccount` says that the entry's own key names the account, so it can be no other's |
+| `remove_with_browser(&lock, gone, forget_browser, delete, drop_entry)` | one more argument after `gone`, `check`: `\|\| vault.read_key().map(drop)` where `delete` lists entries (`remove_owned`), `\|\| vault.reachable()` where it deletes by name. With the keychain out of reach it used to delete the browser profile and then fail |
+
+**New**
+
+- `Vault::held`, `held_json` and `Slot::held_json` answer `Held::{Nothing, Is, Lost}`. Lost is a key that
+  is gone or an entry that does not decrypt or parse; a key that was not given is the error. `parse` can
+  also return an error of its own, for an entry a newer release wrote.
+- `Vault::read_key` (`KeyState`), `Vault::reachable`, and `Vault::before_signin`: whether a sign-in could
+  be stored, asked before it starts. It also reads a key that a logout left with no entry, since storing
+  would need it, and never makes one.
+- `pk_cli_auth::sign_out::SignOut`: `logout` and `remove` for a CLI that ends the sign-in at its provider,
+  in an order that can be cut off at any point and run again (DESIGN.md §2.5, Ending a sign-in).
+- `RefreshLock::forget_settling` (`Forgotten`) tells "deleted, and the lock was not had" from "not
+  deleted". `forget`, `forget_then` and `forget_for_binary` answer as before, with the reason
+  `deleted_lock_held` (`DELETED_UNSETTLED`) on the first.
+- `Reason::KeyNotRead`, `Reason::AccountMismatch` (`account_mismatch`) and `CliError::key_not_given`. An MCP
+  tool error for either tells the model not to ask for a new sign-in.
+- `otp::VaultSlot`: a parked login in the vault, under an entry name the CLI gives. A damaged one is
+  nothing parked; a key that is lost or was not given is an error.
+- `ProfileHost::ends_signins`: the question of `profiles leftovers --remove` then says that another
+  `--config` with a profile there is signed out too. `ProfileHost::leftovers_failure`: the CLI's own
+  remedy for a lost key. Both have defaults.
+- For tests: `MemoryKeys::refuse` and `refuse_next` with `Refusal::{Denied, Refused, Unanswered}`, beside
+  `cut_off`, and `RefreshLock::for_test`, a lock file of the test's own.
+
 ## v0.55.0 — 2026-12-12
 
 **Breaking in behaviour: a prefix given to `vault_leftovers` must also be in the new

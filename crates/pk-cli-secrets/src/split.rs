@@ -33,7 +33,7 @@
 //! macOS and Linux have no such limit, so there none of this runs and a call is the one
 //! keychain operation it always was: an extra lookup there could mean an extra prompt.
 
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 
 use crate::{ItemStore, Secret};
 
@@ -153,6 +153,7 @@ fn too_damaged(service: &str, account: &str, what: &str) -> CliError {
         "stored item `{account}` under `{service}` {what}; clear it with `auth logout --forget` \
          and log in again"
     ))
+    .because(Reason::CredentialUnreadable)
 }
 
 /// The head under `account`, if a head is what is there. A plain value, or nothing, is `None`.
@@ -592,6 +593,7 @@ mod tests {
             .delete(&part_account("session", head.slot, 1))
             .unwrap();
         let err = get(&store, "session", Some(LIMIT)).unwrap_err();
+        assert_eq!(err.reason(), Some(Reason::CredentialUnreadable));
         assert_eq!(err.exit_code(), 1);
         let text = err.to_string();
         assert!(text.contains("`session`"), "{text}");
@@ -609,6 +611,7 @@ mod tests {
             "from another write".into(),
         );
         let err = get(&store, "session", Some(LIMIT)).unwrap_err();
+        assert_eq!(err.reason(), Some(Reason::CredentialUnreadable));
         assert!(err.to_string().contains("belong together"), "{err}");
     }
 
@@ -818,6 +821,7 @@ mod tests {
                 .insert("session".into(), damaged.into());
             if damaged.starts_with(MARKER) {
                 let err = get(&store, "session", Some(LIMIT)).unwrap_err();
+                assert_eq!(err.reason(), Some(Reason::CredentialUnreadable));
                 assert!(err.to_string().contains("head"), "{damaged}: {err}");
                 put(&store, "fresh");
                 assert_eq!(read(&store).as_deref(), Some("fresh"));

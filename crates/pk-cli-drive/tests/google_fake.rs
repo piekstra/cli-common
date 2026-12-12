@@ -3573,7 +3573,7 @@ fn the_other_clis_key_is_waited_for_no_longer_than_this_ones() {
     let err = import_from_cli(cli, PROFILE, "othercli", Some("personal")).unwrap_err();
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
     assert_eq!(err.exit_code(), 3, "{err}");
-    assert_eq!(err.reason(), Some(Reason::CredentialUnreadable));
+    assert_eq!(err.reason(), Some(Reason::KeyNotRead));
     assert!(err.message().contains("othercli's vault key"), "{err}");
     let remedy = err.remedy().unwrap();
     assert!(remedy.contains("Allow (not Always Allow)"), "{remedy}");
@@ -3676,7 +3676,7 @@ fn a_held_lock_does_not_keep_the_sign_in_on_the_machine() {
     });
 }
 
-/// The revocation comes after the delete. Its failure is not one to retry,
+/// The sign-in is deleted whether or not Google could be told. That failure is not one to retry,
 /// and the second run, which has nothing to revoke, does what it can.
 #[test]
 fn a_revocation_that_fails_leaves_no_sign_in_here() {
@@ -3713,6 +3713,270 @@ fn a_revocation_that_fails_leaves_no_sign_in_here() {
     assert!(err.message().contains("was not revoked"), "{err}");
     assert_eq!(h.profiles().get(&name("home")).unwrap(), None);
     assert!(h.fake.revoked().is_empty());
+}
+
+/// A key that is not given stops a revocation and a new sign-in with nothing
+/// changed: denied, refused, not answered or out of reach. Without `--revoke` a
+/// logout reads no key, and only a keychain out of reach stops it.
+#[test]
+fn a_key_that_is_not_given_changes_nothing() {
+    use pk_cli_auth::vault::Refusal;
+    for how in Refusal::ALL.map(Some).into_iter().chain([None]) {
+        let h = Harness::new();
+        h.sign_in("home");
+        let stored = || h.vault().contains(&token_entry(&name("home"))).unwrap();
+        let record = h.profiles().get(&name("home")).unwrap();
+        match how {
+            Some(how) => h.keys.refuse(how),
+            None => h.keys.cut_off(),
+        }
+        h.fake.clear_requests();
+        for forget in [false, true] {
+            let e = run(&h, logout(true, forget), "home").unwrap_err();
+            assert!(e.key_not_given(), "{how:?}: {e}");
+        }
+        let e = h
+            .cli()
+            .with_browser(|_| panic!("the browser was opened"))
+            .run(
+                &DriveCommand::Login(LoginArgs {
+                    client_file: Some(fixture("desktop-client.json")),
+                    wait: 1,
+                    ..LoginArgs::default()
+                }),
+                Some("other"),
+                true,
+                false,
+            )
+            .unwrap_err();
+        assert!(e.key_not_given(), "{how:?}: {e}");
+        // Also a client import, for a new profile and over one that is there. It
+        // asks before it reads the client: this file is not there to be read.
+        for (profile, overwrite) in [("other", false), ("home", true)] {
+            let import = ClientCommand::Import {
+                file: Some(h.tmp.path().join("no-such-client.json")),
+                stdin: false,
+                from_profile: None,
+                from_cli: None,
+                cli_profile: None,
+                overwrite,
+            };
+            let e = run(&h, DriveCommand::Client(import), profile).unwrap_err();
+            assert!(e.key_not_given(), "{how:?}: {e}");
+        }
+        // `status` did not check the sign-in, so it calls it neither valid nor
+        // lapsed, and names no new one.
+        let e = run(&h, DriveCommand::Status(StatusArgs::default()), "home").unwrap_err();
+        let code = match how {
+            Some(Refusal::Denied) => 1,
+            Some(_) => 3,
+            None => 5,
+        };
+        assert!(e.key_not_given() && e.exit_code() == code, "{how:?}: {e}");
+        assert!(!e.to_string().contains("drive login"), "{e}");
+        assert!(!h.vault().contains(&client_entry(&name("other"))).unwrap());
+        assert!(h.fake.requests().is_empty() && stored());
+        assert_eq!(h.profiles().get(&name("home")).unwrap(), record);
+        assert!(h.profiles().get(&name("other")).unwrap().is_none());
+
+        assert_eq!(run(&h, logout(false, false), "home").is_ok(), how.is_some());
+        assert_eq!(stored(), how.is_none());
+    }
+}
+
+const ANOTHER: &str = "another@example.test";
+
+/// Sign `PROFILE` in to [`ANOTHER`].
+fn sign_in_to_another(h: &Harness) -> Result<(), CliError> {
+    h.fake.sign_in_as(ANOTHER);
+    h.login(LoginArgs {
+        account: Some(ANOTHER.into()),
+        wait: 1,
+        ..LoginArgs::default()
+    })
+}
+
+/// The stored token entry of `PROFILE`.
+fn token_json(h: &Harness) -> serde_json::Value {
+    let entry = token_entry(&name(PROFILE));
+    h.vault().get_json(&entry).unwrap().unwrap()
+}
+
+fn refused_for_the_account(h: &Harness, drive: &Drive) -> CliError {
+    h.fake.clear_requests();
+    let e = drive.about().unwrap_err();
+    assert_eq!(
+        (e.exit_code(), e.reason()),
+        (3, Some(Reason::AccountMismatch))
+    );
+    assert!(h.fake.requests().is_empty());
+    e
+}
+
+/// A run that was started for one Google account sends nothing once its profile
+/// is signed in to another, and a new run is that account's.
+#[test]
+fn a_store_goes_on_for_no_other_account() {
+    let h = Harness::new();
+    h.signed_in();
+    let drive = h.drive();
+    drive.about().unwrap();
+    sign_in_to_another(&h).unwrap();
+    refused_for_the_account(&h, &drive);
+    h.drive().about().unwrap();
+}
+
+/// A sign-in to another account whose record was not written: the profile says one
+/// account and the tokens are the other's, for a run that had started and for a
+/// new one. The run that had started reads the two the same way between the two
+/// writes of a sign-in that goes well.
+#[test]
+fn tokens_of_an_account_the_record_does_not_name_are_not_used() {
+    let h = Harness::new();
+    h.signed_in();
+    let started = h.drive();
+    let of_first = h.profiles().get(&name(PROFILE)).unwrap().unwrap();
+    sign_in_to_another(&h).unwrap();
+    let of_another = h.profiles().get(&name(PROFILE)).unwrap().unwrap();
+    h.profiles().put(&name(PROFILE), &of_first).unwrap();
+    for drive in [&started, &h.drive()] {
+        let e = refused_for_the_account(&h, drive);
+        assert!(e.message().contains(ANOTHER));
+        assert!(e.remedy().unwrap().contains("login"));
+    }
+    // The second write lands: a new run goes on, and the first still does not.
+    h.profiles().put(&name(PROFILE), &of_another).unwrap();
+    h.drive().about().unwrap();
+    refused_for_the_account(&h, &started);
+
+    // Cut off, it is mended by signing in again.
+    h.profiles().put(&name(PROFILE), &of_first).unwrap();
+    h.fake.sign_in_as(ACCOUNT);
+    h.login(LoginArgs {
+        wait: 1,
+        ..LoginArgs::default()
+    })
+    .unwrap();
+    h.drive().about().unwrap();
+}
+
+/// The same, with the write of the record really failing.
+#[cfg(unix)]
+#[test]
+fn a_record_that_is_not_written_leaves_tokens_no_run_uses() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new();
+    h.signed_in();
+    let started = h.drive();
+    // The record's directory takes no new file, so its replacement fails. The
+    // vault's own directory under it still does.
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(h.tmp.path(), mode).unwrap();
+    };
+    mode(0o500);
+    let failed = sign_in_to_another(&h);
+    mode(0o700);
+    failed.unwrap_err();
+    assert_eq!(token_json(&h)["extra"]["google_account"], ANOTHER);
+    let record = h.profiles().get(&name(PROFILE)).unwrap().unwrap();
+    assert_eq!(record.account.as_deref(), Some(ACCOUNT));
+    for drive in [&started, &h.drive()] {
+        refused_for_the_account(&h, drive);
+    }
+}
+
+/// The account stays in the entry through a refresh. An entry that does not say
+/// it, as an earlier release's sign-in or one that a refresh dropped it from, is
+/// the record's account and works.
+#[test]
+fn an_entry_without_its_account_is_the_records() {
+    let h = Harness::new();
+    h.signed_in();
+    let before = token_json(&h);
+    h.fake.expire_access_token();
+    h.drive().about().unwrap();
+    let after = token_json(&h);
+    assert_ne!(before["access_token"], after["access_token"]);
+    assert_eq!(after["extra"]["google_account"], ACCOUNT);
+
+    let mut dropped = after;
+    dropped.as_object_mut().unwrap().remove("extra");
+    let entry = token_entry(&name(PROFILE));
+    h.vault().put_json(&entry, &dropped).unwrap();
+    let started = h.drive();
+    started.about().unwrap();
+    h.fake.expire_access_token();
+    started.about().unwrap();
+    // It is still compared, with what the record says now.
+    let mut record = h.profiles().get(&name(PROFILE)).unwrap().unwrap();
+    record.account = Some(ANOTHER.into());
+    h.profiles().put(&name(PROFILE), &record).unwrap();
+    refused_for_the_account(&h, &started);
+}
+
+/// What an earlier release (v0.43.0 to v0.55.0 have the same `TokenSet`) reads a
+/// token entry as: the same members, the unknown ones in `extra`.
+#[test]
+fn an_earlier_release_reads_the_entry() {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Earlier {
+        access_token: String,
+        token_type: String,
+        refresh_token: Option<String>,
+        expires_at: Option<u64>,
+        scope: Option<String>,
+        id_token: Option<String>,
+        obtained_at: u64,
+        #[serde(default)]
+        extra: serde_json::Map<String, serde_json::Value>,
+    }
+    let h = Harness::new();
+    h.signed_in();
+    let entry = token_entry(&name(PROFILE));
+    let read: Earlier = h.vault().get_json(&entry).unwrap().unwrap();
+    assert!(read.refresh_token.is_some());
+    // Written back by its refresh, the account is still there.
+    h.vault().put_json(&entry, &read).unwrap();
+    assert_eq!(token_json(&h)["extra"]["google_account"], ACCOUNT);
+    h.drive().about().unwrap();
+}
+
+/// The first revocation fails, and the sign-in another command stored meanwhile,
+/// to another account, is revoked: the error names the account whose grant is left.
+#[test]
+fn a_failed_revocation_names_its_own_account() {
+    let h = Harness::new();
+    h.signed_in();
+    let mut theirs = token_json(&h);
+    theirs["refresh_token"] = h.fake.access_token().into();
+    theirs["extra"]["google_account"] = ANOTHER.into();
+    h.fake
+        .fail_next("POST /revoke", 503, "backendError", 1, When::Before);
+
+    // Another command has the lock until this one has deleted the first.
+    let vault = h.vault();
+    let lock = RefreshLock::at(h.tmp.path().join("refresh.lock"));
+    let (held, holding) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        let entry = token_entry(&name(PROFILE));
+        lock.hold(|| {
+            held.send(()).unwrap();
+            while vault.contains(&entry)? {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            vault.put_json(&entry, &theirs)
+        })
+        .unwrap();
+    });
+    holding.recv().unwrap();
+    let e = run(&h, logout(true, false), PROFILE).unwrap_err();
+    other.join().unwrap();
+    assert_eq!(h.fake.revoked().len(), 1);
+    let said = [e.message(), e.remedy().unwrap()];
+    assert!(said.iter().all(|s| s.contains(ACCOUNT)));
+    assert!(said.iter().all(|s| !s.contains(ANOTHER)));
+    assert!(!h.vault().contains(&token_entry(&name(PROFILE))).unwrap());
 }
 
 /// Keys whose item does not delete.
