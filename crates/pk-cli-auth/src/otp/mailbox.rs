@@ -83,6 +83,13 @@ impl MailQuery {
 /// could not be read at all, and the caller stops looking.
 pub trait Mailbox {
     fn find_code(&self, query: &MailQuery, since_unix: u64) -> Result<Option<OtpCode>, CliError>;
+
+    /// Whether the mailbox can be read at all, checked before the code is
+    /// requested, so a mailbox that is not set up fails the login before
+    /// the provider sends anything. Reads nothing.
+    fn preflight(&self) -> Result<(), CliError> {
+        Ok(())
+    }
 }
 
 /// How [`GroMailbox`] runs a program. A seam so the parsing and the argv can
@@ -173,13 +180,15 @@ impl Runner for ProcessRunner {
 
 /// The family's Gmail reader, `gro`, as a [`Mailbox`].
 ///
-/// One look is `gro mail search --max 5 -- "<query> after:<t>"`; the code is
-/// read from the subject and snippet of the newest hit that carries one. Only
-/// when no hit's snippet does is the newest message itself read
-/// (`gro mail read -- <id>`), once.
+/// One look is `gro --profile <name> mail search --max 5 -- "<query> after:<t>"`;
+/// the code is read from the subject and snippet of the newest hit that
+/// carries one. Only when no hit's snippet does is the newest message itself
+/// read (`gro --profile <name> mail read -- <id>`), once. Needs gro 2.x. A
+/// mailbox with no profile fails its [`Mailbox::preflight`] with exit 2, so
+/// the login stops before a code is requested.
 pub struct GroMailbox {
     program: String,
-    credential_ref: Option<String>,
+    profile: Option<String>,
     timeout: Duration,
     runner: Box<dyn Runner>,
 }
@@ -188,18 +197,17 @@ pub struct GroMailbox {
 /// cover a provider that sends a "new sign-in" notice alongside it.
 const MAX_HITS: u32 = 5;
 
-impl Default for GroMailbox {
-    fn default() -> Self {
-        GroMailbox::new()
-    }
-}
-
 impl GroMailbox {
-    /// `gro` from `PATH`, its active profile, a 30-second limit per call.
+    /// `gro` from `PATH`, a 30-second limit per call. Name the account with
+    /// [`profile`](Self::profile): gro has no default profile, and a mailbox
+    /// without one is refused before gro runs.
+    // No `Default`: a mailbox with no profile can never be read, so one is
+    // never built implicitly.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         GroMailbox {
             program: "gro".into(),
-            credential_ref: None,
+            profile: None,
             timeout: Duration::from_secs(30),
             runner: Box::new(ProcessRunner),
         }
@@ -211,16 +219,26 @@ impl GroMailbox {
         self
     }
 
-    /// Read through a specific `gro` credential ref (`<service>/<profile>`,
-    /// e.g. `google-readonly/work`), for the account the provider mails
-    /// rather than `gro`'s active one.
-    ///
-    /// The ref reaches `gro` as `<SERVICE>_CREDENTIAL_REF` in the child's
-    /// environment (`GOOGLE_READONLY_CREDENTIAL_REF` for the ref above),
-    /// which gro 1.x and 2.x both read. A flag would not do: 1.x spells it
-    /// `--ref <service>/<profile>`, and 2.x replaced that with
-    /// `--profile <profile>` and rejects `--ref`.
-    pub fn credential_ref(mut self, credential_ref: impl Into<String>) -> Result<Self, CliError> {
+    /// Read the mailbox of gro profile `name` (`gro profiles list`): the
+    /// account the provider mails. It reaches gro as `--profile <name>`
+    /// before the subcommand, as gro 2.x takes it.
+    pub fn profile(mut self, name: impl Into<String>) -> Result<Self, CliError> {
+        let name = name.into();
+        if !profile_name_ok(&name) {
+            return Err(CliError::Usage(format!(
+                "`{name}` is not a gro profile name"
+            )));
+        }
+        self.profile = Some(name);
+        Ok(self)
+    }
+
+    /// A gro credential ref (`google-readonly/<profile>`), read as its
+    /// profile segment: the same as [`profile`](Self::profile)`("work")` for
+    /// `google-readonly/work`. Only gro's own service is taken; any other is
+    /// refused rather than dropped.
+    #[deprecated(since = "0.49.0", note = "use `profile(<name>)`")]
+    pub fn credential_ref(self, credential_ref: impl Into<String>) -> Result<Self, CliError> {
         let r = credential_ref.into();
         let bad = || {
             CliError::Usage(format!(
@@ -235,14 +253,15 @@ impl GroMailbox {
             && service
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        let profile_ok = !profile.trim().is_empty()
-            && !profile.starts_with('-')
-            && !profile.chars().any(|c| c.is_control() || c.is_whitespace());
-        if !service_ok || !profile_ok {
+        if !service_ok || !profile_name_ok(profile) {
             return Err(bad());
         }
-        self.credential_ref = Some(r);
-        Ok(self)
+        if service != "google-readonly" {
+            return Err(CliError::Usage(format!(
+                "`{r}` is not gro's: gro's credential refs are google-readonly/<profile>"
+            )));
+        }
+        self.profile(profile)
     }
 
     /// The limit on each `gro` call. A call that runs past it is killed and
@@ -258,35 +277,42 @@ impl GroMailbox {
         self
     }
 
-    fn args(&self, rest: &[&str]) -> Vec<String> {
-        rest.iter().map(|s| s.to_string()).collect()
-    }
-
-    /// The child's extra environment: the credential ref, when one is set.
-    fn env(&self) -> Vec<(String, String)> {
-        let Some(r) = &self.credential_ref else {
-            return Vec::new();
+    /// `--profile <name>`, then `rest`. No profile is a usage error: gro
+    /// has no default, and none is guessed here.
+    fn args(&self, rest: &[&str]) -> Result<Vec<String>, CliError> {
+        let Some(profile) = &self.profile else {
+            return Err(CliError::Usage(
+                "reading the code through gro needs a gro profile; gro has no default profile"
+                    .into(),
+            )
+            .with_remedy("name the mailbox's gro profile (`gro profiles list` shows them)"));
         };
-        let service = r.split_once('/').map(|(s, _)| s).unwrap_or(r);
-        let var = format!(
-            "{}_CREDENTIAL_REF",
-            service.to_ascii_uppercase().replace('-', "_")
-        );
-        vec![(var, r.clone())]
+        let mut args = vec!["--profile".to_string(), profile.clone()];
+        args.extend(rest.iter().map(|s| s.to_string()));
+        Ok(args)
     }
 }
 
+/// A gro profile name as gro takes it: not empty, not an option, no
+/// whitespace or control characters.
+fn profile_name_ok(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !name.starts_with('-')
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 impl Mailbox for GroMailbox {
+    fn preflight(&self) -> Result<(), CliError> {
+        self.args(&[]).map(|_| ())
+    }
+
     fn find_code(&self, query: &MailQuery, since_unix: u64) -> Result<Option<OtpCode>, CliError> {
         let max = MAX_HITS.to_string();
         let q = query.after(since_unix);
         // `--` ends gro's flags, so a query beginning with `-` (Gmail's
         // negation) is a query, never an option.
-        let search = self.args(&["mail", "search", "--max", &max, "--", &q]);
-        let env = self.env();
-        let out = self
-            .runner
-            .run(&self.program, &search, &env, self.timeout)?;
+        let search = self.args(&["mail", "search", "--max", &max, "--", &q])?;
+        let out = self.runner.run(&self.program, &search, &[], self.timeout)?;
         let hits = parse_search(&out);
         let Some(newest) = hits.first() else {
             return Ok(None);
@@ -300,8 +326,8 @@ impl Mailbox for GroMailbox {
         if newest.id.is_empty() {
             return Ok(None);
         }
-        let read = self.args(&["mail", "read", "--", &newest.id]);
-        let body = self.runner.run(&self.program, &read, &env, self.timeout)?;
+        let read = self.args(&["mail", "read", "--", &newest.id])?;
+        let body = self.runner.run(&self.program, &read, &[], self.timeout)?;
         Ok(extract_code(&message_text(&body), query.shape()))
     }
 }
@@ -525,6 +551,10 @@ mod tests {
         }
     }
 
+    fn work() -> GroMailbox {
+        GroMailbox::new().profile("work").unwrap()
+    }
+
     fn query() -> MailQuery {
         MailQuery::new(r#"from:no-reply@example.com subject:"verification code""#).unwrap()
     }
@@ -532,7 +562,7 @@ mod tests {
     #[test]
     fn the_code_comes_from_the_newest_hits_snippet_in_one_call() {
         let runner = Canned::new(vec![Ok(SEARCH)]);
-        let mb = GroMailbox::new().with_runner(runner.clone());
+        let mb = work().with_runner(runner.clone());
         let code = mb.find_code(&query(), 1_800_000_000).unwrap().unwrap();
         assert_eq!(code.expose(), "482917");
         let calls = runner.calls.borrow();
@@ -540,6 +570,8 @@ mod tests {
         assert_eq!(
             calls[0],
             vec![
+                "--profile",
+                "work",
                 "mail",
                 "search",
                 "--max",
@@ -553,61 +585,72 @@ mod tests {
     #[test]
     fn a_snippet_without_a_code_reads_the_newest_message_once() {
         let runner = Canned::new(vec![Ok(SEARCH_NO_CODE), Ok(READ)]);
-        let mb = GroMailbox::new().with_runner(runner.clone());
+        let mb = work().with_runner(runner.clone());
         let code = mb.find_code(&query(), 1).unwrap().unwrap();
         assert_eq!(code.expose(), "305116");
         let calls = runner.calls.borrow();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1], vec!["mail", "read", "--", "19a0c0ffee000002"]);
+        assert_eq!(
+            calls[1],
+            vec![
+                "--profile",
+                "work",
+                "mail",
+                "read",
+                "--",
+                "19a0c0ffee000002"
+            ]
+        );
     }
 
     #[test]
     fn no_mail_yet_is_none_not_an_error() {
         let runner = Canned::new(vec![Ok(NONE)]);
-        let mb = GroMailbox::new().with_runner(runner);
+        let mb = work().with_runner(runner);
         assert_eq!(mb.find_code(&query(), 1).unwrap(), None);
     }
 
     #[test]
     fn a_gro_failure_is_an_error_for_the_caller_to_stop_on() {
         let runner = Canned::new(vec![Err(CliError::Upstream("`gro` failed".into()))]);
-        let mb = GroMailbox::new().with_runner(runner);
+        let mb = work().with_runner(runner);
         assert_eq!(mb.find_code(&query(), 1).unwrap_err().exit_code(), 5);
     }
 
     #[test]
-    fn the_credential_ref_reaches_gro_through_its_env_var_never_a_flag() {
+    fn the_profile_reaches_gro_as_a_flag_and_nothing_through_the_env() {
         let runner = Canned::new(vec![Ok(SEARCH_NO_CODE), Ok(READ)]);
+        let mb = work().with_runner(runner.clone());
+        mb.find_code(&query(), 1).unwrap();
+        for call in runner.calls.borrow().iter() {
+            assert_eq!(call[..2], ["--profile", "work"], "{call:?}");
+            assert!(!call.iter().any(|a| a == "--ref"), "{call:?}");
+        }
+        assert_eq!(*runner.envs.borrow(), vec![Env::new(), Env::new()]);
+    }
+
+    #[test]
+    fn without_a_profile_gro_is_never_run() {
+        let runner = Canned::new(vec![Ok(NONE)]);
+        let mb = GroMailbox::new().with_runner(runner.clone());
+        assert_eq!(mb.preflight().unwrap_err().exit_code(), 2);
+        assert!(work().preflight().is_ok());
+        let err = mb.find_code(&query(), 1).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("no default profile"), "{err}");
+        assert!(runner.calls.borrow().is_empty());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_credential_ref_is_read_as_its_profile_and_validated() {
+        let runner = Canned::new(vec![Ok(NONE)]);
         let mb = GroMailbox::new()
             .credential_ref("google-readonly/work")
             .unwrap()
             .with_runner(runner.clone());
         mb.find_code(&query(), 1).unwrap();
-        // gro 2.x rejects `--ref`; both versions read the variable.
-        for call in runner.calls.borrow().iter() {
-            assert!(
-                !call.iter().any(|a| a == "--ref" || a == "--profile"),
-                "{call:?}"
-            );
-        }
-        let want = vec![(
-            "GOOGLE_READONLY_CREDENTIAL_REF".to_string(),
-            "google-readonly/work".to_string(),
-        )];
-        assert_eq!(*runner.envs.borrow(), vec![want.clone(), want]);
-    }
-
-    #[test]
-    fn without_a_credential_ref_the_child_env_is_untouched() {
-        let runner = Canned::new(vec![Ok(NONE)]);
-        let mb = GroMailbox::new().with_runner(runner.clone());
-        mb.find_code(&query(), 1).unwrap();
-        assert_eq!(*runner.envs.borrow(), vec![Env::new()]);
-    }
-
-    #[test]
-    fn a_credential_ref_is_validated() {
-        assert!(GroMailbox::new().credential_ref("gro/work").is_ok());
+        assert_eq!(runner.calls.borrow()[0][..2], ["--profile", "work"]);
         for bad in [
             "",
             "work",
@@ -618,8 +661,12 @@ mod tests {
             "google-readonly/--ref",
             "google-readonly/a b",
             "a\nb/work",
+            "other-service/work",
         ] {
             assert!(GroMailbox::new().credential_ref(bad).is_err(), "{bad:?}");
+        }
+        for bad in ["", "-x", "a b", "a\tb"] {
+            assert!(GroMailbox::new().profile(bad).is_err(), "{bad:?}");
         }
     }
 

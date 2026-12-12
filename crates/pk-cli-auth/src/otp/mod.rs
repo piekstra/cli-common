@@ -24,7 +24,7 @@
 //! let code = code_args.resolve()?;
 //! let store = pk_cli_secrets::CredentialStore::for_binary("demo");
 //! let slot = KeychainSlot::new(&store, "pending-login");
-//! let gro = GroMailbox::new();
+//! let gro = GroMailbox::new().profile("work")?; // the mailbox's gro profile
 //! let session = OtpLogin::new("demo", &portal, &slot)
 //!     .mailbox(&gro, MailQuery::new("from:no-reply@example.com")?)
 //!     .interactive(interactive)
@@ -285,6 +285,11 @@ impl<'a, T: OtpTransport> OtpLogin<'a, T> {
     /// Request a code, park the session, then read, prompt for, or hand back
     /// the resume for the code.
     pub fn start(&self) -> Result<T::Session, CliError> {
+        // A mailbox that cannot be read fails here, before the provider
+        // sends a code nobody will collect.
+        if let Some((mailbox, _)) = &self.mailbox {
+            mailbox.preflight()?;
+        }
         // Taken before the request, so the mailbox search can never match a
         // code email sent before this one.
         let requested_at = self.clock.now_unix();
