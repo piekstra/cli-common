@@ -14,6 +14,7 @@ status here.
 - [ ] `completions <shell>`
 - [ ] `info` emitting cli-info/v1, with `build` (`with_build(pk_cli_core::build_info!())`), and `--version` saying the same (`long_version = pk_cli_core::version!()`); cli-common v0.39.0 or later (DESIGN.md §1.6)
 - [ ] A CLI with a keychain credential: `auth key` (auth-key/v1, `--no-dialog`, `--wait`) through `Vault::check_key`, or `key::check_item` without a vault, dispatched before anything that opens the vault; a `KeyStore` of its own forwards `get_quiet`, `get_asking` and `keychain_service`; cli-common v0.39.0 or later (DESIGN.md §1.4, §2.5)
+- [ ] Every command that touches an account or its credentials requires `--profile <NAME>` (`ProfileArg::require`, cli-common v0.48.0 or later) before any keychain or network work: no default profile, no current profile, no `<PREFIX>_PROFILE` or config fallback, a lone profile never picked; without it, exit 2 listing the profile names and how to pass one. `profiles list|add|rename|remove|adopt` through `profile::command::run`; a profile's credential through `pk_cli_auth::profile::Slot`, the pre-profiles sign-in adopted in place, not renamed (DESIGN.md §2.5). Credential-free CLIs are exempt
 - [ ] Secrets only via keychain (`piekstra.<bin>`), stdin, env, or 1Password through `op` (`--op <REF>`) — never argv
 - [ ] A URL or host from outside the binary goes through `pk_cli_core::transport::require_secure_url` before a credential travels with it; an `api` passthrough resolves its path with `pk_cli_http::ApiArgs::secure_url`. A passthrough or a host override may name any `https` host, since the user chose it. A URL from a provider's response maps a refusal to `CliError::Upstream`, and gets no credential unless its parsed host is the provider's
 - [ ] A provider client that attaches a credential follows no redirects (`Policy::none()`, as `BlockingTransport` does, and every client behind `Transport` keeps that), or sets `transport::secure_redirects`, or `transport::same_host_redirects` if it sends a provider's own auth header, which reqwest keeps on every hop
@@ -145,6 +146,16 @@ Google Home's, replacing a hand-kept device→room table. Producers declare
 Consumer: [`creator-portal`](https://github.com/piekstra/creator-portal) reads every producer through the crate's types, checks
 `social/v1` in each CLI's `info.profiles`, and marks a platform unavailable,
 keeping the others, when its CLI lacks the profile or a document does not parse.
+
+## Account profiles (DESIGN.md §2.5)
+
+The rule is from 2026-12-11. A row moves to **required** once the CLI's
+release that enforces `--profile` is installed and every caller passes it.
+
+| CLI | Status |
+|---|---|
+| example-cli | reference implementation (cli-common v0.48.0): `ProfileArg`, `profiles` subcommand, `adopt` of the username-keyed item |
+| gdrv (drive-cli), through `pk-cli-drive` | profiles from the start; `<PREFIX>_DRIVE_PROFILE` and the lone-profile pick in `client import --from-cli` removed in cli-common v0.48.0 |
 
 ## Browser sign-in (DESIGN.md §2.2)
 

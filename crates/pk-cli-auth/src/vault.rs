@@ -836,6 +836,56 @@ impl Vault {
         }
     }
 
+    /// Move every entry of profile `from` (`<from>/…`) to `<to>/…`, for
+    /// `profiles rename`. Each is written under its new name and read back
+    /// before the old one is deleted, so a failure leaves every entry under
+    /// one name or the other, never lost. Refuses when `to` already holds
+    /// entries. How many moved. Reads the key once, and only when `from`
+    /// holds entries; the key item itself is not renamed, so the keychain
+    /// asks nothing new.
+    pub fn rename_profile(&self, from: &str, to: &str) -> Result<usize, CliError> {
+        let from_prefix = format!("{from}/");
+        let to_prefix = format!("{to}/");
+        let names = self.names()?;
+        if names.iter().any(|n| n.starts_with(&to_prefix)) {
+            return Err(CliError::Usage(format!(
+                "the vault already holds entries for profile `{to}`"
+            )));
+        }
+        let mut moved = 0;
+        for name in names.iter().filter(|n| n.starts_with(&from_prefix)) {
+            let Some(value) = self.get(name)? else {
+                continue;
+            };
+            let new_name = format!("{to_prefix}{}", &name[from_prefix.len()..]);
+            self.put(&new_name, &value)?;
+            match self.get(&new_name)? {
+                Some(back) if back.expose() == value.expose() => {}
+                _ => {
+                    return Err(CliError::Other(format!(
+                        "the vault entry `{new_name}` did not read back; `{name}` is kept"
+                    )))
+                }
+            }
+            self.delete(name)?;
+            moved += 1;
+        }
+        Ok(moved)
+    }
+
+    /// Delete every entry of profile `name` (`<name>/…`), for
+    /// `profiles remove`. How many went.
+    pub fn remove_profile(&self, name: &str) -> Result<usize, CliError> {
+        let prefix = format!("{name}/");
+        let mut removed = 0;
+        for entry in self.names()?.iter().filter(|n| n.starts_with(&prefix)) {
+            if self.delete(entry)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     /// Every entry's name, sorted, leaving out entries that do not decrypt
     /// ([`list`](Self::list) names those). Reads the keychain only when
     /// there are entries.

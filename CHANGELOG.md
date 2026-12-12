@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.48.0 — 2026-12-11
+
+- **Every account is a named profile, and `--profile` is required** (DESIGN.md §1.1, §1.2,
+  §2.5, conformance.md). The owner's rule: no default profile, no current profile, no
+  environment or config fallback; a command that touches an account without `--profile` fails
+  with exit 2 listing the profiles by name and how to pass one.
+- `pk-cli-config`: `profile::ProfileArg` (the global flag, no `env`), `profile::require` (the
+  flag alone), `Profiles::rename`, `Profiles::adopt_legacy` / `legacy_credential` /
+  `legacy_owner` (the pre-profiles sign-in named in place), and `profile::command`:
+  `ProfilesCommand` (`list`, `add`, `rename`, `remove`, `adopt`), `ProfileHost`, `run`, results
+  as `profile-change/v1`. `pk-cli-config` now depends on clap.
+- **Breaking in behaviour:** `profile::resolve` / `resolve_from` are deprecated and no longer
+  read `<PREFIX>_PROFILE`; with the variable set and no `--profile` they fail (exit 2) naming the
+  variable and the flag to pass. A CLI that set `env = "<PREFIX>_PROFILE"` on its clap flag
+  drops it when it upgrades.
+- `pk-cli-auth`: `profile::Slot` (a profile's credential in the vault as `<profile>/<entry>`, or
+  in the keychain item it adopted), `Vault::rename_profile`, `Vault::remove_profile`.
+- `pk-cli-drive`: `<PREFIX>_DRIVE_PROFILE` is no longer read (a run setting it without
+  `--profile` fails naming it), and `client import --from-cli` needs `--cli-profile`: it no
+  longer picks the other CLI's lone profile.
+- `example-cli`: global `--profile`, required by `auth`, `summary`, `balance`, `bills`,
+  `documents`; `profiles` subcommand; the pre-profiles username item adoptable in place.
+
 ## v0.47.0 — 2026-12-11
 
 - **`pk-cli-drive`: the rclone backend is removed.** Every family CLI that keeps state in Drive

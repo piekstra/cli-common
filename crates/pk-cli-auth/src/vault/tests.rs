@@ -874,3 +874,30 @@ fn a_new_keys_read_back_waits_at_most_the_bound() {
     let fresh = Vault::new(Arc::clone(&keys), &dir);
     assert_eq!(fresh.get("a").unwrap().unwrap().expose(), "one");
 }
+
+#[test]
+fn a_profile_is_renamed_and_removed_with_its_entries_only() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let vault = tmp.vault_with(&keys);
+    vault.put("adult1/token", &secret("t1")).unwrap();
+    vault.put("adult1/client", &secret("c1")).unwrap();
+    vault.put("adult10/token", &secret("other")).unwrap();
+    vault.put("adult2/token", &secret("t2")).unwrap();
+    assert_eq!(vault.rename_profile("adult1", "parent").unwrap(), 2);
+    assert_eq!(
+        vault.names().unwrap(),
+        [
+            "adult10/token",
+            "adult2/token",
+            "parent/client",
+            "parent/token"
+        ]
+    );
+    assert_eq!(vault.get("parent/token").unwrap().unwrap().expose(), "t1");
+    let err = vault.rename_profile("adult2", "parent").unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(vault.remove_profile("parent").unwrap(), 2);
+    assert_eq!(vault.names().unwrap(), ["adult10/token", "adult2/token"]);
+    assert_eq!(vault.rename_profile("nobody", "x").unwrap(), 0);
+}

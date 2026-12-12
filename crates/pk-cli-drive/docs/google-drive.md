@@ -143,8 +143,9 @@ fn run(args: &DriveArgs, common: &pk_cli_core::CommonArgs) -> Result<(), pk_cli_
 A CLI whose global `--profile` means something else (medrec's records
 profiles) mounts `DriveCommand` itself and passes the Drive profile it
 resolved (from its settings) to `run`, and names its own flag for remedies
-with `DriveCli::profile_flag("--drive-profile")`. The environment's fallback
-is `<PREFIX>_DRIVE_PROFILE`.
+with `DriveCli::profile_flag("--drive-profile")`. There is no default
+profile and no environment fallback: `<PREFIX>_DRIVE_PROFILE` is no longer
+read, and a run that sets it without the flag fails naming it.
 
 | Command | Does | Output |
 |---|---|---|
@@ -152,7 +153,7 @@ is `<PREFIX>_DRIVE_PROFILE`.
 | `status [--local]` | The stored sign-in, and one `about` call to Drive unless `--local` (which reads no keychain) | `auth-status/v1` plus `profile`, `scopes`, `client`, `signed_in_at` |
 | `logout [--revoke] [--forget]` | Removes the token set. `--revoke` also revokes the grant at Google, which ends every sign-in of that account through any client of the Cloud project (a web app's too), on every machine. `--forget` removes the profile and its client too | `drive-logout/v1` |
 | `about` | The account's email and storage quota | `drive-about/v1` |
-| `client import --file <PATH> \| --stdin \| --from-profile <NAME> \| --from-cli <CLI> [--cli-profile <NAME>] [--overwrite]` | Stores a Desktop client's JSON (`--client-file`, `--client-stdin` as on `login` work too), or copies the client another profile of this CLI holds, without its sign-in (`from_profile` in the output), or the one another family CLI's profile holds (`from_cli`, and the profile it came from as `cli_profile`; that CLI's only profile holding one unless `--cli-profile` names it). Replacing a different client needs `--overwrite` and drops the profile's sign-in | `drive-client/v1` |
+| `client import --file <PATH> \| --stdin \| --from-profile <NAME> \| --from-cli <CLI> [--cli-profile <NAME>] [--overwrite]` | Stores a Desktop client's JSON (`--client-file`, `--client-stdin` as on `login` work too), or copies the client another profile of this CLI holds, without its sign-in (`from_profile` in the output), or the one another family CLI's profile holds (`from_cli`, and the profile it came from as `cli_profile`; `--cli-profile` is required, never inferred). Replacing a different client needs `--overwrite` and drops the profile's sign-in | `drive-client/v1` |
 | `folder create <NAME>` | Makes a folder at the top of My Drive for a store and prints its id and spec; one of that name already there (that this sign-in can see) is reused, two are an error. Under `drive.file` a store must be a folder the app's client made | `drive-folder/v1` |
 | `folder list` | The folders at the top of My Drive this sign-in can see | `drive-folder-list/v1` |
 | `profiles list` | The profiles, with account, scopes and whether signed in. Reads no keychain | `profile-list/v1` |
