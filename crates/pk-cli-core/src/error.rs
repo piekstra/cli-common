@@ -92,6 +92,12 @@ pub enum Reason {
     /// reads it, and signing out or in again only loses it.
     /// `pk_cli_secrets::reach::unreachable` gives it, with exit 5.
     KeychainUnreachable,
+    /// The command acts on an account and no `--profile` was given (exit 2).
+    ProfileRequired,
+    /// `--profile` names a profile the CLI does not have (exit 2).
+    ProfileUnknown,
+    /// What was given as a profile cannot be the name of one (exit 2).
+    ProfileInvalid,
     /// A cause only this CLI has. Name it once as a `const`, and compare with that.
     Provider(&'static str),
 }
@@ -113,6 +119,9 @@ impl Reason {
             Reason::BadRequest => "bad_request",
             Reason::ClientBlocked => "client_blocked",
             Reason::KeychainUnreachable => "keychain_unreachable",
+            Reason::ProfileRequired => "profile_required",
+            Reason::ProfileUnknown => "profile_unknown",
+            Reason::ProfileInvalid => "profile_invalid",
             Reason::Provider(slug) => slug,
         }
     }
@@ -143,6 +152,18 @@ impl CliError {
         matches!(
             self.reason(),
             Some(Reason::KeyNotRead | Reason::KeychainUnreachable)
+        )
+    }
+
+    /// Whether the command stopped for want of a usable `--profile`: none was
+    /// given ([`Reason::ProfileRequired`]), the CLI has none of that name
+    /// ([`Reason::ProfileUnknown`]), or it is no profile name
+    /// ([`Reason::ProfileInvalid`]). Nothing was read or sent. A caller that runs
+    /// another family CLI tells it from every other exit 2 by `error.reason`.
+    pub fn profile_not_usable(&self) -> bool {
+        matches!(
+            self.reason(),
+            Some(Reason::ProfileRequired | Reason::ProfileUnknown | Reason::ProfileInvalid)
         )
     }
 

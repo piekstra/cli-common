@@ -91,7 +91,8 @@ impl ProfileName {
                 "`{}` is not a profile name: use 1 to {MAX_LEN} lowercase letters, digits, \
                  `-` or `_`, starting with a letter or a digit",
                 name.escape_debug()
-            )))
+            ))
+            .because(Reason::ProfileInvalid))
         }
     }
 
@@ -564,9 +565,11 @@ fn missing(configured: &Profiles, bin: &str, adopts: bool) -> CliError {
                 there is no default profile";
     if configured.is_empty() {
         CliError::Usage(format!("{base}; no profile is configured"))
+            .because(Reason::ProfileRequired)
             .with_remedy(first_profile(bin, adopts))
     } else {
         CliError::Usage(format!("{base}; profiles: {}", configured.joined()))
+            .because(Reason::ProfileRequired)
             .with_remedy(format!("pass one, e.g. `{bin} --profile <NAME> …`"))
     }
 }
@@ -607,20 +610,18 @@ pub fn resolve_from(
         (None, Some(value)) => Err(CliError::Usage(format!(
             "{env_var} is no longer read: a profile is named on the command line only"
         ))
+        .because(Reason::ProfileRequired)
         .with_remedy(format!("pass `--profile {}` instead", value.escape_debug()))),
         (given, _) => require(given, configured, bin),
     }
 }
 
 fn unknown(name: &ProfileName, configured: &Profiles) -> CliError {
-    if configured.is_empty() {
-        CliError::Usage(format!("no profile `{name}`; no profile is configured"))
-    } else {
-        CliError::Usage(format!(
-            "no profile `{name}`; configured: {}",
-            configured.joined()
-        ))
-    }
+    let configured = match configured.is_empty() {
+        true => "no profile is configured".to_string(),
+        false => format!("configured: {}", configured.joined()),
+    };
+    CliError::Usage(format!("no profile `{name}`; {configured}")).because(Reason::ProfileUnknown)
 }
 
 /// `profiles list --json`. Fields are added within `/v1` only as optional

@@ -267,6 +267,28 @@ pub fn store_signin<T>(
     lock.store_signin(|| store(&load()?.holder(signed_in)?))
 }
 
+/// [`store_signin`] for a CLI that can end a session at its provider: a session
+/// that could not be stored is live there and known to nobody, so `on_lost` ends
+/// it, with the lock released. It answers whether the provider confirmed that, and
+/// the error says which. `store` must have stored nothing when it fails.
+pub fn store_signin_or_end<S, T>(
+    lock: &RefreshLock,
+    load: impl FnOnce() -> Result<Profiles, CliError>,
+    signed_in: &StoredProfile,
+    session: S,
+    store: impl FnOnce(&ProfileName, &S) -> Result<T, CliError>,
+    on_lost: impl FnOnce(&S) -> bool,
+) -> Result<T, CliError> {
+    store_signin(lock, load, signed_in, |name| store(name, &session)).map_err(|e| {
+        e.with_note(match on_lost(&session) {
+            true => "the new session was ended at the provider",
+            false => {
+                "the new session could not be ended at the provider, so it may still be live there"
+            }
+        })
+    })
+}
+
 /// [`store_signin`] for a renewal's write-back, inside the `grant` of
 /// [`RefreshLock::renew`], which holds the lock: the same check, and the lock
 /// not taken again. `renewing` is the profile as the command read it
@@ -324,24 +346,53 @@ pub fn browser_signin<S, T, E: Into<CliError>>(
     store: impl FnOnce(&ProfileName, S) -> Result<T, CliError>,
     forget_browser: impl FnOnce(&StorageName) -> Result<bool, E>,
 ) -> Result<T, CliError> {
+    beside_a_removal(lock, &load, signed_in, forget_browser, || {
+        let session = capture()?;
+        store_signin(lock, &load, signed_in, |name| store(name, session))
+    })
+}
+
+/// [`browser_signin`] for a CLI that can end a session at its provider: one that
+/// could not be stored is ended as [`store_signin_or_end`] does it.
+pub fn browser_signin_or_end<S, T, E: Into<CliError>>(
+    lock: &RefreshLock,
+    load: impl Fn() -> Result<Profiles, CliError>,
+    signed_in: &StoredProfile,
+    capture: impl FnOnce() -> Result<S, CliError>,
+    store: impl FnOnce(&ProfileName, &S) -> Result<T, CliError>,
+    forget_browser: impl FnOnce(&StorageName) -> Result<bool, E>,
+    on_lost: impl FnOnce(&S) -> bool,
+) -> Result<T, CliError> {
+    beside_a_removal(lock, &load, signed_in, forget_browser, || {
+        let session = capture()?;
+        store_signin_or_end(lock, &load, signed_in, session, store, on_lost)
+    })
+}
+
+/// `sign_in`, with the two checks of [`browser_signin`] around it.
+fn beside_a_removal<T, E: Into<CliError>>(
+    lock: &RefreshLock,
+    load: &impl Fn() -> Result<Profiles, CliError>,
+    signed_in: &StoredProfile,
+    forget_browser: impl FnOnce(&StorageName) -> Result<bool, E>,
+    sign_in: impl FnOnce() -> Result<T, CliError>,
+) -> Result<T, CliError> {
     lock.before_signin()?;
     load()?.holder(signed_in)?;
-    capture()
-        .and_then(|session| store_signin(lock, &load, signed_in, |name| store(name, session)))
-        .map_err(|failed| {
-            // A config that does not read does not say the profile is gone.
-            if !load().is_ok_and(|now| now.holder(signed_in).is_err()) {
-                return failed;
-            }
-            match forget_browser(signed_in.storage()) {
-                Ok(_) => failed,
-                Err(e) => failed.with_note(format_args!(
-                    "the browser profile of the removed profile is still on this machine and may \
-                     hold its session: {}",
-                    e.into()
-                )),
-            }
-        })
+    sign_in().map_err(|failed| {
+        // A config that does not read does not say the profile is gone.
+        if !load().is_ok_and(|now| now.holder(signed_in).is_err()) {
+            return failed;
+        }
+        match forget_browser(signed_in.storage()) {
+            Ok(_) => failed,
+            Err(e) => failed.with_note(format_args!(
+                "the browser profile of the removed profile is still on this machine and may hold \
+                 its session: {}",
+                e.into()
+            )),
+        }
+    })
 }
 
 /// [`ProfileHost::remove_data`](pk_cli_config::profile::command::ProfileHost::remove_data)
