@@ -81,7 +81,11 @@ impl ProfileStore {
         match &self.bin {
             Some(bin) => ConfigStore::new(bin).with_override(Some(self.path.clone())),
             None => {
-                let dir = self.path.parent().unwrap_or(Path::new("."));
+                let dir = self
+                    .path
+                    .parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
                 ConfigStore::new("unused")
                     .with_override(Some(self.path.clone()))
                     .with_lock_dir(dir)

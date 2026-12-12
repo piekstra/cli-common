@@ -16,13 +16,22 @@
   marker. A contender retries every 25 ms for 10 s (`LOCK_WAIT`, `with_lock_wait`), then fails
   with `CliError::Upstream` (exit 5, retry) naming the lock file, with an `lsof <that path>`
   remedy, having written nothing. `save` is unchanged and takes no lock.
+- **Protection starts once every copy sharing the config is on v0.50.0 or later.** An older copy
+  (a server not yet restarted, a bundled binary) takes no lock, so it can still undo, or be undone
+  by, a locked update.
 - The config lock lives in the app's own config directory, `~/.config/<bin>/` (from `HOME`, as
-  `token-refresh.lock` does; `with_lock_dir` to move it), never beside a symlink's target in a
-  dotfiles checkout. It is `config.json.lock` for a config in that directory and
-  `config.json.<hash>.lock` for one elsewhere, keyed to the resolved path, so every path to one
-  file shares one lock (`ConfigStore::lock_path`). Owner-only, never removed. Where it cannot be
-  created, an update that changes nothing succeeds read-only; one that changes something fails
-  (exit 1) and writes nothing.
+  `token-refresh.lock` does), so a config file linked into a dotfiles checkout leaves no lock file
+  there. With no home directory, or where the lock cannot be created in it, it is in the config
+  file's own directory. It is `config.json.lock` for a config in the lock's directory and
+  `config.json.<hash>.lock` for one elsewhere, keyed to the canonical path (links in any component
+  followed, a dangling one included, `..` resolved), so every path to one file gets one lock,
+  before and after its directory exists (`ConfigStore::lock_path`). Owner-only, never removed.
+  Where neither place can hold it, an update that changes nothing succeeds read-only; one that
+  changes something fails (exit 1) and writes nothing. `with_lock_dir` names one directory, with
+  no fallback.
+- The lock excludes only processes with the same home directory. The usual
+  `~/.config/<bin>/config.json` keeps its one lock with no home directory too; a linked,
+  `--config` or `XDG_CONFIG_HOME` config does not (DESIGN.md §2.5).
 - **Rule** (DESIGN.md §2.5, conformance.md): a command that writes config uses
   `ConfigStore::update` and never `load` then `save` across a network or keychain call; every
   `ProfileHost` implements `update` with `update_in`.

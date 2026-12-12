@@ -19,7 +19,7 @@ pub mod profile;
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use pk_cli_core::lock_file;
@@ -71,7 +71,8 @@ impl ConfigStore {
 
     /// Keep the lock file in `dir` instead of `~/.config/<app>/`. For a test,
     /// or a store whose app directory is elsewhere. Every process writing the
-    /// same config must name the same directory.
+    /// same config must name the same directory, so there is no fallback
+    /// when the lock cannot be created in it.
     pub fn with_lock_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.lock_dir = Some(dir.into());
         self
@@ -131,20 +132,19 @@ impl ConfigStore {
     /// the lock is released before this returns.
     ///
     /// The lock is an OS advisory lock (`pk_cli_core::lock_file`) on a file
-    /// in the app's own config directory, keyed to the config file
-    /// ([`ConfigStore::lock_path`]), never beside a symlink's target in a
-    /// dotfiles checkout. The operating system releases it when its holder
+    /// keyed to the config file; [`ConfigStore::lock_path`] says where it is
+    /// and which processes share it. The operating system releases it when its holder
     /// exits however it exits, so a crashed writer never leaves it stuck. A
     /// contender tries it every 25 ms for [`LOCK_WAIT`]
     /// ([`ConfigStore::with_lock_wait`]), then fails with
     /// [`CliError::Upstream`] (exit 5: retry) naming the lock file, having
     /// changed nothing. It only excludes writers that take it: a bare `save`
-    /// does not.
+    /// does not, and neither does a binary built on cli-common before 0.50.
     ///
-    /// Where the lock file cannot be created at all (no home directory, a
-    /// read-only directory), `f` still runs on the loaded config: if it
-    /// changes nothing this succeeds, read-only; if it changes something,
-    /// nothing is written and the error (exit 1) names the lock.
+    /// Where no lock file can be made, in the app's directory or in the
+    /// config's own, `f` still runs on the loaded config: if it changes
+    /// nothing this succeeds, read-only; if it changes something, nothing is
+    /// written and the error (exit 1) names each lock tried.
     ///
     /// Keep `f` short: no network call, keychain read or prompt inside it.
     /// Do that work before, then re-check inside `f` that what it relied on
@@ -154,7 +154,19 @@ impl ConfigStore {
     where
         T: Serialize + DeserializeOwned + Default,
     {
-        let held = match self.lock() {
+        self.update_from(home_dir(), f)
+    }
+
+    /// [`ConfigStore::update`] with the home directory passed in, for a test.
+    fn update_from<T, R>(
+        &self,
+        home: Option<PathBuf>,
+        f: impl FnOnce(&mut T) -> Result<R, CliError>,
+    ) -> Result<R, CliError>
+    where
+        T: Serialize + DeserializeOwned + Default,
+    {
+        let held = match self.lock(home) {
             Ok(held) => Ok(held),
             Err(Unlocked::Busy(e)) => return Err(e),
             Err(Unlocked::Unavailable(why)) => Err(why),
@@ -176,53 +188,83 @@ impl ConfigStore {
         Ok(result)
     }
 
-    /// The lock file [`ConfigStore::update`] takes. It lives in the app's
-    /// own config directory, `~/.config/<app>/` (from `HOME`, then
-    /// `USERPROFILE`, as `pk_cli_auth::refresh_lock` does, so a launchd job
-    /// and a shell agree), or [`ConfigStore::with_lock_dir`]'s. Its name is
-    /// keyed to the file the config path resolves to through its symlinks:
-    /// `<file>.lock` when that file is in the same directory (the usual
-    /// `config.json.lock`), else `<file>.<hash>.lock`, the hash of the
-    /// resolved absolute path. So a config linked into a dotfiles checkout
-    /// gets no lock file in the checkout, and every path to one file shares
-    /// one lock. The file holds nothing and is never removed.
+    /// The lock file [`ConfigStore::update`] takes, or would try first.
+    ///
+    /// **Where.** The app's own config directory, `~/.config/<app>/` (`~` is
+    /// `HOME`, then `USERPROFILE`, as for `pk_cli_auth::refresh_lock`), so a
+    /// config file linked into a dotfiles checkout leaves no lock file in
+    /// the checkout. (Where `~/.config/<app>` itself is a link into one, the
+    /// checkout is the app's directory and the lock is in it.) With no home
+    /// directory, or one the lock cannot be created in, it is the config
+    /// file's own directory instead. [`ConfigStore::with_lock_dir`] names
+    /// one directory and has no fallback.
+    ///
+    /// **Which.** `<file>.lock` when the config file is in the lock's
+    /// directory (the usual `config.json.lock`), else `<file>.<hash>.lock`,
+    /// the hash of the file's canonical path: symlinks followed in every
+    /// component, a dangling one included, `..` resolved, and the part that
+    /// does not exist yet appended as written. So every path to one file
+    /// gets one lock, before and after its directory is created. The file
+    /// holds nothing and is never removed.
+    ///
+    /// **Who it excludes.** Processes with the same home directory. For the
+    /// usual config, in `~/.config/<app>/`, the fallback is that same
+    /// `config.json.lock`, so a process with no home directory shares it
+    /// too. For a config elsewhere (a linked one, `--config`,
+    /// `XDG_CONFIG_HOME`), a process with another home directory, with none,
+    /// or unable to create the lock in it takes a different lock, and the
+    /// two do not exclude each other; give every writer the same `HOME`.
     pub fn lock_path(&self) -> Result<PathBuf, CliError> {
-        let dir = absolute(&self.lock_dir()?)?;
-        let target = absolute(&self.target()?)?;
+        Ok(self.lock_paths(home_dir())?.0)
+    }
+
+    /// The lock to take, and the one to take if that cannot be created.
+    fn lock_paths(&self, home: Option<PathBuf>) -> Result<(PathBuf, Option<PathBuf>), CliError> {
+        let target = canonical(&self.path()?)?;
         let name = target
             .file_name()
             .ok_or_else(|| CliError::Other(format!("`{}` names no file", target.display())))?
             .to_string_lossy()
             .into_owned();
-        if target.parent() == Some(dir.as_path()) {
-            Ok(dir.join(format!("{name}.lock")))
-        } else {
-            let key = fnv1a(target.as_os_str().as_encoded_bytes());
-            Ok(dir.join(format!("{name}.{key:016x}.lock")))
+        let own = target.with_file_name(format!("{name}.lock"));
+        let dir = match (&self.lock_dir, home) {
+            (Some(dir), _) => dir.clone(),
+            (None, Some(home)) => home.join(".config").join(&self.app),
+            (None, None) => return Ok((own, None)),
+        };
+        let dir = absolute(&dir)?;
+        if Some(canonical(&dir)?.as_path()) == target.parent() {
+            return Ok((dir.join(format!("{name}.lock")), None));
         }
+        let key = fnv1a(target.as_os_str().as_encoded_bytes());
+        let keyed = dir.join(format!("{name}.{key:016x}.lock"));
+        Ok((keyed, self.lock_dir.is_none().then_some(own)))
     }
 
-    fn lock_dir(&self) -> Result<PathBuf, CliError> {
-        if let Some(dir) = &self.lock_dir {
-            return Ok(dir.clone());
-        }
-        let home = ["HOME", "USERPROFILE"]
-            .iter()
-            .find_map(|name| std::env::var_os(name).filter(|v| !v.is_empty()))
-            .ok_or_else(|| {
-                CliError::Other(
-                    "cannot locate the home directory for the config lock (HOME and \
-                     USERPROFILE are unset)"
-                        .into(),
-                )
-            })?;
-        Ok(PathBuf::from(home).join(".config").join(&self.app))
-    }
-
-    fn lock(&self) -> Result<lock_file::Held, Unlocked> {
-        let path = self
-            .lock_path()
+    fn lock(&self, home: Option<PathBuf>) -> Result<lock_file::Held, Unlocked> {
+        let (first, fallback) = self
+            .lock_paths(home)
             .map_err(|e| Unlocked::Unavailable(e.to_string()))?;
+        let Some(fallback) = fallback else {
+            return self.lock_at(&first);
+        };
+        match self.lock_at(&first) {
+            // Only where the preferred lock file does not exist. One that is
+            // there and will not open is another process's lock (a root
+            // run's, say): taking a different one would split the two.
+            Err(Unlocked::Unavailable(why)) if fs::symlink_metadata(&first).is_err() => {
+                self.lock_at(&fallback).map_err(|refused| match refused {
+                    Unlocked::Unavailable(also) => {
+                        Unlocked::Unavailable(format!("{why}; then {also}"))
+                    }
+                    busy => busy,
+                })
+            }
+            taken => taken,
+        }
+    }
+
+    fn lock_at(&self, path: &Path) -> Result<lock_file::Held, Unlocked> {
         if let Some(dir) = path.parent() {
             private_file::create_dir_all(dir).map_err(|e| {
                 Unlocked::Unavailable(format!(
@@ -231,25 +273,26 @@ impl ConfigStore {
                 ))
             })?;
         }
-        lock_file::acquire(&path, self.lock_wait, LOCK_POLL, || {}).map_err(|refused| match refused
-        {
-            lock_file::Refused::Held => Unlocked::Busy(
-                CliError::Upstream(format!(
-                    "another process has held the config lock {} for over {:?}; nothing \
-                         was changed",
-                    path.display(),
-                    self.lock_wait
-                ))
-                .with_remedy(format!(
-                    "try again; if it persists, find the process holding it with `lsof {}`",
+        lock_file::acquire(path, self.lock_wait, LOCK_POLL, || {}).map_err(
+            |refused| match refused {
+                lock_file::Refused::Held => Unlocked::Busy(
+                    CliError::Upstream(format!(
+                        "another process has held the config lock {} for over {:?}; nothing \
+                     was changed",
+                        path.display(),
+                        self.lock_wait
+                    ))
+                    .with_remedy(format!(
+                        "try again; if it persists, find the process holding it with `lsof {}`",
+                        path.display()
+                    )),
+                ),
+                lock_file::Refused::Broken { step, error } => Unlocked::Unavailable(format!(
+                    "{step} the config lock {}: {error}",
                     path.display()
                 )),
-            ),
-            lock_file::Refused::Broken { step, error } => Unlocked::Unavailable(format!(
-                "{step} the config lock {}: {error}",
-                path.display()
-            )),
-        })
+            },
+        )
     }
 
     /// The file a write reaches: [`ConfigStore::path`] through its symlinks.
@@ -297,6 +340,62 @@ enum Unlocked {
 fn absolute(path: &Path) -> Result<PathBuf, CliError> {
     std::path::absolute(path)
         .map_err(|e| CliError::Other(format!("resolving {}: {e}", path.display())))
+}
+
+/// Most links [`canonical`] follows that lead nowhere yet, as Linux's
+/// `MAXSYMLINKS`.
+const MAX_LINKS: usize = 40;
+
+/// The one path that names the file at `path`, whether or not it exists:
+/// what exists is `fs::canonicalize`d and the missing rest appended. The
+/// answer is the same before and after the missing part is created, which a
+/// lock keyed to it depends on.
+fn canonical(path: &Path) -> Result<PathBuf, CliError> {
+    walk(PathBuf::new(), &absolute(path)?, &mut 0).ok_or_else(|| {
+        CliError::Other(format!(
+            "resolving {}: more than {MAX_LINKS} symbolic links",
+            path.display()
+        ))
+    })
+}
+
+/// `path` taken from `real`, which is canonical, one component at a time.
+/// `None` for a chain of more than [`MAX_LINKS`] links.
+fn walk(mut real: PathBuf, path: &Path, links: &mut usize) -> Option<PathBuf> {
+    for component in path.components() {
+        match component {
+            Component::CurDir => continue,
+            // `real` holds no link, so its parent is what `..` means; a
+            // missing directory is created as a plain one.
+            Component::ParentDir => {
+                real.pop();
+                continue;
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {}
+        }
+        let next = real.join(component);
+        real = if let Ok(exists) = fs::canonicalize(&next) {
+            exists
+        } else if let Ok(target) = fs::read_link(&next) {
+            // A link to what does not exist yet.
+            *links += 1;
+            if *links > MAX_LINKS {
+                return None;
+            }
+            walk(real, &target, links)?
+        } else {
+            next
+        };
+    }
+    Some(real)
+}
+
+/// `HOME`, then `USERPROFILE`. An empty variable counts as unset.
+fn home_dir() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
 }
 
 /// FNV-1a, 64 bits: a lock file's name must be the same in every process
@@ -652,6 +751,179 @@ mod tests {
         assert_eq!(err.exit_code(), 1);
         assert!(err.to_string().contains("config lock"), "{err}");
         assert_eq!(store.load::<Demo>().unwrap(), demo());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn store_at(path: impl Into<PathBuf>) -> ConfigStore {
+        ConfigStore::new("app")
+            .with_override(Some(path))
+            .with_lock_wait(Duration::from_millis(30))
+    }
+
+    /// The lock `store` takes first with `home` as the home directory.
+    fn lock_with(store: &ConfigStore, home: &Path) -> PathBuf {
+        store.lock_paths(Some(home.to_path_buf())).unwrap().0
+    }
+
+    /// `..`, and a directory that does not exist until the first write:
+    /// every spelling gets the same lock, before and after.
+    #[test]
+    fn the_lock_is_the_same_through_dot_dot_and_before_and_after_the_directory_exists() {
+        let dir = fresh_dir("identity");
+        let home = dir.join("home");
+        fs::create_dir_all(dir.join("there")).unwrap();
+        let spellings = [
+            dir.join("cfg/deep/config.json"),
+            dir.join("there/../cfg/deep/config.json"),
+            dir.join("cfg/./missing/../deep/config.json"),
+        ];
+        let locks = || -> Vec<PathBuf> {
+            spellings
+                .iter()
+                .map(|path| lock_with(&store_at(path), &home))
+                .collect()
+        };
+        let before = locks();
+        assert_eq!(before[0], before[1]);
+        assert_eq!(before[0], before[2]);
+        fs::create_dir_all(dir.join("cfg/deep")).unwrap();
+        assert_eq!(locks(), before);
+        store_at(&spellings[0]).save(&demo()).unwrap();
+        assert_eq!(locks(), before);
+        // The app's own directory too: plain-named before and after.
+        let own = store_at(home.join(".config/app/config.json"));
+        let lock = home.join(".config/app/config.json.lock");
+        assert_eq!(lock_with(&own, &home), lock);
+        fs::create_dir_all(home.join(".config/app")).unwrap();
+        assert_eq!(lock_with(&own, &home), lock);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The directory is the link (a stowed `~/.config/<app>`), or one above
+    /// it is: both paths to the file contend on one lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_parent_directory_reaches_the_same_lock() {
+        use std::os::unix::fs::symlink;
+        let dir = fresh_dir("linkdir");
+        let home = dir.join("home");
+        fs::create_dir_all(dir.join("dotfiles/app")).unwrap();
+        fs::create_dir_all(home.join(".config")).unwrap();
+        symlink(dir.join("dotfiles/app"), home.join(".config/app")).unwrap();
+        symlink(dir.join("dotfiles"), dir.join("alias")).unwrap();
+        let usual = store_at(home.join(".config/app/config.json"));
+        let direct = store_at(dir.join("dotfiles/app/config.json"));
+        let above = store_at(dir.join("alias/app/config.json"));
+        let lock = lock_with(&usual, &home);
+        assert_eq!(lock_with(&direct, &home), lock);
+        assert_eq!(lock_with(&above, &home), lock);
+
+        let held = usual.lock(Some(home.clone())).ok().unwrap();
+        for other in [&direct, &above] {
+            let err = other
+                .update_from(Some(home.clone()), insert("lost"))
+                .unwrap_err();
+            assert_eq!(err.exit_code(), 5);
+        }
+        drop(held);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Links whose targets do not exist yet, the file's and a directory's,
+    /// are followed, and creating the targets changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_keys_the_lock_to_where_it_leads() {
+        use std::os::unix::fs::symlink;
+        let dir = fresh_dir("dangle");
+        let home = dir.join("home");
+        fs::create_dir_all(&dir).unwrap();
+        symlink(Path::new("dotfiles/app/config.json"), dir.join("file")).unwrap();
+        symlink(Path::new("./dotfiles/app"), dir.join("folder")).unwrap();
+        let paths = [
+            dir.join("dotfiles/app/config.json"),
+            dir.join("file"),
+            dir.join("folder/config.json"),
+        ];
+        let locks = || paths.clone().map(|path| lock_with(&store_at(path), &home));
+        let before = locks();
+        assert_eq!(before[0], before[1]);
+        assert_eq!(before[0], before[2]);
+        fs::create_dir_all(dir.join("dotfiles/app")).unwrap();
+        assert_eq!(locks(), before);
+        fs::write(&paths[0], "{}").unwrap();
+        assert_eq!(locks(), before);
+
+        symlink(Path::new("loop"), dir.join("loop")).unwrap();
+        let err = canonical(&dir.join("loop")).unwrap_err();
+        assert!(err.to_string().contains("symbolic links"), "{err}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// No home directory: the write works, locked in the config's own
+    /// directory. For the usual config that is the very lock a process with
+    /// a home directory takes, so the two still exclude each other.
+    #[test]
+    fn with_no_home_a_write_works_and_the_usual_config_keeps_its_one_lock() {
+        let dir = fresh_dir("nohome");
+        let home = dir.join("home");
+        let app = home.join(".config/app");
+        let store = store_at(app.join("config.json"));
+        store.update_from(None, insert("a")).unwrap();
+        assert!(app.join("config.json.lock").exists());
+
+        let held = store.lock(Some(home.clone())).ok().unwrap();
+        let err = store.update_from(None, insert("lost")).unwrap_err();
+        assert_eq!(err.exit_code(), 5);
+        drop(held);
+        let held = store.lock(None).ok().unwrap();
+        let err = store.update_from(Some(home), insert("lost")).unwrap_err();
+        assert_eq!(err.exit_code(), 5);
+        drop(held);
+        let got: Counters = store.load().unwrap();
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["a"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A home the app's directory cannot be created in (here a file): the
+    /// lock falls back to the config's directory, and only when that fails
+    /// too is the write refused, naming both.
+    #[test]
+    fn an_uncreatable_app_directory_falls_back_to_the_configs_own() {
+        let dir = fresh_dir("badhome");
+        fs::create_dir_all(&dir).unwrap();
+        let home = dir.join("home");
+        fs::write(&home, "").unwrap();
+        let store = store_at(dir.join("elsewhere/config.json"));
+        store.update_from(Some(home.clone()), insert("a")).unwrap();
+        assert!(dir.join("elsewhere/config.json.lock").exists());
+
+        // Neither place can hold it: the fallback's name is a directory.
+        let stuck = store_at(dir.join("stuck/config.json"));
+        fs::create_dir_all(dir.join("stuck/config.json.lock")).unwrap();
+        stuck
+            .update_from(Some(home.clone()), |_: &mut Counters| Ok(()))
+            .unwrap();
+        let err = stuck.update_from(Some(home), insert("a")).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        let text = err.to_string();
+        assert!(text.contains(".config") && text.contains("stuck"), "{text}");
+        assert!(!dir.join("stuck/config.json").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A preferred lock that exists and will not open is someone's lock:
+    /// the update refuses rather than take another one.
+    #[test]
+    fn an_existing_lock_that_will_not_open_is_not_worked_around() {
+        let dir = fresh_dir("foreign");
+        let home = dir.join("home");
+        let store = store_at(dir.join("elsewhere/config.json"));
+        // A directory there fails to open whoever runs the test, root too.
+        fs::create_dir_all(lock_with(&store, &home)).unwrap();
+        let err = store.update_from(Some(home), insert("a")).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(!dir.join("elsewhere").exists());
         let _ = fs::remove_dir_all(dir);
     }
 
