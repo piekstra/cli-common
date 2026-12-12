@@ -16,6 +16,8 @@ pub mod dates;
 pub mod error;
 pub mod info;
 pub mod list;
+#[cfg(feature = "lock")]
+pub mod lock_file;
 pub mod money;
 pub mod output;
 pub mod private_file;

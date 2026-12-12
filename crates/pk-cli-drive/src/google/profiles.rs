@@ -48,6 +48,9 @@ pub fn token_entry(profile: &ProfileName) -> String {
 /// `drive.json`: the configured Drive profiles.
 pub struct ProfileStore {
     path: PathBuf,
+    /// The binary whose config directory holds the lock; `None` for a store
+    /// at an explicit path, locked in that path's directory.
+    bin: Option<String>,
 }
 
 impl ProfileStore {
@@ -55,11 +58,19 @@ impl ProfileStore {
     pub fn for_binary(bin: &str) -> Result<Self, CliError> {
         let config = ConfigStore::new(bin).path()?;
         let dir = config.parent().unwrap_or(Path::new("."));
-        Ok(Self::at(dir.join("drive.json")))
+        Ok(ProfileStore {
+            path: dir.join("drive.json"),
+            bin: Some(bin.to_string()),
+        })
     }
 
+    /// A store at an explicit path. [`ProfileStore::update`]'s lock goes in
+    /// the same directory.
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        ProfileStore { path: path.into() }
+        ProfileStore {
+            path: path.into(),
+            bin: None,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -67,7 +78,19 @@ impl ProfileStore {
     }
 
     fn store(&self) -> ConfigStore {
-        ConfigStore::new("unused").with_override(Some(self.path.clone()))
+        match &self.bin {
+            Some(bin) => ConfigStore::new(bin).with_override(Some(self.path.clone())),
+            None => {
+                let dir = self
+                    .path
+                    .parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                ConfigStore::new("unused")
+                    .with_override(Some(self.path.clone()))
+                    .with_lock_dir(dir)
+            }
+        }
     }
 
     pub fn load(&self) -> Result<Profiles, CliError> {
@@ -78,6 +101,17 @@ impl ProfileStore {
         self.store().save(&ProfileFile {
             profiles: profiles.clone(),
         })
+    }
+
+    /// Change the profiles under the file's lock
+    /// ([`ConfigStore::update`]): a sign-in recording its account and a
+    /// `logout` of another profile at the same moment both land.
+    pub fn update<R>(
+        &self,
+        change: impl FnOnce(&mut Profiles) -> Result<R, CliError>,
+    ) -> Result<R, CliError> {
+        self.store()
+            .update(|file: &mut ProfileFile| change(&mut file.profiles))
     }
 
     /// `name`'s record; `None` when it is not configured.
@@ -91,20 +125,15 @@ impl ProfileStore {
 
     /// Add or replace `name`'s record.
     pub fn put(&self, name: &ProfileName, profile: &DriveProfile) -> Result<(), CliError> {
-        let mut profiles = self.load()?;
-        profiles.add(name.clone());
-        profiles.set_settings(name, profile)?;
-        self.save(&profiles)
+        self.update(|profiles| {
+            profiles.add(name.clone());
+            profiles.set_settings(name, profile)
+        })
     }
 
     /// Remove `name`; `false` when it was not there.
     pub fn remove(&self, name: &ProfileName) -> Result<bool, CliError> {
-        let mut profiles = self.load()?;
-        let removed = profiles.remove(name);
-        if removed {
-            self.save(&profiles)?;
-        }
-        Ok(removed)
+        self.update(|profiles| Ok(profiles.remove(name)))
     }
 }
 

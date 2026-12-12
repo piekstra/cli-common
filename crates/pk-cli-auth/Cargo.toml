@@ -12,7 +12,7 @@ authors.workspace = true
 
 [dependencies]
 pk-cli-config = { workspace = true }
-pk-cli-core = { workspace = true }
+pk-cli-core = { workspace = true, features = ["lock"] }
 pk-cli-secrets = { workspace = true }
 # vault: the key read through the pk-keyread helper first.
 pk-keyread = { workspace = true }

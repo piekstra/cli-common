@@ -64,11 +64,11 @@
 //! ```
 
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use pk_cli_core::CliError;
+use pk_cli_core::{lock_file, CliError};
 
 /// How long a contender waits by default: past the 60 s timeout on
 /// `pk_cli_http`'s clients, so it outlasts a holder whose grant takes all of it.
@@ -279,58 +279,31 @@ impl RefreshLock {
     }
 
     /// `contended` runs once, the first time another process holds the lock.
+    /// The lock itself is `pk_cli_core::lock_file`'s.
     fn acquire_within(
         &self,
         wait: Duration,
         contended: impl FnOnce(),
     ) -> Result<HeldLock, Refused> {
-        let file = self.open().map_err(Refused::Broken)?;
-        let started = Instant::now();
-        let mut contended = Some(contended);
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(HeldLock(file)),
-                Err(TryLockError::Error(e)) => {
-                    return Err(Refused::Broken(format!(
-                        "locking {}: {e}",
-                        self.path.display()
-                    )))
-                }
-                Err(TryLockError::WouldBlock) => {
-                    if let Some(contended) = contended.take() {
-                        contended();
-                    }
-                    let waited = started.elapsed();
-                    if waited >= wait {
-                        return Err(Refused::Held(format!(
-                            "another process has held {} for over {wait:?}, renewing or replacing \
-                             this session (a keychain prompt waiting for an answer keeps it \
-                             there)",
-                            self.path.display(),
-                        )));
-                    }
-                    std::thread::sleep(POLL_EVERY.min(wait - waited));
-                }
-            }
-        }
-    }
-
-    fn open(&self) -> Result<File, String> {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir).map_err(|e| {
-                format!("creating {} for the token-refresh lock: {e}", dir.display())
+                Refused::Broken(format!(
+                    "creating {} for the token-refresh lock: {e}",
+                    dir.display()
+                ))
             })?;
         }
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        #[cfg(unix)]
+        lock_file::acquire(&self.path, wait, POLL_EVERY, contended).map_err(|refused| match refused
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options
-            .open(&self.path)
-            .map_err(|e| format!("opening {}: {e}", self.path.display()))
+            lock_file::Refused::Held => Refused::Held(format!(
+                "another process has held {} for over {wait:?}, renewing or replacing \
+                     this session (a keychain prompt waiting for an answer keeps it there)",
+                self.path.display(),
+            )),
+            lock_file::Refused::Broken { step, error } => {
+                Refused::Broken(format!("{step} {}: {error}", self.path.display()))
+            }
+        })
     }
 }
 
@@ -353,18 +326,8 @@ impl Refused {
     }
 }
 
-/// The open lock file, with the lock on it.
-#[derive(Debug)]
-struct HeldLock(File);
-
-impl Drop for HeldLock {
-    /// Unlocks rather than relying on the close: a process another thread is
-    /// spawning has a copy of the descriptor until it execs, and the lock would
-    /// last as long as that copy, so the next holder would find it taken.
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
+/// The lock, released when dropped.
+type HeldLock = lock_file::Held;
 
 fn forget_unlocked<T>(
     why: &str,
@@ -402,9 +365,11 @@ pub(crate) fn home_from<V: AsRef<OsStr>>(var: impl Fn(&str) -> Option<V>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
+    use std::time::Instant;
 
     const CONTENDER_DIR: &str = "PK_REFRESH_LOCK_TEST_CONTENDER";
     const HOLDER_DIR: &str = "PK_REFRESH_LOCK_TEST_HOLDER";
@@ -682,7 +647,7 @@ mod tests {
             panic!("the lock is free");
         };
         // What a process being spawned on another thread holds until it execs.
-        let copy = held.0.try_clone().unwrap();
+        let copy = held.file().try_clone().unwrap();
         drop(held);
         lock_in(dir.path())
             .wait_at_most(Duration::ZERO)

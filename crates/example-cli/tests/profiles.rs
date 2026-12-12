@@ -105,6 +105,28 @@ fn the_old_environment_variable_picks_nothing() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
 
+/// A client that starts the CLI with no home directory, the config located
+/// by `XDG_CONFIG_HOME` alone: a config write works, and its lock is beside
+/// the config.
+#[test]
+fn a_config_write_works_with_no_home_directory() {
+    let home = Home::new("nohome");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_example-cli"))
+            .args(args)
+            .env("XDG_CONFIG_HOME", home.path())
+            .env_remove("HOME")
+            .env_remove("USERPROFILE")
+            .output()
+            .unwrap()
+    };
+    let out = run(&["profiles", "add", "work"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = run(&["profiles", "list", "--json"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("work"));
+    assert!(home.path().join("example-cli/config.json.lock").exists());
+}
+
 #[test]
 fn commands_that_touch_no_account_run_without_a_profile() {
     let home = Home::new("free");

@@ -3,7 +3,8 @@ name = "pk-cli-config"
 description = "Non-secret on-disk config for the piekstra CLI family: XDG-located JSON store with typed load/save."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# std::fs::File::lock (ConfigStore::update, through pk-cli-core's `lock`) needs 1.89.
+rust-version = "1.89"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -11,6 +12,6 @@ authors.workspace = true
 
 [dependencies]
 clap = { workspace = true }
-pk-cli-core = { workspace = true }
+pk-cli-core = { workspace = true, features = ["lock"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

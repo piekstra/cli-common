@@ -38,7 +38,7 @@ use clap_complete::Shell;
 use pk_cli_auth::vault::KeyStore;
 use pk_cli_auth::{key, AuthStatus, KeyArgs, LoginArgs, LogoutArgs, SetCredentialArgs};
 use pk_cli_browser::{BrowserArgs, BrowserError, Capture, Captured, Confirm, HostRule, Launch};
-use pk_cli_config::profile::command::{ProfileHost, ProfilesCommand};
+use pk_cli_config::profile::command::{update_in, Change, ProfileHost, ProfilesCommand};
 use pk_cli_config::profile::{ProfileArg, ProfileName, Profiles};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
@@ -351,9 +351,15 @@ impl ProfileHost for Host<'_> {
         Ok(self.store.load::<Config>()?.profiles)
     }
     fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
-        let mut cfg: Config = self.store.load()?;
-        cfg.profiles = profiles.clone();
-        self.store.save(&cfg)
+        self.update(&mut |now| {
+            *now = profiles.clone();
+            Ok(())
+        })
+    }
+    /// The profiles live in the config file other commands write too, so
+    /// every change is the store's locked read-modify-write.
+    fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+        update_in(self.store, |cfg: &mut Config| &mut cfg.profiles, change)
     }
     fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
         // The browser profile first: it is the step that refuses (a Chrome
@@ -916,8 +922,7 @@ fn config(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliErro
             }
             Ok(())
         }
-        ConfigCmd::Set { key, value } => {
-            let mut cfg: Config = store.load()?;
+        ConfigCmd::Set { key, value } => store.update(|cfg: &mut Config| {
             match key.as_str() {
                 "username" => cfg.username = Some(value.clone()),
                 "account" => cfg.account = Some(value.clone()),
@@ -938,10 +943,9 @@ fn config(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliErro
                     )))
                 }
             }
-            store.save(&cfg)
-        }
-        ConfigCmd::Unset { key } => {
-            let mut cfg: Config = store.load()?;
+            Ok(())
+        }),
+        ConfigCmd::Unset { key } => store.update(|cfg: &mut Config| {
             match key.as_str() {
                 "username" => cfg.username = None,
                 "account" => cfg.account = None,
@@ -956,8 +960,8 @@ fn config(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliErro
                     )))
                 }
             }
-            store.save(&cfg)
-        }
+            Ok(())
+        }),
     }
 }
 
@@ -1004,7 +1008,9 @@ mod tests {
     fn a_rename_moves_the_browser_profile_then_the_credential_and_resumes() {
         let tmp = Scratch::new("rename");
         let root = tmp.0.join("browser");
-        let store = ConfigStore::new(BIN).with_override(Some(tmp.0.join("config.json")));
+        let store = ConfigStore::new(BIN)
+            .with_override(Some(tmp.0.join("config.json")))
+            .with_lock_dir(&tmp.0);
         let mut profiles = Profiles::default();
         profiles.add(name("work"));
         profiles.adopt_legacy(name("old"), "demo").unwrap();
@@ -1054,6 +1060,67 @@ mod tests {
         assert!(!browser_dir(&root, "old").exists());
         assert_eq!(keys.get("demo").unwrap().unwrap().expose(), "legacy-secret");
         assert!(keys.get("owner1/demo").unwrap().is_none());
+    }
+
+    /// `profiles add` in several processes' worth of threads, and another
+    /// command storing a setting at the same moment, all land: the host's
+    /// `update` is the store's locked one.
+    #[test]
+    fn concurrent_profile_changes_and_settings_all_land() {
+        let tmp = Scratch::new("concurrent");
+        let path = tmp.0.join("config.json");
+        let lock_dir = tmp.0.as_path();
+        const ADDERS: usize = 6;
+        let barrier = std::sync::Barrier::new(ADDERS + 1);
+        std::thread::scope(|scope| {
+            for i in 0..ADDERS {
+                let (path, barrier) = (&path, &barrier);
+                scope.spawn(move || {
+                    let store = ConfigStore::new(BIN)
+                        .with_override(Some(path.clone()))
+                        .with_lock_dir(lock_dir);
+                    let keys = pk_cli_auth::vault::MemoryKeys::new();
+                    let host = Host {
+                        store: &store,
+                        creds: &keys,
+                        rename_browser: &|_, _| Ok(false),
+                    };
+                    let common = CommonArgs {
+                        json: true,
+                        quiet: true,
+                        ..CommonArgs::default()
+                    };
+                    barrier.wait();
+                    pk_cli_config::profile::command::run(
+                        &ProfilesCommand::Add {
+                            name: format!("p{i}"),
+                        },
+                        &host,
+                        &common,
+                    )
+                    .unwrap();
+                });
+            }
+            let (path, barrier) = (&path, &barrier);
+            scope.spawn(move || {
+                let store = ConfigStore::new(BIN)
+                    .with_override(Some(path.clone()))
+                    .with_lock_dir(lock_dir);
+                barrier.wait();
+                store
+                    .update(|cfg: &mut Config| {
+                        cfg.account = Some("acct-1".into());
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+        });
+        let cfg: Config = ConfigStore::new(BIN)
+            .with_override(Some(path))
+            .load()
+            .unwrap();
+        assert_eq!(cfg.profiles.names().count(), ADDERS);
+        assert_eq!(cfg.account.as_deref(), Some("acct-1"));
     }
 
     /// A config written before the Drive API store can still hold `remote`:
