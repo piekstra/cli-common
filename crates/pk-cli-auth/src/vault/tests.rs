@@ -884,7 +884,7 @@ fn a_profile_is_renamed_and_removed_with_its_entries_only() {
     vault.put("adult1/client", &secret("c1")).unwrap();
     vault.put("adult10/token", &secret("other")).unwrap();
     vault.put("adult2/token", &secret("t2")).unwrap();
-    assert_eq!(vault.rename_profile("adult1", "parent").unwrap(), 2);
+    assert_eq!(vault.rename_profile("adult1", "parent").unwrap().moved, 2);
     assert_eq!(
         vault.names().unwrap(),
         [
@@ -895,9 +895,34 @@ fn a_profile_is_renamed_and_removed_with_its_entries_only() {
         ]
     );
     assert_eq!(vault.get("parent/token").unwrap().unwrap().expose(), "t1");
-    let err = vault.rename_profile("adult2", "parent").unwrap_err();
-    assert_eq!(err.exit_code(), 2);
-    assert_eq!(vault.remove_profile("parent").unwrap(), 2);
+    assert_eq!(vault.remove_profile("parent").unwrap().moved, 2);
     assert_eq!(vault.names().unwrap(), ["adult10/token", "adult2/token"]);
-    assert_eq!(vault.rename_profile("nobody", "x").unwrap(), 0);
+    assert_eq!(vault.rename_profile("nobody", "x").unwrap().moved, 0);
+}
+
+#[test]
+fn a_rename_cut_short_finishes_when_run_again_and_a_conflict_writes_nothing() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let vault = tmp.vault_with(&keys);
+    vault.put("a/session", &secret("s")).unwrap();
+    vault.put("a/other", &secret("o")).unwrap();
+    // An earlier run moved `session` and stopped before deleting it or
+    // moving `other`.
+    vault.put("b/session", &secret("s")).unwrap();
+    assert_eq!(vault.rename_profile("a", "b").unwrap().moved, 2);
+    assert_eq!(vault.names().unwrap(), ["b/other", "b/session"]);
+    // Run again once everything moved (the config save failed): nothing left.
+    assert_eq!(vault.rename_profile("a", "b").unwrap().moved, 0);
+
+    vault.put("c/session", &secret("mine")).unwrap();
+    vault.put("d/session", &secret("theirs")).unwrap();
+    vault.put("c/extra", &secret("x")).unwrap();
+    let err = vault.rename_profile("c", "d").unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(
+        vault.names().unwrap(),
+        ["b/other", "b/session", "c/extra", "c/session", "d/session"],
+        "a conflict moves nothing"
+    );
 }

@@ -28,7 +28,8 @@
 //! `--profile <NAME>` (DESIGN.md §2.5): there is no default profile, and a
 //! command run without it fails naming the profiles that exist. `profiles
 //! list|add|rename|remove|adopt` manages them; `--help`, `--version`,
-//! `info`, `profiles`, `self-update`, `completions` and `mcp` need none.
+//! `info`, `profiles`, `self-update`, `completions` and `mcp` need none
+//! (`state` and `drive` carry their own Drive profile).
 
 use std::sync::Arc;
 
@@ -352,17 +353,22 @@ impl ProfileHost for Host<'_> {
         self.store.save(&cfg)
     }
     fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
+        // The browser profile first: it is the step that refuses (a Chrome
+        // still open on it), and refusing before the credential moves
+        // leaves everything under the old name.
+        pk_cli_browser::rename_named_profile(BIN, from.as_str(), to.as_str())?;
         let cfg: Config = self.store.load()?;
         if cfg.profiles.legacy_credential(from).is_some() {
             // The adopted item stays where it is: the profile points at it.
             return Ok(());
         }
         let (old, new) = (credential_account(&cfg, from), credential_account(&cfg, to));
+        // Copy, then delete: run again after a failure, it finds the
+        // credential under the new account and only deletes the old one.
         if let Some(secret) = self.creds.get(&old)? {
             self.creds.set(&new, &secret)?;
             self.creds.delete(&old)?;
         }
-        pk_cli_browser::forget_named_profile(BIN, from.as_str())?;
         Ok(())
     }
     fn remove_data(&self, name: &ProfileName, legacy: Option<&str>) -> Result<(), CliError> {
@@ -373,10 +379,18 @@ impl ProfileHost for Host<'_> {
         Ok(())
     }
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {
-        // Before profiles the credential's account was the username.
+        // Before profiles the credential's account was the username. Look
+        // for it without raising a dialog; only where the keychain would
+        // need the person (a build not yet granted) does `adopt` ask, once,
+        // and the owner runs `adopt` at the keyboard.
         let cfg: Config = self.store.load()?;
         let user = cfg.username.unwrap_or_else(|| "demo".into());
-        Ok(self.creds.get(&user)?.map(|_| user))
+        let present = match self.creds.get_quiet(&user)? {
+            pk_cli_secrets::QuietRead::Found(_) => true,
+            pk_cli_secrets::QuietRead::Absent => false,
+            _ => self.creds.get(&user)?.is_some(),
+        };
+        Ok(present.then_some(user))
     }
 }
 
@@ -520,7 +534,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Paged::new("document", docs.into_iter().take(n).collect()).emit(cli.common.json);
             Ok(())
         }
-        Command::Devices(cmd) => devices(cli, cmd),
+        Command::Devices(cmd) => {
+            cli.profile
+                .require(&store.load::<Config>()?.profiles, BIN)?;
+            devices(cli, cmd)
+        }
         Command::State(args) => state(cli, args, &store),
         Command::Drive(args) => drive_cli()?.run(
             &args.command,

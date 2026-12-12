@@ -202,21 +202,25 @@ impl Profiles {
     }
 
     /// `name`'s settings as `T`; `T::default()` when it has none. Settings
-    /// that do not read as `T` are an error naming the profile.
+    /// that do not read as `T` are an error naming the profile. The
+    /// adopted-credential pointer ([`LEGACY_KEY`]) is not part of them: it is
+    /// left out here, so a `T` with `deny_unknown_fields` reads.
     pub fn settings<T: DeserializeOwned + Default>(
         &self,
         name: &ProfileName,
     ) -> Result<T, CliError> {
-        match self.0.get(name) {
-            Some(map) if !map.is_empty() => serde_json::from_value(Value::Object(map.clone()))
-                .map_err(|e| {
-                    CliError::Other(format!("the settings of profile `{name}` do not read: {e}"))
-                }),
-            _ => Ok(T::default()),
+        let mut map = self.0.get(name).cloned().unwrap_or_default();
+        map.remove(LEGACY_KEY);
+        if map.is_empty() {
+            return Ok(T::default());
         }
+        serde_json::from_value(Value::Object(map)).map_err(|e| {
+            CliError::Other(format!("the settings of profile `{name}` do not read: {e}"))
+        })
     }
 
-    /// Replace `name`'s settings; the profile must be configured.
+    /// Replace `name`'s settings; the profile must be configured. The
+    /// adopted-credential pointer is kept whatever `settings` holds.
     pub fn set_settings<T: Serialize>(
         &mut self,
         name: &ProfileName,
@@ -226,7 +230,14 @@ impl Profiles {
             return Err(unknown(name, self));
         };
         match serde_json::to_value(settings) {
-            Ok(Value::Object(map)) => {
+            Ok(Value::Object(mut map)) => {
+                // The adopted-credential pointer is the library's, not the
+                // CLI's: it survives a CLI writing its own settings, and a
+                // CLI cannot set it this way.
+                map.remove(LEGACY_KEY);
+                if let Some(pointer) = slot.get(LEGACY_KEY).cloned() {
+                    map.insert(LEGACY_KEY.into(), pointer);
+                }
                 *slot = map;
                 Ok(())
             }
@@ -524,6 +535,32 @@ mod tests {
         assert_eq!(p.legacy_credential(&name("owner1")), Some("token"));
         assert_eq!(p.legacy_credential(&name("adult1")), None);
         assert_eq!(p.legacy_owner(), Some(&name("owner1")));
+        #[derive(Serialize, Deserialize, Default, PartialEq, Debug)]
+        #[serde(deny_unknown_fields)]
+        struct Strict {
+            org: Option<String>,
+        }
+        p.set_settings(
+            &name("owner1"),
+            &Strict {
+                org: Some("o".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(p.legacy_credential(&name("owner1")), Some("token"));
+        assert_eq!(
+            p.settings::<Strict>(&name("owner1"))
+                .unwrap()
+                .org
+                .as_deref(),
+            Some("o")
+        );
+        p.set_settings(
+            &name("owner1"),
+            &serde_json::json!({ LEGACY_KEY: "elsewhere" }),
+        )
+        .unwrap();
+        assert_eq!(p.legacy_credential(&name("owner1")), Some("token"));
         p.rename(&name("owner1"), &name("owner")).unwrap();
         assert_eq!(p.legacy_credential(&name("owner")), Some("token"));
     }

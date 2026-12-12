@@ -96,8 +96,11 @@ pub trait ProfileHost {
 
     /// Where the CLI kept its one sign-in before it had profiles (a keychain
     /// account, a vault entry), when it holds one; `None` when it holds none
-    /// or never had one. Read without raising a keychain dialog where the
-    /// store allows (checking that an item exists, not reading its secret).
+    /// or never had one. Look without raising a keychain dialog where the
+    /// store allows: a vault entry by `Vault::contains`, a keychain item by
+    /// `CredentialStore::get_quiet`, falling back to a read that may ask only
+    /// where that cannot answer (a build not yet granted). The owner runs
+    /// `adopt` at the keyboard, once.
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {
         Ok(None)
     }

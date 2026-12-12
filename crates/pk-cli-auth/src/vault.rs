@@ -345,6 +345,17 @@ pub struct Listing {
     pub unreadable: Vec<PathBuf>,
 }
 
+/// What [`Vault::rename_profile`] or [`Vault::remove_profile`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProfileMove {
+    /// Entries moved (or removed).
+    pub moved: usize,
+    /// Files in the vault that do not decrypt, left as they are. A CLI says
+    /// so, naming `auth logout --forget` (which clears the vault) as the way
+    /// to remove them.
+    pub unreadable: usize,
+}
+
 /// What [`Vault::migrate_from`] did, pair by pair.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Migration {
@@ -838,52 +849,86 @@ impl Vault {
 
     /// Move every entry of profile `from` (`<from>/…`) to `<to>/…`, for
     /// `profiles rename`. Each is written under its new name and read back
-    /// before the old one is deleted, so a failure leaves every entry under
-    /// one name or the other, never lost. Refuses when `to` already holds
-    /// entries. How many moved. Reads the key once, and only when `from`
-    /// holds entries; the key item itself is not renamed, so the keychain
+    /// before the old one is deleted, so no entry is ever lost. The move is
+    /// resumable: an entry already under `<to>/` with the same value (an
+    /// earlier run moved it and then failed) only has its source removed, so
+    /// running the rename again finishes it. A `<to>/…` entry holding a
+    /// different value is a conflict and stops the move before anything is
+    /// written. How many entries moved. Reads the key once, and only when
+    /// entries exist; the key item itself is not renamed, so the keychain
     /// asks nothing new.
-    pub fn rename_profile(&self, from: &str, to: &str) -> Result<usize, CliError> {
+    ///
+    /// An entry that does not decrypt cannot be read to move: its file is
+    /// left where it is and counted in the answer's `unreadable` (a file
+    /// holds no readable name, so which profile it belongs to is unknown;
+    /// `remove_profile` cannot clear it either, and only `clear` does).
+    pub fn rename_profile(&self, from: &str, to: &str) -> Result<ProfileMove, CliError> {
         let from_prefix = format!("{from}/");
         let to_prefix = format!("{to}/");
-        let names = self.names()?;
-        if names.iter().any(|n| n.starts_with(&to_prefix)) {
-            return Err(CliError::Usage(format!(
-                "the vault already holds entries for profile `{to}`"
-            )));
-        }
-        let mut moved = 0;
-        for name in names.iter().filter(|n| n.starts_with(&from_prefix)) {
+        let listing = self.list()?;
+        let sources: Vec<&String> = listing
+            .names
+            .iter()
+            .filter(|n| n.starts_with(&from_prefix))
+            .collect();
+        // Check every target first, so a conflict writes nothing.
+        let mut plan = Vec::with_capacity(sources.len());
+        for name in sources {
             let Some(value) = self.get(name)? else {
                 continue;
             };
-            let new_name = format!("{to_prefix}{}", &name[from_prefix.len()..]);
-            self.put(&new_name, &value)?;
-            match self.get(&new_name)? {
-                Some(back) if back.expose() == value.expose() => {}
-                _ => {
-                    return Err(CliError::Other(format!(
-                        "the vault entry `{new_name}` did not read back; `{name}` is kept"
+            let target = format!("{to_prefix}{}", &name[from_prefix.len()..]);
+            let done = match self.get(&target)? {
+                Some(existing) if existing.expose() == value.expose() => true,
+                Some(_) => {
+                    return Err(CliError::Usage(format!(
+                        "the vault already holds a different `{target}`; profile `{to}` has \
+                         entries of its own"
                     )))
                 }
+                None => false,
+            };
+            plan.push((name.clone(), target, value, done));
+        }
+        let mut moved = 0;
+        for (name, target, value, done) in plan {
+            if !done {
+                self.put(&target, &value)?;
+                match self.get(&target)? {
+                    Some(back) if back.expose() == value.expose() => {}
+                    _ => {
+                        return Err(CliError::Other(format!(
+                            "the vault entry `{target}` did not read back; `{name}` is kept"
+                        )))
+                    }
+                }
             }
-            self.delete(name)?;
+            self.delete(&name)?;
             moved += 1;
         }
-        Ok(moved)
+        Ok(ProfileMove {
+            moved,
+            unreadable: listing.unreadable.len(),
+        })
     }
 
     /// Delete every entry of profile `name` (`<name>/…`), for
-    /// `profiles remove`. How many went.
-    pub fn remove_profile(&self, name: &str) -> Result<usize, CliError> {
+    /// `profiles remove`. How many went, and how many files in the vault do
+    /// not decrypt: those may hold this profile's entries and are left, since
+    /// a file that does not decrypt names no profile.
+    pub fn remove_profile(&self, name: &str) -> Result<ProfileMove, CliError> {
         let prefix = format!("{name}/");
+        let listing = self.list()?;
         let mut removed = 0;
-        for entry in self.names()?.iter().filter(|n| n.starts_with(&prefix)) {
+        for entry in listing.names.iter().filter(|n| n.starts_with(&prefix)) {
             if self.delete(entry)? {
                 removed += 1;
             }
         }
-        Ok(removed)
+        Ok(ProfileMove {
+            moved: removed,
+            unreadable: listing.unreadable.len(),
+        })
     }
 
     /// Every entry's name, sorted, leaving out entries that do not decrypt

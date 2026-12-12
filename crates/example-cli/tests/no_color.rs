@@ -7,7 +7,12 @@ use std::process::Command;
 
 fn example(no_color: Option<&str>) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_example-cli"));
-    cmd.args(["devices", "list", "--json"]);
+    cmd.args(["profiles", "list", "--json"]);
+    // A config of the test's own, so the run reads none of the owner's.
+    cmd.env(
+        "XDG_CONFIG_HOME",
+        std::env::temp_dir().join("example-cli-no-color"),
+    );
     match no_color {
         Some(v) => cmd.env("NO_COLOR", v),
         None => cmd.env_remove("NO_COLOR"),

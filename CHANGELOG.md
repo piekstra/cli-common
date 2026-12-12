@@ -16,12 +16,22 @@
   variable and the flag to pass. A CLI that set `env = "<PREFIX>_PROFILE"` on its clap flag
   drops it when it upgrades.
 - `pk-cli-auth`: `profile::Slot` (a profile's credential in the vault as `<profile>/<entry>`, or
-  in the keychain item it adopted), `Vault::rename_profile`, `Vault::remove_profile`.
+  in the keychain item it adopted), `Vault::rename_profile` (resumable: an entry already moved
+  with the same value only has its source removed; a different value under the new name stops it
+  before anything is written) and `Vault::remove_profile`, both answering `ProfileMove` with the
+  count of vault files that do not decrypt.
+- `pk-cli-browser`: `rename_named_profile` (and `rename_named_profile_in` under `test-util`) moves a
+  kept browser profile to a new name, refused while a sign-in or Chrome uses it or when the new
+  name keeps one already.
+- `Profiles::settings` leaves the adopted-credential pointer out of what it hands the CLI, and
+  `set_settings` keeps it, so a CLI writing its own settings never drops an adopted sign-in.
 - `pk-cli-drive`: `<PREFIX>_DRIVE_PROFILE` is no longer read (a run setting it without
   `--profile` fails naming it), and `client import --from-cli` needs `--cli-profile`: it no
   longer picks the other CLI's lone profile.
 - `example-cli`: global `--profile`, required by `auth`, `summary`, `balance`, `bills`,
-  `documents`; `profiles` subcommand; the pre-profiles username item adoptable in place.
+  `documents`, `devices`; `profiles` subcommand; the pre-profiles username item adoptable in
+  place, found with `get_quiet`; `tests/profiles.rs` runs every account command without the flag
+  and expects exit 2.
 
 ## v0.47.0 — 2026-12-11
 
