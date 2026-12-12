@@ -23,6 +23,16 @@
 //! - `adopt <NAME>` names the sign-in a CLI kept before it had profiles
 //!   ([`ProfileHost::legacy_credential`]) as profile `<NAME>`, leaving the
 //!   credential where it is.
+//!
+//! Every config change goes through [`ProfileHost::update`], one locked
+//! read-modify-write, so a command storing a per-profile setting at the same
+//! moment is never undone. Keychain and vault work (`rename_data`,
+//! `remove_data`, `legacy_credential`) runs outside the lock: `rename` and
+//! `remove` read the profile, do that work, then commit in an `update` that
+//! first checks the profile is still as they read it. If it changed meanwhile
+//! they refuse, leaving the config as the other writer left it, and a re-run
+//! finishes the job. If the change they meant to make is already there (a
+//! concurrent run made it), that is success.
 
 use clap::Subcommand;
 use pk_cli_core::{confirm, output, CliError, CommonArgs};
@@ -77,10 +87,48 @@ pub trait ProfileHost {
     /// Write `profiles` back into the CLI's config.
     fn save(&self, profiles: &Profiles) -> Result<(), CliError>;
 
+    /// Apply `change` to the configured profiles and save them, when it
+    /// returns `Ok` and changed them, as one step no other writer can come
+    /// between. [`run`] makes every config change through this.
+    ///
+    /// The default is [`load`](ProfileHost::load), `change`,
+    /// [`save`](ProfileHost::save) with no lock: right only for a host whose
+    /// profiles nothing else writes at the same time (an in-memory test
+    /// double). **A host whose profiles are in a `ConfigStore` file must
+    /// override it** with [`crate::ConfigStore::update`], loading the CLI's
+    /// whole config and changing its `profiles` field:
+    ///
+    /// ```ignore
+    /// fn update(
+    ///     &self,
+    ///     change: &mut dyn FnMut(&mut Profiles) -> Result<(), CliError>,
+    /// ) -> Result<(), CliError> {
+    ///     self.store.update(|cfg: &mut Config| change(&mut cfg.profiles))
+    /// }
+    /// ```
+    ///
+    /// So must any other host whose store another process can write: its
+    /// own lock around its own load and save.
+    fn update(
+        &self,
+        change: &mut dyn FnMut(&mut Profiles) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        let mut profiles = self.load()?;
+        let before = profiles.clone();
+        change(&mut profiles)?;
+        if profiles != before {
+            self.save(&profiles)?;
+        }
+        Ok(())
+    }
+
     /// Move what the CLI keeps under `from` to `to` (vault entries
     /// `<from>/…`, a browser profile). Called before the config changes, so
-    /// a failure leaves the profile under its old name. The default keeps
-    /// nothing per profile.
+    /// a failure leaves the profile under its old name, and outside the
+    /// config lock, so it may take a keychain prompt. Run again after a
+    /// failure (or after `rename` refused because the profile changed
+    /// meanwhile), it must finish the move: what is already under `to` is
+    /// not an error. The default keeps nothing per profile.
     fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
         let _ = (from, to);
         Ok(())
@@ -88,7 +136,9 @@ pub trait ProfileHost {
 
     /// Remove what the CLI keeps under `name`: its sign-in, its browser
     /// profile, its cache. `legacy` is where an adopted earlier sign-in is
-    /// kept, which this removes too. Called before the config changes.
+    /// kept, which this removes too. Called before the config changes, and
+    /// outside the config lock. Run again after a failure it must succeed:
+    /// what is already gone is not an error.
     fn remove_data(&self, name: &ProfileName, legacy: Option<&str>) -> Result<(), CliError> {
         let _ = (name, legacy);
         Ok(())
@@ -130,11 +180,13 @@ pub fn run(
         }
         ProfilesCommand::Add { name } => {
             let name = ProfileName::parse(name)?;
-            let mut profiles = host.load()?;
-            if !profiles.add(name.clone()) {
-                return Err(CliError::Usage(format!("profile `{name}` exists already")));
-            }
-            host.save(&profiles)?;
+            host.update(&mut |profiles| {
+                if profiles.add(name.clone()) {
+                    Ok(())
+                } else {
+                    Err(CliError::Usage(format!("profile `{name}` exists already")))
+                }
+            })?;
             done(
                 common,
                 json!({"action": "added", "name": name.as_str()}),
@@ -147,14 +199,35 @@ pub fn run(
         ProfilesCommand::Rename { from, to } => {
             let from = ProfileName::parse(from)?;
             let to = ProfileName::parse(to)?;
-            let mut profiles = host.load()?;
-            // Check the config change first, so data is moved only when the
-            // rename will land.
-            let mut after = profiles.clone();
-            after.rename(&from, &to)?;
+            // Read the profile and check the change first, so data is moved
+            // only when the rename can land. The file is replaced atomically,
+            // so this read is whole; the commit below re-checks it under the
+            // lock.
+            let profiles = host.load()?;
+            profiles.clone().rename(&from, &to)?;
+            let read = profiles.entry(&from).cloned();
+            // Keychain and vault work, unlocked: it can prompt.
             host.rename_data(&from, &to)?;
-            profiles = after;
-            host.save(&profiles)?;
+            host.update(&mut |now| {
+                if now.entry(&from).is_none() && now.entry(&to) == read.as_ref() {
+                    // Already renamed, by a run that got here first.
+                    return Ok(());
+                }
+                if now.entry(&from) != read.as_ref() {
+                    return Err(changed(&bin, &from, &format!("rename {from} {to}")));
+                }
+                if now.contains(&to) {
+                    return Err(CliError::Other(format!(
+                        "profile `{to}` was added while `{from}`'s data was moving to it; \
+                         the config is unchanged"
+                    ))
+                    .with_remedy(format!(
+                        "remove or rename the new `{to}`, then run `{bin} profiles rename \
+                         {from} {to}` again"
+                    )));
+                }
+                now.rename(&from, &to)
+            })?;
             done(
                 common,
                 json!({"action": "renamed", "name": to.as_str(), "from": from.as_str()}),
@@ -169,18 +242,26 @@ pub fn run(
                 common.interactive(),
                 &format!("removing profile `{name}`"),
             )?;
-            let mut profiles = host.load()?;
-            if !profiles.contains(&name) {
+            let profiles = host.load()?;
+            let Some(read) = profiles.entry(&name).cloned() else {
                 return Err(super::unknown(&name, &profiles));
-            }
+            };
             confirm::confirm(
                 *force,
                 &format!("Remove profile `{name}` and its sign-in from this machine?"),
             )?;
             let legacy = profiles.legacy_credential(&name).map(str::to_string);
+            // Keychain and vault work, unlocked: it can prompt.
             host.remove_data(&name, legacy.as_deref())?;
-            profiles.remove(&name);
-            host.save(&profiles)?;
+            host.update(&mut |now| match now.entry(&name) {
+                // Already removed, by a run that got here first.
+                None => Ok(()),
+                Some(entry) if *entry == read => {
+                    now.remove(&name);
+                    Ok(())
+                }
+                Some(_) => Err(changed(&bin, &name, &format!("remove {name}"))),
+            })?;
             done(
                 common,
                 json!({"action": "removed", "name": name.as_str()}),
@@ -198,11 +279,13 @@ pub fn run(
                     "add a profile with `{bin} profiles add {name}` and sign it in"
                 )));
             };
-            let mut profiles = host.load()?;
-            let added = profiles.adopt_legacy(name.clone(), &legacy)?;
-            if added {
-                host.save(&profiles)?;
-            }
+            // The keychain look above ran unlocked; `adopt_legacy` checks
+            // under the lock that no profile owns the sign-in by now.
+            let mut added = false;
+            host.update(&mut |profiles| {
+                added = profiles.adopt_legacy(name.clone(), &legacy)?;
+                Ok(())
+            })?;
             done(
                 common,
                 json!({"action": if added { "adopted" } else { "unchanged" }, "name": name.as_str()}),
@@ -227,6 +310,18 @@ fn done(common: &CommonArgs, payload: Value, text: &str) {
     });
 }
 
+/// `name` changed (another command wrote its settings, or adopted or
+/// removed it) while `rename` or `remove` worked on its data unlocked.
+fn changed(bin: &str, name: &ProfileName, retry: &str) -> CliError {
+    CliError::Other(format!(
+        "profile `{name}` changed while this command worked on its sign-in; the config is \
+         left as the other change made it"
+    ))
+    .with_remedy(format!(
+        "run `{bin} profiles {retry}` again to finish; it picks up from where this stopped"
+    ))
+}
+
 fn encode(e: serde_json::Error) -> CliError {
     CliError::Other(format!("encoding the profile list: {e}"))
 }
@@ -234,7 +329,11 @@ fn encode(e: serde_json::Error) -> CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+
+    /// Another command's write, landing while `rename_data` or
+    /// `remove_data` runs unlocked.
+    type Concurrent = Box<dyn FnOnce(&mut Profiles)>;
 
     #[derive(Default)]
     struct Host {
@@ -243,6 +342,19 @@ mod tests {
         moved: RefCell<Vec<(String, String)>>,
         removed: RefCell<Vec<(String, Option<String>)>>,
         fail_move: bool,
+        saves: Cell<usize>,
+        during: RefCell<Option<Concurrent>>,
+    }
+
+    impl Host {
+        fn meanwhile(&self, write: impl FnOnce(&mut Profiles) + 'static) {
+            *self.during.borrow_mut() = Some(Box::new(write));
+        }
+        fn concurrent_write(&self) {
+            if let Some(write) = self.during.borrow_mut().take() {
+                write(&mut self.profiles.borrow_mut());
+            }
+        }
     }
 
     impl ProfileHost for Host {
@@ -253,10 +365,12 @@ mod tests {
             Ok(self.profiles.borrow().clone())
         }
         fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
+            self.saves.set(self.saves.get() + 1);
             *self.profiles.borrow_mut() = profiles.clone();
             Ok(())
         }
         fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
+            self.concurrent_write();
             if self.fail_move {
                 return Err(CliError::Other("disk full".into()));
             }
@@ -266,6 +380,7 @@ mod tests {
             Ok(())
         }
         fn remove_data(&self, name: &ProfileName, legacy: Option<&str>) -> Result<(), CliError> {
+            self.concurrent_write();
             self.removed
                 .borrow_mut()
                 .push((name.to_string(), legacy.map(str::to_string)));
@@ -443,5 +558,162 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert!(names(&host).is_empty());
+    }
+
+    fn n(s: &str) -> ProfileName {
+        ProfileName::parse(s).unwrap()
+    }
+
+    fn rename(host: &Host, from: &str, to: &str) -> Result<(), CliError> {
+        run(
+            &ProfilesCommand::Rename {
+                from: from.into(),
+                to: to.into(),
+            },
+            host,
+            &quiet_json(),
+        )
+    }
+
+    fn remove(host: &Host, name: &str) -> Result<(), CliError> {
+        run(
+            &ProfilesCommand::Remove {
+                name: name.into(),
+                force: true,
+            },
+            host,
+            &quiet_json(),
+        )
+    }
+
+    fn org(id: &str) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::new();
+        map.insert("org".into(), Value::String(id.into()));
+        map
+    }
+
+    /// A scheduler stores a setting on the profile while its data moves:
+    /// the commit refuses rather than dropping that setting, and a re-run
+    /// finishes the rename with it.
+    #[test]
+    fn a_rename_refuses_when_the_profile_changed_while_its_data_moved() {
+        let host = Host::default();
+        add(&host, "work");
+        host.meanwhile(|p| p.set_settings(&n("work"), &org("org-1")).unwrap());
+        let err = rename(&host, "work", "job").unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert_eq!(names(&host), ["work"]);
+        let kept: serde_json::Map<String, Value> =
+            host.profiles.borrow().settings(&n("work")).unwrap();
+        assert_eq!(kept, org("org-1"));
+
+        rename(&host, "work", "job").unwrap();
+        assert_eq!(names(&host), ["job"]);
+        let moved: serde_json::Map<String, Value> =
+            host.profiles.borrow().settings(&n("job")).unwrap();
+        assert_eq!(moved, org("org-1"));
+        assert_eq!(host.moved.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_rename_refuses_when_the_new_name_was_added_meanwhile() {
+        let host = Host::default();
+        add(&host, "work");
+        host.meanwhile(|p| {
+            p.add(n("job"));
+        });
+        let err = rename(&host, "work", "job").unwrap_err();
+        assert!(err.to_string().contains("was added"), "{err}");
+        assert_eq!(names(&host), ["job", "work"]);
+    }
+
+    #[test]
+    fn a_rename_another_run_finished_meanwhile_is_success() {
+        let host = Host::default();
+        add(&host, "work");
+        host.meanwhile(|p| p.rename(&n("work"), &n("job")).unwrap());
+        rename(&host, "work", "job").unwrap();
+        assert_eq!(names(&host), ["job"]);
+    }
+
+    /// The adopted-credential marker is what a concurrent `adopt` writes:
+    /// a remove that read the profile without it must not drop it.
+    #[test]
+    fn a_remove_refuses_when_the_profile_changed_while_its_sign_in_went() {
+        let host = Host::default();
+        add(&host, "work");
+        host.meanwhile(|p| p.set_settings(&n("work"), &org("org-1")).unwrap());
+        let err = remove(&host, "work").unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert_eq!(names(&host), ["work"]);
+
+        // A re-run finishes it: the data step runs again, then the commit.
+        remove(&host, "work").unwrap();
+        assert!(names(&host).is_empty());
+        assert_eq!(host.removed.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_remove_another_run_finished_meanwhile_is_success() {
+        let host = Host::default();
+        add(&host, "work");
+        add(&host, "home");
+        host.meanwhile(|p| {
+            p.remove(&n("work"));
+        });
+        remove(&host, "work").unwrap();
+        assert_eq!(names(&host), ["home"]);
+    }
+
+    /// Other profiles changing meanwhile is not a conflict: only the one
+    /// being renamed or removed is re-checked, and the other change lands.
+    #[test]
+    fn a_change_to_another_profile_meanwhile_is_kept() {
+        let host = Host::default();
+        add(&host, "work");
+        add(&host, "home");
+        host.meanwhile(|p| p.set_settings(&n("home"), &org("org-2")).unwrap());
+        rename(&host, "work", "job").unwrap();
+        assert_eq!(names(&host), ["home", "job"]);
+        let home: serde_json::Map<String, Value> =
+            host.profiles.borrow().settings(&n("home")).unwrap();
+        assert_eq!(home, org("org-2"));
+    }
+
+    #[test]
+    fn the_default_update_saves_only_a_change() {
+        let host = Host {
+            legacy: Some("credentials".into()),
+            ..Host::default()
+        };
+        add(&host, "work");
+        assert_eq!(host.saves.get(), 1);
+        let adopt = || {
+            run(
+                &ProfilesCommand::Adopt {
+                    name: "owner1".into(),
+                },
+                &host,
+                &quiet_json(),
+            )
+            .unwrap()
+        };
+        adopt();
+        assert_eq!(host.saves.get(), 2);
+        // Adopted already: `unchanged`, nothing written.
+        adopt();
+        assert_eq!(host.saves.get(), 2);
+        // A refused add writes nothing either.
+        assert!(run(
+            &ProfilesCommand::Add {
+                name: "work".into()
+            },
+            &host,
+            &quiet_json()
+        )
+        .is_err());
+        assert_eq!(host.saves.get(), 2);
     }
 }

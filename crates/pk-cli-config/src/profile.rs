@@ -193,6 +193,13 @@ impl Profiles {
         self.0.get(name)?.get(LEGACY_KEY)?.as_str()
     }
 
+    /// `name`'s whole entry as stored, the adopted-credential pointer
+    /// included: what `profiles rename|remove` compare to see whether the
+    /// profile changed while they worked outside the lock.
+    fn entry(&self, name: &ProfileName) -> Option<&Map<String, Value>> {
+        self.0.get(name)
+    }
+
     /// The profile that adopted the earlier sign-in, if one did.
     pub fn legacy_owner(&self) -> Option<&ProfileName> {
         self.0

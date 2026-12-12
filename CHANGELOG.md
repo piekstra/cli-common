@@ -1,5 +1,39 @@
 # Changelog
 
+## v0.50.0 — 2026-12-12
+
+- **`pk_cli_config::ConfigStore::update`**: a locked read-modify-write.
+  `update(|cfg: &mut T| … -> Result<R, CliError>)` takes an exclusive OS advisory lock
+  (`File::lock`) on `config.json.lock` beside the file the config resolves to (through any
+  symlink), loads the config under it, applies the closure, saves atomically as `save` does
+  when the closure returns `Ok` and changed it, and releases the lock. Two writers at once both
+  land; before, one of two load-then-save writers was lost, which could drop a profile or the
+  adopted-credential marker. The lock file is created owner-only and never removed; the kernel
+  releases the lock when its holder dies, so it cannot go stale. A contender retries every
+  25 ms for 10 s (`LOCK_WAIT`, `ConfigStore::with_lock_wait`), then fails with exit 1 naming the
+  lock file, having written nothing. New: `ConfigStore::lock_path`. `save` is unchanged and takes
+  no lock.
+- **Rule** (DESIGN.md §2.5, conformance.md): a command that writes config uses
+  `ConfigStore::update` and never `load` then `save` across a network or keychain call.
+- `ProfileHost::update(&self, &mut dyn FnMut(&mut Profiles) -> Result<(), CliError>)`, with a
+  default built on `load` and `save` (unlocked, saving only a change), so existing hosts compile
+  unchanged. **A host whose profiles live in a `ConfigStore` file must override it** with
+  `ConfigStore::update`; until it does, `profiles` commands behave as before, unlocked.
+- `profiles add|rename|remove|adopt` change the config only through `ProfileHost::update`.
+  `rename_data`, `remove_data` and `legacy_credential` (keychain and vault work) run outside the
+  lock; `rename` and `remove` then commit in one `update` that re-checks the profile is as they
+  read it. If it changed meanwhile (another command stored a setting, adopted or removed it)
+  they refuse with exit 1, leaving the other change in place, and a re-run finishes. If the
+  change is already made (a concurrent run), that is success. `rename_data` and `remove_data`
+  must therefore tolerate a re-run.
+- `pk-cli-drive`: `google::ProfileStore::put` and `remove` are locked updates; new
+  `ProfileStore::update`.
+- `example-cli`: its `ProfileHost` overrides `update`; `config set|unset` use `update`.
+- **Rust 1.89**: `pk-cli-config` now declares `rust-version = "1.89"` (`File::lock`), up from the
+  workspace's 1.75. Every crate that depends on it (`pk-cli-auth`, `pk-cli-drive`,
+  `example-cli`) already required 1.89, so no family CLI's minimum changes; the workspace floor
+  stays 1.75 for the crates that do not use it.
+
 ## v0.49.0 — 2026-12-11
 
 - `pk-cli-auth::otp::GroMailbox` names gro's account with `--profile`, as gro 2.x takes it

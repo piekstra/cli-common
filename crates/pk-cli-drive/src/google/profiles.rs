@@ -80,6 +80,17 @@ impl ProfileStore {
         })
     }
 
+    /// Change the profiles under the file's lock
+    /// ([`ConfigStore::update`]): a sign-in recording its account and a
+    /// `logout` of another profile at the same moment both land.
+    pub fn update<R>(
+        &self,
+        change: impl FnOnce(&mut Profiles) -> Result<R, CliError>,
+    ) -> Result<R, CliError> {
+        self.store()
+            .update(|file: &mut ProfileFile| change(&mut file.profiles))
+    }
+
     /// `name`'s record; `None` when it is not configured.
     pub fn get(&self, name: &ProfileName) -> Result<Option<DriveProfile>, CliError> {
         let profiles = self.load()?;
@@ -91,20 +102,15 @@ impl ProfileStore {
 
     /// Add or replace `name`'s record.
     pub fn put(&self, name: &ProfileName, profile: &DriveProfile) -> Result<(), CliError> {
-        let mut profiles = self.load()?;
-        profiles.add(name.clone());
-        profiles.set_settings(name, profile)?;
-        self.save(&profiles)
+        self.update(|profiles| {
+            profiles.add(name.clone());
+            profiles.set_settings(name, profile)
+        })
     }
 
     /// Remove `name`; `false` when it was not there.
     pub fn remove(&self, name: &ProfileName) -> Result<bool, CliError> {
-        let mut profiles = self.load()?;
-        let removed = profiles.remove(name);
-        if removed {
-            self.save(&profiles)?;
-        }
-        Ok(removed)
+        self.update(|profiles| Ok(profiles.remove(name)))
     }
 }
 
