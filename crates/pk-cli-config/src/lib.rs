@@ -249,10 +249,11 @@ impl ConfigStore {
             return self.lock_at(&first);
         };
         match self.lock_at(&first) {
-            // Only where the preferred lock file does not exist. One that is
-            // there and will not open is another process's lock (a root
-            // run's, say): taking a different one would split the two.
-            Err(Unlocked::Unavailable(why)) if fs::symlink_metadata(&first).is_err() => {
+            // Only where the preferred lock file certainly does not exist.
+            // One that is there and will not open, or whose directory will
+            // not say (a root run's 0700 one), may be another process's
+            // lock: taking a different one would split the two.
+            Err(Unlocked::Unavailable(why)) if surely_absent(&first) => {
                 self.lock_at(&fallback).map_err(|refused| match refused {
                     Unlocked::Unavailable(also) => {
                         Unlocked::Unavailable(format!("{why}; then {also}"))
@@ -388,6 +389,13 @@ fn walk(mut real: PathBuf, path: &Path, links: &mut usize) -> Option<PathBuf> {
         };
     }
     Some(real)
+}
+
+/// Whether no file can be at `path`: an error that leaves it open, such as a
+/// directory this user may not search, is not an absence.
+fn surely_absent(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(fs::symlink_metadata(path), Err(e) if matches!(e.kind(), NotFound | NotADirectory))
 }
 
 /// `HOME`, then `USERPROFILE`. An empty variable counts as unset.
@@ -924,6 +932,31 @@ mod tests {
         let err = store.update_from(Some(home), insert("a")).unwrap_err();
         assert_eq!(err.exit_code(), 1);
         assert!(!dir.join("elsewhere").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A directory that cannot be searched may hold the preferred lock: the
+    /// update refuses there too.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_directory_that_cannot_be_searched_is_not_worked_around() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fresh_dir("unsearchable");
+        let home = dir.join("home");
+        let store = store_at(dir.join("elsewhere/config.json"));
+        let lock = lock_with(&store, &home);
+        let app = lock.parent().unwrap();
+        fs::create_dir_all(app).unwrap();
+        fs::write(&lock, "").unwrap();
+        fs::set_permissions(app, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root searches any directory; the refusal is then not testable.
+        let hidden = fs::symlink_metadata(&lock).is_err();
+        let result = store.update_from(Some(home.clone()), insert("a"));
+        fs::set_permissions(app, fs::Permissions::from_mode(0o700)).unwrap();
+        if hidden {
+            assert_eq!(result.unwrap_err().exit_code(), 1);
+            assert!(!dir.join("elsewhere").exists());
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

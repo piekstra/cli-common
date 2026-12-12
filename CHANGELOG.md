@@ -27,7 +27,8 @@
   followed, a dangling one included, `..` resolved), so every path to one file gets one lock,
   before and after its directory exists (`ConfigStore::lock_path`). Owner-only, never removed.
   Where neither place can hold it, an update that changes nothing succeeds read-only; one that
-  changes something fails (exit 1) and writes nothing. `with_lock_dir` names one directory, with
+  changes something fails (exit 1) and writes nothing. A lock that exists there and will not open,
+  or may exist in a directory that cannot be searched, fails the same way. `with_lock_dir` names one directory, with
   no fallback.
 - The lock excludes only processes with the same home directory. The usual
   `~/.config/<bin>/config.json` keeps its one lock with no home directory too; a linked,
