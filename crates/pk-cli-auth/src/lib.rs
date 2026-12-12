@@ -8,6 +8,7 @@ pub mod key;
 pub mod keyread;
 pub mod oauth;
 pub mod otp;
+pub mod profile;
 pub mod reauth;
 pub mod refresh_lock;
 pub mod token;

@@ -990,3 +990,40 @@ fn the_profile_is_private_exclusive_and_removed_on_drop() {
     drop(other);
     std::fs::remove_dir(&parent).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_named_profile_is_renamed_with_its_contents_and_never_over_another() {
+    let root = temp_root("rename");
+    assert!(
+        !rename_in(&root, "t", "from", "to").unwrap(),
+        "none to move"
+    );
+    drop(ProfileDir::open_kept(&root, "t", Some("from"), Path::new(NO_CHROME)).unwrap());
+    let from = kept_profile_path(&root, "t", Some("from"));
+    std::fs::create_dir(from.join("Default")).unwrap();
+    std::fs::write(from.join("Default").join("Cookies"), "x").unwrap();
+
+    let held = ProfileDir::open_kept(&root, "t", Some("from"), Path::new(NO_CHROME)).unwrap();
+    let err = rename_in(&root, "t", "from", "to").unwrap_err();
+    assert!(matches!(err, BrowserError::ProfileInUse(_)), "{err:?}");
+    drop(held);
+
+    assert!(rename_in(&root, "t", "from", "to").unwrap());
+    let to = kept_profile_path(&root, "t", Some("to"));
+    assert!(to.join("Default").join("Cookies").exists());
+    assert!(!from.exists());
+
+    drop(ProfileDir::open_kept(&root, "t", Some("other"), Path::new(NO_CHROME)).unwrap());
+    let err = rename_in(&root, "t", "other", "to").unwrap_err();
+    assert!(matches!(err, BrowserError::Profile(_)), "{err:?}");
+    assert!(
+        to.join("Default").join("Cookies").exists(),
+        "never replaced"
+    );
+    assert!(matches!(
+        rename_in(&root, "t", "to", "bad name").unwrap_err(),
+        BrowserError::Invalid(_)
+    ));
+    std::fs::remove_dir_all(&root).unwrap();
+}

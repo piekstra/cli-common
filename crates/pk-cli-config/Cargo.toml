@@ -10,6 +10,7 @@ homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
+clap = { workspace = true }
 pk-cli-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

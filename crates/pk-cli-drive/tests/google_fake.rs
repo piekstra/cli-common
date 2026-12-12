@@ -1157,7 +1157,11 @@ impl Elsewhere {
 fn a_client_is_copied_from_another_family_cli_and_sealed_here() {
     let h = Harness::new();
     let other = Elsewhere::signed_in(&h, &["personal"]);
-    import_from_cli(other.cli_on(&h), PROFILE, "othercli", None).expect("the only one");
+    let err = import_from_cli(other.cli_on(&h), PROFILE, "othercli", None).unwrap_err();
+    assert_eq!(err.exit_code(), 2, "a lone profile is never picked: {err}");
+    assert!(err.to_string().contains("--cli-profile <NAME>"), "{err}");
+    assert!(err.to_string().contains("personal"), "{err}");
+    import_from_cli(other.cli_on(&h), PROFILE, "othercli", Some("personal")).expect("named");
     let name = ProfileName::parse(PROFILE).unwrap();
     assert!(h.vault().contains(&client_entry(&name)).unwrap());
     assert!(
@@ -1211,7 +1215,7 @@ fn a_copy_from_another_cli_names_what_it_cannot_choose() {
     // A key the other CLI lost is that CLI's to recover: its error, no copy.
     let lost = Elsewhere::signed_in(&h, &["personal"]);
     lost.keys.forget();
-    let err = import_from_cli(lost.cli_on(&h), "fourth", "othercli", None).unwrap_err();
+    let err = import_from_cli(lost.cli_on(&h), "fourth", "othercli", Some("personal")).unwrap_err();
     assert_eq!(
         reason(&err),
         Some(pk_cli_auth::vault::KEY_UNUSABLE),

@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.48.0 — 2026-12-11
+
+- **Every account is a named profile, and `--profile` is required** (DESIGN.md §1.1, §1.2,
+  §2.5, conformance.md). The owner's rule: no default profile, no current profile, no
+  environment or config fallback; a command that touches an account without `--profile` fails
+  with exit 2 listing the profiles by name and how to pass one.
+- `pk-cli-config`: `profile::ProfileArg` (the global flag, no `env`), `profile::require` (the
+  flag alone), `Profiles::rename`, `Profiles::adopt_legacy` / `legacy_credential` /
+  `legacy_owner` (the pre-profiles sign-in named in place), and `profile::command`:
+  `ProfilesCommand` (`list`, `add`, `rename`, `remove`, `adopt`), `ProfileHost`, `run`, results
+  as `profile-change/v1`. `pk-cli-config` now depends on clap.
+- **Breaking in behaviour:** `profile::resolve` / `resolve_from` are deprecated and no longer
+  read `<PREFIX>_PROFILE`; with the variable set and no `--profile` they fail (exit 2) naming the
+  variable and the flag to pass. A CLI that set `env = "<PREFIX>_PROFILE"` on its clap flag
+  drops it when it upgrades.
+- `pk-cli-auth`: `profile::Slot` (a profile's credential in the vault as `<profile>/<entry>`, or
+  in the keychain item it adopted), `Vault::rename_profile` (resumable: an entry already moved
+  with the same value only has its source removed; a different value under the new name stops it
+  before anything is written) and `Vault::remove_profile`, both answering `ProfileMove` with the
+  count of vault files that do not decrypt.
+- `pk-cli-browser`: `rename_named_profile` (and `rename_named_profile_in` under `test-util`) moves a
+  kept browser profile to a new name, refused while a sign-in or Chrome uses it or when the new
+  name keeps one already.
+- `Profiles::settings` leaves the adopted-credential pointer out of what it hands the CLI, and
+  `set_settings` keeps it, so a CLI writing its own settings never drops an adopted sign-in.
+- `pk-cli-drive`: `<PREFIX>_DRIVE_PROFILE` is no longer read (a run setting it without
+  `--profile` fails naming it), and `client import --from-cli` needs `--cli-profile`: it no
+  longer picks the other CLI's lone profile.
+- `example-cli`: global `--profile`, required by `auth`, `summary`, `balance`, `bills`,
+  `documents`, `devices`; `profiles` subcommand; the pre-profiles username item adoptable in
+  place, found with `get_quiet`; `tests/profiles.rs` runs every account command without the flag
+  and expects exit 2.
+
 ## v0.47.0 — 2026-12-11
 
 - **`pk-cli-drive`: the rclone backend is removed.** Every family CLI that keeps state in Drive

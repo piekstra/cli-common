@@ -59,7 +59,8 @@ impl Scope {
 /// The Drive commands with their own `--profile`, for a CLI that has none.
 #[derive(Args, Debug, Clone)]
 pub struct DriveArgs {
-    /// The Drive profile: one Google account (env `<PREFIX>_DRIVE_PROFILE`).
+    /// The Drive profile: one Google account. Required; there is no default
+    /// and no environment fallback.
     #[arg(long, value_name = "NAME", global = true)]
     pub profile: Option<String>,
     #[command(subcommand)]
@@ -186,11 +187,11 @@ pub enum ClientCommand {
         /// Copy the client from another family CLI's Drive profile (`gdrv`):
         /// read from that CLI's vault, sealed into this one, never printed.
         /// Reading another CLI's vault raises one keychain dialog for its key.
-        /// Its profile is `--cli-profile`, else the only one holding a client.
+        /// Its profile is `--cli-profile`, which is required with it.
         #[arg(long, value_name = "CLI", conflicts_with = "file")]
         from_cli: Option<String>,
         /// With `--from-cli`: that CLI's Drive profile to copy the client
-        /// from, when more than one of its profiles holds one.
+        /// from. Required: a lone profile is never picked.
         #[arg(
             long,
             value_name = "NAME",
@@ -415,8 +416,9 @@ impl DriveCli {
         &self.store
     }
 
-    /// The environment's fallback for the Drive profile:
-    /// `<PREFIX>_DRIVE_PROFILE`.
+    /// The environment variable that once named the Drive profile,
+    /// `<PREFIX>_DRIVE_PROFILE`. It is no longer read; a run that sets it
+    /// without `--profile` fails naming it.
     pub fn profile_env(&self) -> String {
         format!("{}_DRIVE_PROFILE", crate::cache::env_prefix(&self.bin))
     }
@@ -425,11 +427,13 @@ impl DriveCli {
         format!("{} login {} {name}", self.command, self.profile_flag)
     }
 
-    /// A configured Drive profile: `given`, else the environment's. Missing
-    /// or unknown is exit 2 naming the configured ones and the command that
-    /// adds one.
+    /// A configured Drive profile, named by `given` (`--profile`) alone.
+    /// Missing or unknown is exit 2 naming the configured ones and the
+    /// command that adds one; `<PREFIX>_DRIVE_PROFILE` is no longer read, and
+    /// a run that sets it without the flag is told so.
     pub fn profile(&self, given: Option<&str>) -> Result<ProfileName, CliError> {
         let configured = self.store.load()?;
+        #[allow(deprecated)]
         profile::resolve(given, &self.profile_env(), &configured, &self.bin).map_err(|e| {
             let hint = match given.map(ProfileName::parse) {
                 Some(Ok(name)) => self.login_command(&name),
@@ -545,10 +549,7 @@ impl DriveCli {
 
     /// A profile name for a command that may create the profile.
     fn new_name(&self, given: Option<&str>) -> Result<ProfileName, CliError> {
-        let from_env = std::env::var(self.profile_env())
-            .ok()
-            .filter(|v| !v.is_empty());
-        match given.or(from_env.as_deref()) {
+        match given.filter(|g| !g.is_empty()) {
             Some(name) => ProfileName::parse(name),
             None => self.profile(None),
         }
@@ -1088,8 +1089,9 @@ impl DriveCli {
     }
 
     /// The client a Drive profile of another family CLI holds, read from that
-    /// CLI's vault, and that profile: `from`, else the only profile there
-    /// holding one.
+    /// CLI's vault, and that profile: `from`, which is required. A lone
+    /// profile holding one is never picked; with none named the error lists
+    /// the ones that hold a client.
     fn other_cli_client(
         &self,
         bin: &str,
@@ -1135,7 +1137,6 @@ impl DriveCli {
                 }
                 given
             }
-            (None, [only]) => only.clone(),
             (None, []) => {
                 return Err(CliError::Usage(format!(
                     "{bin} has no Drive profile holding an OAuth client on this machine"
@@ -1144,8 +1145,8 @@ impl DriveCli {
             }
             (None, _) => {
                 return Err(CliError::Usage(format!(
-                    "{bin} has several Drive profiles holding an OAuth client ({}); name one \
-                     with `--cli-profile <NAME>`",
+                    "copying {bin}'s OAuth client needs `--cli-profile <NAME>`; these of its \
+                     Drive profiles hold one: {}",
                     shown.join(", ")
                 )))
             }

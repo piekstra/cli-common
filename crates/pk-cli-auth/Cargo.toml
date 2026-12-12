@@ -11,6 +11,7 @@ homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
+pk-cli-config = { workspace = true }
 pk-cli-core = { workspace = true }
 pk-cli-secrets = { workspace = true }
 # vault: the key read through the pk-keyread helper first.

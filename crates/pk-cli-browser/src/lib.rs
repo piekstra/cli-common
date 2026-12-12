@@ -394,10 +394,14 @@ pub use handoff::SignInWait;
 pub use host::HostRule;
 pub use interrupt::{cancel, finish};
 pub use jar::JarCookie;
-pub use profile::{forget_named_profile, forget_profile, named_profile_exists, profile_exists};
+pub use profile::{
+    forget_named_profile, forget_profile, named_profile_exists, profile_exists,
+    rename_named_profile,
+};
 #[cfg(any(test, feature = "test-util"))]
 pub use profile::{
     forget_named_profile_in, forget_profile_in, named_profile_exists_in, profile_exists_in,
+    rename_named_profile_in,
 };
 pub use watch::{CapturedRequest, CapturedResponse, LoggedRequest, RequestKind};
 

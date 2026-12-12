@@ -23,6 +23,13 @@
 //! tokens in `localStorage`, so the profile keeps only its cookies. `mcp`
 //! serves the demo devices as MCP tools
 //! (`pk-cli-mcp`) over stdio, for Claude and other MCP clients.
+//!
+//! Every command that touches an account takes the required global
+//! `--profile <NAME>` (DESIGN.md §2.5): there is no default profile, and a
+//! command run without it fails naming the profiles that exist. `profiles
+//! list|add|rename|remove|adopt` manages them; `--help`, `--version`,
+//! `info`, `profiles`, `self-update`, `completions` and `mcp` need none
+//! (`state` and `drive` carry their own Drive profile).
 
 use std::sync::Arc;
 
@@ -31,6 +38,8 @@ use clap_complete::Shell;
 use pk_cli_auth::vault::KeyStore;
 use pk_cli_auth::{key, AuthStatus, KeyArgs, LoginArgs, LogoutArgs, SetCredentialArgs};
 use pk_cli_browser::{BrowserArgs, BrowserError, Capture, Captured, Confirm, HostRule, Launch};
+use pk_cli_config::profile::command::{ProfileHost, ProfilesCommand};
+use pk_cli_config::profile::{ProfileArg, ProfileName, Profiles};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::{confirm, output, resolve, CliError, CommonArgs};
@@ -66,6 +75,9 @@ struct Cli {
     #[command(flatten)]
     common: CommonArgs,
 
+    #[command(flatten)]
+    profile: ProfileArg,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -75,6 +87,10 @@ enum Command {
     /// Credential management and session status.
     #[command(subcommand)]
     Auth(AuthCmd),
+    /// The profiles (one account each) this CLI keeps: list, add, rename,
+    /// remove, adopt.
+    #[command(subcommand)]
+    Profiles(ProfilesCommand),
     /// Non-secret settings.
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -299,6 +315,86 @@ struct Config {
     /// removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     remote: Option<String>,
+    /// The profiles, one per account; every account command names one.
+    #[serde(default, skip_serializing_if = "Profiles::is_empty")]
+    profiles: Profiles,
+}
+
+/// The keychain account a profile's credential is kept under: the account
+/// the CLI used before it had profiles, for the profile that adopted it, so
+/// its grant carries over; else `<profile>/<username>`. A CLI with a vault
+/// uses `pk_cli_auth::profile::Slot` instead, which keeps every profile but
+/// an adopted one in the vault and so adds no keychain item per profile.
+fn credential_account(cfg: &Config, profile: &ProfileName) -> String {
+    let user = cfg.username.clone().unwrap_or_else(|| "demo".into());
+    match cfg.profiles.legacy_credential(profile) {
+        Some(legacy) => legacy.to_string(),
+        None => format!("{profile}/{user}"),
+    }
+}
+
+/// The `profiles` command's view of this CLI: profiles in its config, and
+/// one keychain item per profile.
+struct Host<'a> {
+    store: &'a ConfigStore,
+    creds: &'a dyn KeyStore,
+    /// Moves the browser profile kept for a profile: under the per-user data
+    /// dir in the binary, under a temp root in the tests.
+    rename_browser: &'a dyn Fn(&str, &str) -> Result<bool, BrowserError>,
+}
+
+impl ProfileHost for Host<'_> {
+    fn bin(&self) -> &str {
+        BIN
+    }
+    fn load(&self) -> Result<Profiles, CliError> {
+        Ok(self.store.load::<Config>()?.profiles)
+    }
+    fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
+        let mut cfg: Config = self.store.load()?;
+        cfg.profiles = profiles.clone();
+        self.store.save(&cfg)
+    }
+    fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
+        // The browser profile first: it is the step that refuses (a Chrome
+        // still open on it), and refusing before the credential moves
+        // leaves everything under the old name.
+        (self.rename_browser)(from.as_str(), to.as_str())?;
+        let cfg: Config = self.store.load()?;
+        if cfg.profiles.legacy_credential(from).is_some() {
+            // The adopted item stays where it is: the profile points at it.
+            return Ok(());
+        }
+        let (old, new) = (credential_account(&cfg, from), credential_account(&cfg, to));
+        // Copy, then delete: run again after a failure, it finds the
+        // credential under the new account and only deletes the old one.
+        if let Some(secret) = self.creds.get(&old)? {
+            self.creds.set(&new, &secret)?;
+            self.creds.delete(&old)?;
+        }
+        Ok(())
+    }
+    fn remove_data(&self, name: &ProfileName, legacy: Option<&str>) -> Result<(), CliError> {
+        let cfg: Config = self.store.load()?;
+        let account = legacy.map_or_else(|| credential_account(&cfg, name), str::to_string);
+        self.creds.delete(&account)?;
+        pk_cli_browser::forget_named_profile(BIN, name.as_str())?;
+        Ok(())
+    }
+    fn legacy_credential(&self) -> Result<Option<String>, CliError> {
+        // Before profiles the credential's account was the username. Look
+        // for it without raising a dialog; only where the keychain would
+        // need the person (a build not yet granted) does `adopt` ask, once,
+        // and the owner runs `adopt` at the keyboard.
+        let cfg: Config = self.store.load()?;
+        let user = cfg.username.unwrap_or_else(|| "demo".into());
+        let present = match self.creds.get_quiet(&user)? {
+            pk_cli_secrets::QuietRead::Found(_) => true,
+            pk_cli_secrets::QuietRead::Absent => false,
+            _ => self.creds.get(&user)?.is_some(),
+        };
+        Ok(present.then_some(user))
+    }
 }
 
 /// What replaces the retired `remote` key: a Drive sign-in and folder.
@@ -368,13 +464,23 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     let creds = CredentialStore::for_binary(BIN);
 
     match &cli.command {
+        Command::Profiles(cmd) => pk_cli_config::profile::command::run(
+            cmd,
+            &Host {
+                store: &store,
+                creds: &creds,
+                rename_browser: &|from, to| pk_cli_browser::rename_named_profile(BIN, from, to),
+            },
+            &cli.common,
+        ),
         Command::Auth(cmd) => auth(cli, cmd, &store, &creds),
         Command::Config(cmd) => config(cli, cmd, &store),
         Command::Summary | Command::Balance => {
-            // A real CLI resolves its credential before the provider call.
+            // A real CLI resolves its profile, then its credential, before
+            // the provider call.
             let cfg: Config = store.load()?;
-            let user = cfg.username.clone().unwrap_or_else(|| "demo".into());
-            let spec = SecretSpec::new(&user)
+            let profile = cli.profile.require(&cfg.profiles, BIN)?;
+            let spec = SecretSpec::new(credential_account(&cfg, &profile))
                 .env("EXAMPLE_CLI_PASSWORD")
                 .op(cfg.op_ref.clone());
             let resolved = SecretResolver::new(&creds)
@@ -393,6 +499,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
         Command::Bills(BillsCmd::List(range)) => {
             range.validate()?;
+            cli.profile
+                .require(&store.load::<Config>()?.profiles, BIN)?;
             let statements = vec![
                 Statement {
                     id: "2026-07".into(),
@@ -415,6 +523,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
         Command::Documents(DocumentsCmd::List(range)) => {
             range.validate()?;
+            cli.profile
+                .require(&store.load::<Config>()?.profiles, BIN)?;
             let mut stmt = Document::new("2026-07", "July 2026 Statement");
             stmt.date = Some("2026-07-15".into());
             stmt.category = Some("statement".into());
@@ -428,7 +538,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Paged::new("document", docs.into_iter().take(n).collect()).emit(cli.common.json);
             Ok(())
         }
-        Command::Devices(cmd) => devices(cli, cmd),
+        Command::Devices(cmd) => {
+            cli.profile
+                .require(&store.load::<Config>()?.profiles, BIN)?;
+            devices(cli, cmd)
+        }
         Command::State(args) => state(cli, args, &store),
         Command::Drive(args) => drive_cli()?.run(
             &args.command,
@@ -489,7 +603,8 @@ fn auth(
     creds: &CredentialStore,
 ) -> Result<(), CliError> {
     let cfg: Config = store.load()?;
-    let user = cfg.username.clone().unwrap_or_else(|| "demo".into());
+    let profile = cli.profile.require(&cfg.profiles, BIN)?;
+    let user = credential_account(&cfg, &profile);
     match cmd {
         AuthCmd::Login(LoginCmd {
             login: args,
@@ -513,6 +628,7 @@ fn auth(
             if browser.browser {
                 let session = pk_cli_browser::capture(
                     Launch::new(BIN)
+                        .profile_name(profile.as_str())
                         .url("https://app.example.com/login")
                         // The demo portal keeps its tokens in `localStorage`
                         // (`browser_session`).
@@ -555,7 +671,9 @@ fn auth(
             let stored = creds.get(&user)?.is_some();
             status.credential_in_keychain = Some(stored);
             status.authenticated = stored;
-            status.browser_profile = browser_profile_status(|| pk_cli_browser::profile_exists(BIN));
+            status.browser_profile = browser_profile_status(|| {
+                pk_cli_browser::named_profile_exists(BIN, profile.as_str())
+            });
             status.emit(cli.common.json);
             Ok(())
         }
@@ -846,6 +964,97 @@ fn config(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temp directory of the test's own, removed when it ends.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "example-cli-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn name(n: &str) -> ProfileName {
+        ProfileName::parse(n).unwrap()
+    }
+
+    fn browser_dir(root: &std::path::Path, profile: &str) -> std::path::PathBuf {
+        root.join(format!("piekstra.{BIN}"))
+            .join(format!("browser-profile-{profile}"))
+    }
+
+    /// `Host::rename_data` moves the browser profile first, for a plain
+    /// profile and an adopted one alike; then a plain profile's credential
+    /// is copied and the old one deleted, and an adopted one's stays where
+    /// it is. A run cut short in the credential step finishes when run again.
+    #[test]
+    fn a_rename_moves_the_browser_profile_then_the_credential_and_resumes() {
+        let tmp = Scratch::new("rename");
+        let root = tmp.0.join("browser");
+        let store = ConfigStore::new(BIN).with_override(Some(tmp.0.join("config.json")));
+        let mut profiles = Profiles::default();
+        profiles.add(name("work"));
+        profiles.adopt_legacy(name("old"), "demo").unwrap();
+        let cfg = Config {
+            username: Some("demo".into()),
+            profiles,
+            ..Config::default()
+        };
+        store.save(&cfg).unwrap();
+        for p in ["work", "old"] {
+            std::fs::create_dir_all(browser_dir(&root, p)).unwrap();
+        }
+        let keys = pk_cli_auth::vault::MemoryKeys::new();
+        keys.set("work/demo", &pk_cli_secrets::Secret::new("work-secret"))
+            .unwrap();
+        keys.set("demo", &pk_cli_secrets::Secret::new("legacy-secret"))
+            .unwrap();
+        let rename =
+            |from: &str, to: &str| pk_cli_browser::rename_named_profile_in(&root, BIN, from, to);
+        let host = Host {
+            store: &store,
+            creds: &keys,
+            rename_browser: &rename,
+        };
+
+        // The keychain is out of reach: the browser profile has moved, the
+        // credential has not, and the error says so.
+        keys.cut_off();
+        assert!(host.rename_data(&name("work"), &name("job")).is_err());
+        assert!(browser_dir(&root, "job").is_dir());
+        assert!(!browser_dir(&root, "work").exists());
+        keys.reconnect();
+        assert!(keys.get("work/demo").unwrap().is_some());
+
+        // Run again, it finishes: the browser step finds nothing left to
+        // move, and the credential is copied, then the old one deleted.
+        host.rename_data(&name("work"), &name("job")).unwrap();
+        assert_eq!(
+            keys.get("job/demo").unwrap().unwrap().expose(),
+            "work-secret"
+        );
+        assert!(keys.get("work/demo").unwrap().is_none());
+
+        // An adopted profile's browser profile moves; its credential stays.
+        host.rename_data(&name("old"), &name("owner1")).unwrap();
+        assert!(browser_dir(&root, "owner1").is_dir());
+        assert!(!browser_dir(&root, "old").exists());
+        assert_eq!(keys.get("demo").unwrap().unwrap().expose(), "legacy-secret");
+        assert!(keys.get("owner1/demo").unwrap().is_none());
+    }
 
     /// A config written before the Drive API store can still hold `remote`:
     /// `state` names it rather than reading `data_root` or reporting no store.

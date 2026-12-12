@@ -874,3 +874,92 @@ fn a_new_keys_read_back_waits_at_most_the_bound() {
     let fresh = Vault::new(Arc::clone(&keys), &dir);
     assert_eq!(fresh.get("a").unwrap().unwrap().expose(), "one");
 }
+
+#[test]
+fn a_profile_is_renamed_and_removed_with_its_entries_only() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let vault = tmp.vault_with(&keys);
+    vault.put("adult1/token", &secret("t1")).unwrap();
+    vault.put("adult1/client", &secret("c1")).unwrap();
+    vault.put("adult10/token", &secret("other")).unwrap();
+    vault.put("adult2/token", &secret("t2")).unwrap();
+    assert_eq!(vault.rename_profile("adult1", "parent").unwrap().moved, 2);
+    assert_eq!(
+        vault.names().unwrap(),
+        [
+            "adult10/token",
+            "adult2/token",
+            "parent/client",
+            "parent/token"
+        ]
+    );
+    assert_eq!(vault.get("parent/token").unwrap().unwrap().expose(), "t1");
+    assert_eq!(vault.remove_profile("parent").unwrap().moved, 2);
+    assert_eq!(vault.names().unwrap(), ["adult10/token", "adult2/token"]);
+    assert_eq!(vault.rename_profile("nobody", "x").unwrap().moved, 0);
+}
+
+#[test]
+fn a_rename_cut_short_finishes_when_run_again_and_a_conflict_writes_nothing() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let vault = tmp.vault_with(&keys);
+    vault.put("a/session", &secret("s")).unwrap();
+    vault.put("a/other", &secret("o")).unwrap();
+    // An earlier run moved `session` and stopped before deleting it or
+    // moving `other`.
+    vault.put("b/session", &secret("s")).unwrap();
+    assert_eq!(vault.rename_profile("a", "b").unwrap().moved, 2);
+    assert_eq!(vault.names().unwrap(), ["b/other", "b/session"]);
+    // Run again once everything moved (the config save failed): nothing left.
+    assert_eq!(vault.rename_profile("a", "b").unwrap().moved, 0);
+
+    vault.put("c/session", &secret("mine")).unwrap();
+    vault.put("d/session", &secret("theirs")).unwrap();
+    vault.put("c/extra", &secret("x")).unwrap();
+    let err = vault.rename_profile("c", "d").unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(
+        vault.names().unwrap(),
+        ["b/other", "b/session", "c/extra", "c/session", "d/session"],
+        "a conflict moves nothing"
+    );
+}
+
+#[test]
+fn a_damaged_entry_is_counted_and_left_while_the_rest_move_or_go() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let vault = tmp.vault_with(&keys);
+    vault.put("work/token", &secret("t")).unwrap();
+    vault.put("work/refresh", &secret("r")).unwrap();
+    vault.put("home/token", &secret("h")).unwrap();
+    let damaged = vault.entry_path("work/refresh");
+    fs::write(&damaged, b"PKV1 damaged").unwrap();
+
+    let moved = vault.rename_profile("work", "job").unwrap();
+    assert_eq!(
+        moved,
+        ProfileMove {
+            moved: 1,
+            unreadable: 1
+        }
+    );
+    assert_eq!(vault.names().unwrap(), ["home/token", "job/token"]);
+    assert!(
+        damaged.exists(),
+        "a file that does not decrypt is left alone"
+    );
+
+    let removed = vault.remove_profile("job").unwrap();
+    assert_eq!(
+        removed,
+        ProfileMove {
+            moved: 1,
+            unreadable: 1
+        }
+    );
+    assert_eq!(vault.names().unwrap(), ["home/token"]);
+    assert!(damaged.exists());
+}

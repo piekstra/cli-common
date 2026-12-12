@@ -435,6 +435,80 @@ pub fn forget_named_profile_in(root: &Path, bin: &str, name: &str) -> Result<boo
     forget_in(root, bin, Some(name))
 }
 
+/// Move the browser profile kept under `from` to `to`, for a CLI's
+/// `profiles rename`, so the account's sign-in at the portal moves with it.
+/// `Ok(false)` when `from` keeps none. Refused when `to` already keeps one,
+/// when either name is one a launch would refuse, and, as
+/// [`forget_named_profile`] refuses, while a sign-in or a Chrome is using
+/// the profile.
+pub fn rename_named_profile(bin: &str, from: &str, to: &str) -> Result<bool, BrowserError> {
+    rename_in(&default_root()?, bin, from, to)
+}
+
+/// [`rename_named_profile`] under `root` instead of the per-user data dir.
+/// For a CLI's tests only (the `test-util` feature).
+#[cfg(any(test, feature = "test-util"))]
+pub fn rename_named_profile_in(
+    root: &Path,
+    bin: &str,
+    from: &str,
+    to: &str,
+) -> Result<bool, BrowserError> {
+    rename_in(root, bin, from, to)
+}
+
+pub(crate) fn rename_in(
+    root: &Path,
+    bin: &str,
+    from: &str,
+    to: &str,
+) -> Result<bool, BrowserError> {
+    for name in [from, to] {
+        if !profile_name_ok(name) {
+            return Err(invalid_name(name));
+        }
+    }
+    let source = kept_profile_path(root, bin, Some(from));
+    let target = kept_profile_path(root, bin, Some(to));
+    if !kept_profile_there(&source, "refusing to move it")? {
+        return Ok(false);
+    }
+    if kept_profile_there(&target, "refusing to replace it")? {
+        return Err(BrowserError::Profile(format!(
+            "a browser profile is kept for `{to}` already ({}); remove it first",
+            target.display()
+        )));
+    }
+    let (run_lock, known) = match lock_for_run(&source)? {
+        RunLock::Acquired(mut held) => {
+            let known = read_record(&mut held.0);
+            (Some(held), known)
+        }
+        RunLock::Busy => {
+            return Err(BrowserError::ProfileInUse(format!(
+                "{}; finish or cancel it, then rename again",
+                held_message(bin, &source, None)
+            )))
+        }
+        RunLock::Unsupported => (None, Vec::new()),
+    };
+    if let Some(pid) = chrome_holder(&source, &known)? {
+        return Err(BrowserError::ProfileInUse(format!(
+            "{}; close that window, then rename again",
+            held_message(bin, &source, Some(pid))
+        )));
+    }
+    drop(run_lock);
+    std::fs::rename(&source, &target).map_err(|e| {
+        BrowserError::Profile(format!(
+            "could not move the browser profile {} to {} ({e})",
+            source.display(),
+            target.display()
+        ))
+    })?;
+    Ok(true)
+}
+
 /// Whether `bin` keeps a browser profile, for a CLI's `auth status`. `Ok(true)`
 /// when the profile directory is there, `Ok(false)` when it is not. It says
 /// that a profile is kept, not that anything is signed in there.

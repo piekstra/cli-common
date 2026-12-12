@@ -1,6 +1,6 @@
 # cli-common — shared surface & libraries for the piekstra CLI family
 
-Status: draft v1 · 2026-07-11 · §1.8 domain profiles added in v1.1 · 2026-07-19 · confirm/read-back rails, one-item keychain rule, `smart-home/v1` (0.8.0) · 2026-09-10 · 1Password source + secret precedence (§1.7) · 2026-10-02 · `pk-cli-drive`, state in the owner's Drive (§2.1) · 2026-10-02 · `pk-cli-browser`, `auth login --browser` (§2.2) · 2026-10-29 · MCP profile, `pk-cli-mcp` (§1.9, §2.3) · 2026-11-01 · transport seam, WebAssembly module ABI (§2.3) · 2026-11-02 · `<bin> mcp --http` for the Worker's tunnel (§1.9, §2.3) · 2026-11-02 · a kept browser profile per CLI, `--fresh-profile`, `forget_profile` (§1.7, §2.2) · 2026-11-02 · renewing a rotating refresh token under a lock (§1.7) · 2026-11-03 · clearing a kept browser profile's site storage, `profile_exists`, `browser_profile` in `auth-status/v1` (§1.4, §1.7, §2.2) · 2026-11-03 · closing a kept profile's Chrome over its debug port (§2.2) · 2026-11-03 · `Confirm::Undecided`, when a window capture's read cannot decide (§2.2) · 2026-11-03 · `pk-cli-arcgis`, read-only ArcGIS REST layer queries (Part 2) · 2026-11-03 · `SendDeadline`, a late write's check in one place (§1.9, §2.3) · 2026-11-03 · `CliError::because`, a typed cause and a remedy apart from the message (§1.5, §1.9) · 2026-11-03 · a position cursor for lists whose rows move (§1.9) · 2026-11-03 · an item over Windows's credential limit, split and put back together (§1.7) · 2026-11-03 · `hold_within`, `stop_note` (§1.9) · 2026-11-03 · `ReadBudget`, `RowsSeen`, `forget_note` (§1.9) · 2026-11-04 · OAuth 2 sign-in with PKCE and a loopback redirect, `pk_cli_auth::oauth` (§2.4) · 2026-11-12 · a registered https page that forwards the redirect to the loopback, `AuthorizationCodeFlow::redirect_uri` (§2.4) · 2026-11-16 · `error.reason` and `error.remedy` in `--json` (§1.4, §1.5) · 2026-11-20 · `Capture::responses`, the pages the owner goes through read back, and `finish` (§2.2) · 2026-11-21 · a first sign-in without a debug port, `Launch::sign_in_without_port` (§2.2) · 2026-11-29 · Google Drive through its own API, Drive profiles (§2.1) · 2026-11-23 · `pk-cli-aura`, a Salesforce Experience Cloud site read through Aura (Part 2) · 2026-11-24 · byte bodies and a per-request timeout in the transport, for uploads (Part 2) · 2026-12-09 · `social/v1`, `pk-cli-social` (§1.8) · 2026-12-09
+Status: draft v1 · 2026-07-11 · §1.8 domain profiles added in v1.1 · 2026-07-19 · confirm/read-back rails, one-item keychain rule, `smart-home/v1` (0.8.0) · 2026-09-10 · 1Password source + secret precedence (§1.7) · 2026-10-02 · `pk-cli-drive`, state in the owner's Drive (§2.1) · 2026-10-02 · `pk-cli-browser`, `auth login --browser` (§2.2) · 2026-10-29 · MCP profile, `pk-cli-mcp` (§1.9, §2.3) · 2026-11-01 · transport seam, WebAssembly module ABI (§2.3) · 2026-11-02 · `<bin> mcp --http` for the Worker's tunnel (§1.9, §2.3) · 2026-11-02 · a kept browser profile per CLI, `--fresh-profile`, `forget_profile` (§1.7, §2.2) · 2026-11-02 · renewing a rotating refresh token under a lock (§1.7) · 2026-11-03 · clearing a kept browser profile's site storage, `profile_exists`, `browser_profile` in `auth-status/v1` (§1.4, §1.7, §2.2) · 2026-11-03 · closing a kept profile's Chrome over its debug port (§2.2) · 2026-11-03 · `Confirm::Undecided`, when a window capture's read cannot decide (§2.2) · 2026-11-03 · `pk-cli-arcgis`, read-only ArcGIS REST layer queries (Part 2) · 2026-11-03 · `SendDeadline`, a late write's check in one place (§1.9, §2.3) · 2026-11-03 · `CliError::because`, a typed cause and a remedy apart from the message (§1.5, §1.9) · 2026-11-03 · a position cursor for lists whose rows move (§1.9) · 2026-11-03 · an item over Windows's credential limit, split and put back together (§1.7) · 2026-11-03 · `hold_within`, `stop_note` (§1.9) · 2026-11-03 · `ReadBudget`, `RowsSeen`, `forget_note` (§1.9) · 2026-11-04 · OAuth 2 sign-in with PKCE and a loopback redirect, `pk_cli_auth::oauth` (§2.4) · 2026-11-12 · a registered https page that forwards the redirect to the loopback, `AuthorizationCodeFlow::redirect_uri` (§2.4) · 2026-11-16 · `error.reason` and `error.remedy` in `--json` (§1.4, §1.5) · 2026-11-20 · `Capture::responses`, the pages the owner goes through read back, and `finish` (§2.2) · 2026-11-21 · a first sign-in without a debug port, `Launch::sign_in_without_port` (§2.2) · 2026-11-29 · Google Drive through its own API, Drive profiles (§2.1) · 2026-11-23 · `pk-cli-aura`, a Salesforce Experience Cloud site read through Aura (Part 2) · 2026-11-24 · byte bodies and a per-request timeout in the transport, for uploads (Part 2) · 2026-12-09 · `social/v1`, `pk-cli-social` (§1.8) · 2026-12-09 · every account a CLI acts on is a named profile, `--profile` required, no default (§1.1, §1.2, §2.5) · 2026-12-11
 
 The family today: `fpl`, `tojfl`, `lrfl`, `xfin`, `pw2op` (formerly `gpm2op`), `target-cli`, `babylist-cli`
 (and future account-portal CLIs). All Rust, all clap-derive, all keychain-secured,
@@ -26,7 +26,8 @@ treat any conforming CLI uniformly, and eventually auto-derive its manifest.
 | `-v, --verbose` | Extra diagnostics on stderr. Never secrets. |
 | `-q, --quiet` | Suppress non-error stderr output. |
 | `--no-color` | Disable ANSI color. Also honored via `NO_COLOR` (any non-empty value, per no-color.org). |
-| `-a, --account <ID>` | Where multi-account: account to act on. Env fallback `<PREFIX>_ACCOUNT`. |
+| `--profile <NAME>` | **Required** on every command that touches an account or its credentials (§2.5). No default, no "current" profile, no environment variable or config value that picks one. Missing, it fails with exit 2 listing the configured names and how to pass one. `pk_cli_config::profile::ProfileArg`. |
+| `-a, --account <ID>` | Where one sign-in reaches several accounts (a bank's checking and savings): account to act on within the profile. Env fallback `<PREFIX>_ACCOUNT`. |
 | `--config <PATH>` | Override config file location. |
 
 Env-var prefix = uppercased binary name (`FPL_`, `TOJFL_`, `LRFL_`, `XFIN_`).
@@ -52,6 +53,8 @@ spellings are kept one major version):
 <bin> config path|show|init         # non-secret settings
 <bin> config set <key> <value>      # e.g. `config set account 1234567-0`
 <bin> config unset <key>
+
+<bin> profiles list|add|rename|remove|adopt   # the accounts this CLI keeps (§2.5); needs no --profile
 
 <bin> self-update [--check] [-y|--yes]   # GitHub-release update; `--check` never installs.
 <bin> completions <shell>
@@ -1282,12 +1285,57 @@ and never a URL past its origin. A renewal holds `RefreshLock` as §1.7 says
 browser, as for a captured session. The tests run the whole flow offline: a
 browser stand-in on the listener and a token endpoint behind `Transport`.
 
-### 2.5 Profiles and the vault (`pk_cli_config::profile`, `pk_cli_auth::vault`)
+### 2.5 Profiles and the vault (`pk_cli_config::profile`, `pk_cli_auth::vault`, `pk_cli_auth::profile`)
 
-For a CLI that keeps more than one login at a provider: two people's
-accounts, or one person's at two organizations. This is mechanism a CLI
-adopts, not part of SPEC v1; the CLI's docs say which commands take
-`--profile`.
+**The rule (owner, 2026-12-11).** Every family CLI is profile-based, so
+several accounts can be kept side by side, and `--profile <NAME>` is
+**required** on every command that touches an account or its credentials.
+There is no default profile, no "current" profile, and no environment
+variable or config value that picks one silently, and a lone profile is
+never picked for the caller. The reason: an agent calls a command thinking
+it is for one account, and a default makes it act on another; the
+separation between accounts is the point. A command run without
+`--profile` fails at once (exit 2) with an error that lists the profiles
+that exist, by name only, and says how to pass one. Commands that touch no
+account stay usable without it: `--help`, `--version`, `info`,
+`profiles list` (and the rest of `profiles`), `self-update`, `completions`,
+`mcp`'s `tools/list`. A credential-free CLI (`wx`, `tgt`, `pbca`) has no
+account and so no `--profile`.
+
+This applies to a CLI with one account too: its one account is a named
+profile, so a second can be added later without any caller changing, and
+no command ever acts on "whatever is configured".
+
+| Piece | Where |
+|---|---|
+| The flag | `pk_cli_config::profile::ProfileArg`, `#[command(flatten)]` beside `CommonArgs`: global `--profile <NAME>`, no `env`, no default |
+| The check | `ProfileArg::require(&config.profiles, BIN)` (or `profile::require`) at the top of every command that touches an account, before any keychain or network work, so a missing flag never raises a keychain dialog |
+| The subcommand | `pk_cli_config::profile::command::{ProfilesCommand, run}`: `profiles list` (`profile-list/v1`), `add <NAME>`, `rename <FROM> <TO>`, `remove <NAME>` (asks; `--force`; exit 6 when it cannot ask), `adopt <NAME>`; results are `profile-change/v1` (`action`, `name`, `from` on a rename). The CLI implements `ProfileHost`: load and save its config's `profiles`, move and remove what it keeps under a name |
+| Where a credential lives | `pk_cli_auth::profile::Slot::of(&profiles, &name, "<entry>")`: the vault entry `<profile>/<entry>` (one keychain item, the vault's key, for every profile), or, for the profile that adopted the pre-profiles sign-in, the keychain item it always used |
+| Moving entries | `Vault::rename_profile(from, to)` (each entry written, read back, then the old one deleted; resumable, since an entry already moved with the same value only has its source removed, and a different value under the new name stops it before anything is written) and `Vault::remove_profile(name)` for `ProfileHost::rename_data` / `remove_data`; both report the vault's files that do not decrypt, which they cannot attribute. A browser profile is `Launch::profile_name(name)`, moved by `rename_named_profile(bin, from, to)` and removed by `forget_named_profile(bin, name)` (§2.2) |
+
+**Migrating a CLI that had one implicit account.** Adoption is an
+upgrade, not a rename of anything in the keychain:
+
+1. The CLI moves to cli-common v0.48.0 or later, flattens `ProfileArg`,
+   adds `profiles: Profiles` to its config and `profiles` to its commands,
+   and calls `require` in every account command. Its old `<PREFIX>_PROFILE`
+   (if it had one) is no longer read; `profile::resolve` (deprecated) fails
+   naming it when it is set without the flag, so a script learns why.
+2. Its `ProfileHost::legacy_credential` reports the keychain account (or
+   vault entry) it used before profiles. The owner, or an agent the owner
+   asked, runs `<bin> profiles adopt <NAME>` once: the profile records where
+   the credential is (`legacy_credential`, kept by `set_settings` and hidden from
+   `settings`) and the item is not moved, so its Always Allow grant carries over and no dialog appears.
+   A profile added since keeps its credential in the vault.
+3. Every caller (scripts, launchd jobs, skills, CLAUDE.md files, other
+   CLIs) passes `--profile <NAME>` **before** the release that requires it is
+   installed. The release can go out first only when the old binary already
+   accepted `--profile`; otherwise callers move first, in the same sweep.
+
+Renaming a keychain item's service or account forces a new Always Allow,
+so it is avoided: `profiles rename` moves vault entries (file writes, no
+keychain prompt) and leaves an adopted item where it is.
 
 **Profiles.** One per login, named by the owner (`adult1`), kept in the
 CLI's local config and nowhere else.
@@ -1296,7 +1344,7 @@ CLI's local config and nowhere else.
 |---|---|
 | `ProfileName` | 1 to 32 lowercase ASCII letters, digits, `-` or `_`, starting with a letter or a digit; anything else is exit 2 quoting it. Lowercase only, so two names never differ by case where a file system or a keychain folds it |
 | `Profiles` | a field of the CLI's config (`#[serde(default)] profiles: Profiles`), serialised as an object of name to the CLI's settings for that login (`{"adult1": {}, "adult2": {"org": "…"}}`), read and written typed with `settings::<T>` and `set_settings`; `add`, `remove`, `names` (sorted). A grant names a person's account at a provider, so `ConfigStore::save` writes the file `0600` by temporary file and rename, and creates a missing directory `0700`: no other local account reads it, and a crash leaves the old file or the new one |
-| `resolve(given, env_var, &profiles, bin)` | the profile a command runs as: the CLI's `--profile` flag, else `<PREFIX>_PROFILE` when set and not empty. There is no default, and a lone profile is never picked: a missing, malformed or unknown name is exit 2, listing the configured names, or, with none, naming `<bin> profiles add <NAME>` as the remedy. Only commands that use a login call it; one that needs none never asks |
+| `require(given, &profiles, bin)` | the profile a command runs as: the CLI's `--profile` flag and nothing else. There is no default, no environment fallback, and a lone profile is never picked: a missing, empty, malformed or unknown name is exit 2, listing the configured names, or, with none, naming `<bin> profiles add <NAME>` as the remedy. Only commands that use a login call it; one that needs none never asks. `resolve(given, env_var, …)` is deprecated: it no longer reads `env_var`, and fails naming it when it is set without the flag |
 | `ProfileList` | `profiles list --json`: `{"schema": "profile-list/v1", "profiles": [{"name": "adult1"}, …]}`, sorted by name; fields are added within `/v1` only as optional ones |
 
 What a CLI keeps for a login it keys by the name: vault entries
