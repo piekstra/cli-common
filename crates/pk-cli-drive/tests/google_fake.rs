@@ -3570,7 +3570,8 @@ fn a_held_lock_does_not_keep_the_sign_in_on_the_machine() {
     });
 }
 
-/// The revocation comes after the delete, and its failure says so.
+/// The revocation comes after the delete. Its failure is not one to retry,
+/// and the second run, which has nothing to revoke, does what it can.
 #[test]
 fn a_revocation_that_fails_leaves_no_sign_in_here() {
     for forget in [false, true] {
@@ -3579,21 +3580,71 @@ fn a_revocation_that_fails_leaves_no_sign_in_here() {
         h.fake
             .fail_next("POST /revoke", 503, "backendError", 10, When::Before);
         let err = run(&h, logout(true, forget), "home").unwrap_err();
-        assert_eq!(err.exit_code(), 5, "{err}");
-        assert!(err.message().contains("not revoked"), "{err}");
+        assert_eq!(err.exit_code(), 1, "{err}");
+        assert!(err.message().contains("was not revoked"), "{err}");
+        // Read before `--forget` removed the record that has it.
+        assert!(err.message().contains(ACCOUNT), "{err}");
         assert!(err.remedy().unwrap().contains("myaccount.google.com"));
         assert!(!h.vault().contains(&token_entry(&name("home"))).unwrap());
         assert_eq!(h.profiles().get(&name("home")).unwrap().is_none(), forget);
         assert_eq!(h.has_key(), !forget);
+
+        h.fake.clear_requests();
+        let again = run(&h, logout(true, forget), "home");
+        if forget {
+            assert_eq!(again.unwrap_err().exit_code(), 2, "no such profile now");
+        } else {
+            again.expect("signed out is signed out");
+        }
+        assert!(h.fake.requests().is_empty());
     }
-    // Nor does a lost key keep it.
+    // Nor does a lost key keep it: not exit 3, since no sign-in mends this.
     let h = Harness::new();
     h.sign_in("home");
     h.keys.forget();
     let err = run(&h, logout(true, true), "home").unwrap_err();
-    assert!(err.message().contains("not revoked"), "{err}");
+    assert_eq!(err.exit_code(), 1, "{err}");
+    assert!(err.message().contains("was not revoked"), "{err}");
     assert_eq!(h.profiles().get(&name("home")).unwrap(), None);
     assert!(h.fake.revoked().is_empty());
+}
+
+/// Keys whose item does not delete.
+struct Undeletable(Arc<MemoryKeys>);
+
+impl KeyStore for Undeletable {
+    fn get(&self, account: &str) -> Result<Option<pk_cli_secrets::Secret>, CliError> {
+        self.0.get(account)
+    }
+    fn set(&self, account: &str, value: &pk_cli_secrets::Secret) -> Result<(), CliError> {
+        self.0.set(account, value)
+    }
+    fn delete(&self, _: &str) -> Result<bool, CliError> {
+        Err(CliError::Keychain("the key item does not delete".into()))
+    }
+}
+
+/// The removal fails once the token is gone: the grant is revoked all the
+/// same, the removal's error is returned, and a second run finishes it.
+#[test]
+fn a_removal_that_fails_does_not_keep_the_grant() {
+    let h = Harness::new();
+    h.sign_in("home");
+    let err = h
+        .cli()
+        .with_vault(Vault::new(
+            Arc::new(Undeletable(Arc::clone(&h.keys))),
+            h.tmp.path().join("vault"),
+        ))
+        .run(&logout(true, true), Some("home"), true, false)
+        .unwrap_err();
+    assert!(err.message().contains("does not delete"), "{err}");
+    assert_eq!(h.fake.revoked().len(), 1);
+    assert!(h.profiles().get(&name("home")).unwrap().is_some());
+    run(&h, logout(true, true), "home").unwrap();
+    assert_eq!(h.profiles().get(&name("home")).unwrap(), None);
+    assert!(!h.has_key());
+    assert_eq!(h.fake.revoked().len(), 1);
 }
 
 /// A lock that cannot be made does not either.

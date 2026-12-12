@@ -9,8 +9,9 @@ pk-cli-drive:
   command stored. `client import` checks the same. A plain `logout` does not count: a `login` that
   finishes after it signs the profile in again.
 - `logout --revoke` deletes the sign-in on this machine first and then revokes the grant. It used to
-  keep the sign-in when the revocation failed; now the error says the grant is still there and where
-  to remove it.
+  keep the sign-in when the revocation failed. Now that is exit 1, since a retry has nothing left to
+  revoke, and the error names the Google account and the page where the app's access is removed. With
+  no sign-in stored to revoke it is exit 0 as before, and stderr names that page.
 - `logout --forget` and `profiles remove` delete the vault's key item once the vault holds no entry
   (`Vault::clear_if_empty`). It used to stay in the keychain. With any entry left, the key stays.
 - Every refusal over a profile lists the configured names: a missing, malformed or unknown

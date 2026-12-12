@@ -172,8 +172,11 @@ that finishes after it signs the profile in again.
 A `logout` or `profiles remove` deletes at once, whoever holds the
 token-refresh lock, and once more when the lock frees, in case a renewal
 stored the sign-in again. It is exit 5 when the lock stays held past the wait:
-run it again. `--revoke` calls Google after the sign-in is deleted here; when
-that fails, the error says the grant is still there and where to remove it.
+run it again. `--revoke` calls Google after the sign-in is deleted here, so a
+second run has nothing left to revoke. When the call fails, the error is exit 1
+(a retry does not help) and names the Google account and the page where its
+owner removes the app's access. `--revoke` with no sign-in stored is exit 0
+with `revoked` false, and stderr names that page.
 
 A store opened on a profile that is not configured is exit 2 listing the
 configured ones and naming `<cli> drive login --profile <NAME>`. A CLI that
