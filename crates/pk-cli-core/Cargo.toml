@@ -23,5 +23,8 @@ reqwest = { workspace = true, optional = true }
 libc = { workspace = true }
 
 [features]
+# `lock_file`: the shared advisory lock. std::fs::File::lock needs Rust 1.89,
+# above this crate's floor, so only a crate that turns this on needs it.
+lock = []
 # `From<reqwest::Error> for CliError` (orphan rule keeps this out of consumer crates).
 reqwest = ["dep:reqwest"]

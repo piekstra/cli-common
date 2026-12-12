@@ -36,9 +36,11 @@
 
 use clap::Subcommand;
 use pk_cli_core::{confirm, output, CliError, CommonArgs};
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 use super::{ProfileName, Profiles};
+use crate::ConfigStore;
 
 /// `<bin> profiles …`.
 #[derive(Subcommand, Debug, Clone)]
@@ -91,36 +93,19 @@ pub trait ProfileHost {
     /// returns `Ok` and changed them, as one step no other writer can come
     /// between. [`run`] makes every config change through this.
     ///
-    /// The default is [`load`](ProfileHost::load), `change`,
-    /// [`save`](ProfileHost::save) with no lock: right only for a host whose
-    /// profiles nothing else writes at the same time (an in-memory test
-    /// double). **A host whose profiles are in a `ConfigStore` file must
-    /// override it** with [`crate::ConfigStore::update`], loading the CLI's
-    /// whole config and changing its `profiles` field:
+    /// Required, with no default, so a host cannot leave the lock out by
+    /// accident. A host whose profiles are in a `ConfigStore` file (every
+    /// family CLI) calls [`update_in`] in one line:
     ///
     /// ```ignore
-    /// fn update(
-    ///     &self,
-    ///     change: &mut dyn FnMut(&mut Profiles) -> Result<(), CliError>,
-    /// ) -> Result<(), CliError> {
-    ///     self.store.update(|cfg: &mut Config| change(&mut cfg.profiles))
+    /// fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+    ///     update_in(self.store, |cfg: &mut Config| &mut cfg.profiles, change)
     /// }
     /// ```
     ///
-    /// So must any other host whose store another process can write: its
-    /// own lock around its own load and save.
-    fn update(
-        &self,
-        change: &mut dyn FnMut(&mut Profiles) -> Result<(), CliError>,
-    ) -> Result<(), CliError> {
-        let mut profiles = self.load()?;
-        let before = profiles.clone();
-        change(&mut profiles)?;
-        if profiles != before {
-            self.save(&profiles)?;
-        }
-        Ok(())
-    }
+    /// A host whose profiles nothing else can write at the same time (an
+    /// in-memory test double) says so with [`update_unlocked`].
+    fn update(&self, change: Change<'_>) -> Result<(), CliError>;
 
     /// Move what the CLI keeps under `from` to `to` (vault entries
     /// `<from>/…`, a browser profile). Called before the config changes, so
@@ -154,6 +139,43 @@ pub trait ProfileHost {
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {
         Ok(None)
     }
+}
+
+/// What [`ProfileHost::update`] applies: a change to the profiles, run
+/// once.
+pub type Change<'a> = &'a mut dyn FnMut(&mut Profiles) -> Result<(), CliError>;
+
+/// [`ProfileHost::update`] for a host whose profiles are a field of the
+/// config in `store`: one [`ConfigStore::update`], the locked
+/// read-modify-write, with `field` picking the `profiles` out of the CLI's
+/// config type `C`.
+pub fn update_in<C>(
+    store: &ConfigStore,
+    field: impl FnOnce(&mut C) -> &mut Profiles,
+    change: Change<'_>,
+) -> Result<(), CliError>
+where
+    C: Serialize + DeserializeOwned + Default,
+{
+    store.update(|cfg: &mut C| change(field(cfg)))
+}
+
+/// [`ProfileHost::update`] without a lock: [`ProfileHost::load`], `change`,
+/// then [`ProfileHost::save`] when it changed something. Only for a host
+/// whose profiles no other writer can touch at the same time, such as an
+/// in-memory test double; a host over a file uses [`update_in`]. A
+/// concurrent writer between the load and the save is silently undone.
+pub fn update_unlocked(
+    host: &(impl ProfileHost + ?Sized),
+    change: Change<'_>,
+) -> Result<(), CliError> {
+    let mut profiles = host.load()?;
+    let before = profiles.clone();
+    change(&mut profiles)?;
+    if profiles != before {
+        host.save(&profiles)?;
+    }
+    Ok(())
 }
 
 /// Run a `profiles` command, printing its result (`--json` aware).
@@ -368,6 +390,10 @@ mod tests {
             self.saves.set(self.saves.get() + 1);
             *self.profiles.borrow_mut() = profiles.clone();
             Ok(())
+        }
+        /// In memory, one thread: nothing else writes while it runs.
+        fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+            update_unlocked(self, change)
         }
         fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
             self.concurrent_write();
@@ -683,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_update_saves_only_a_change() {
+    fn the_unlocked_update_saves_only_a_change() {
         let host = Host {
             legacy: Some("credentials".into()),
             ..Host::default()

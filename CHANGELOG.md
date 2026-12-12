@@ -2,23 +2,30 @@
 
 ## v0.50.0 — 2026-12-12
 
+- **Breaking: `ProfileHost::update` is a required method.** Every host must implement it; a
+  host that does not no longer compiles, so none can keep the lost-update race unnoticed. A host
+  whose profiles are in a `ConfigStore` file (every family CLI) writes one line:
+  `fn update(&self, change: Change<'_>) -> Result<(), CliError> { update_in(self.store, |cfg: &mut Config| &mut cfg.profiles, change) }`.
+  An in-memory test double opts out with `update_unlocked(self, change)`. New in
+  `profile::command`: `Change`, `update_in`, `update_unlocked`.
 - **`pk_cli_config::ConfigStore::update`**: a locked read-modify-write.
-  `update(|cfg: &mut T| … -> Result<R, CliError>)` takes an exclusive OS advisory lock
-  (`File::lock`) on `config.json.lock` beside the file the config resolves to (through any
-  symlink), loads the config under it, applies the closure, saves atomically as `save` does
-  when the closure returns `Ok` and changed it, and releases the lock. Two writers at once both
-  land; before, one of two load-then-save writers was lost, which could drop a profile or the
-  adopted-credential marker. The lock file is created owner-only and never removed; the kernel
-  releases the lock when its holder dies, so it cannot go stale. A contender retries every
-  25 ms for 10 s (`LOCK_WAIT`, `ConfigStore::with_lock_wait`), then fails with exit 1 naming the
-  lock file, having written nothing. New: `ConfigStore::lock_path`. `save` is unchanged and takes
-  no lock.
+  `update(|cfg: &mut T| … -> Result<R, CliError>)` takes an exclusive OS advisory lock, loads
+  the config under it, applies the closure, saves atomically as `save` does when the closure
+  returns `Ok` and changed it, and releases the lock. Two writers at once both land; before, one
+  of two load-then-save writers was lost, which could drop a profile or the adopted-credential
+  marker. A contender retries every 25 ms for 10 s (`LOCK_WAIT`, `with_lock_wait`), then fails
+  with `CliError::Upstream` (exit 5, retry) naming the lock file, with an `lsof <that path>`
+  remedy, having written nothing. `save` is unchanged and takes no lock.
+- The config lock lives in the app's own config directory, `~/.config/<bin>/` (from `HOME`, as
+  `token-refresh.lock` does; `with_lock_dir` to move it), never beside a symlink's target in a
+  dotfiles checkout. It is `config.json.lock` for a config in that directory and
+  `config.json.<hash>.lock` for one elsewhere, keyed to the resolved path, so every path to one
+  file shares one lock (`ConfigStore::lock_path`). Owner-only, never removed. Where it cannot be
+  created, an update that changes nothing succeeds read-only; one that changes something fails
+  (exit 1) and writes nothing.
 - **Rule** (DESIGN.md §2.5, conformance.md): a command that writes config uses
-  `ConfigStore::update` and never `load` then `save` across a network or keychain call.
-- `ProfileHost::update(&self, &mut dyn FnMut(&mut Profiles) -> Result<(), CliError>)`, with a
-  default built on `load` and `save` (unlocked, saving only a change), so existing hosts compile
-  unchanged. **A host whose profiles live in a `ConfigStore` file must override it** with
-  `ConfigStore::update`; until it does, `profiles` commands behave as before, unlocked.
+  `ConfigStore::update` and never `load` then `save` across a network or keychain call; every
+  `ProfileHost` implements `update` with `update_in`.
 - `profiles add|rename|remove|adopt` change the config only through `ProfileHost::update`.
   `rename_data`, `remove_data` and `legacy_credential` (keychain and vault work) run outside the
   lock; `rename` and `remove` then commit in one `update` that re-checks the profile is as they
@@ -26,13 +33,24 @@
   they refuse with exit 1, leaving the other change in place, and a re-run finishes. If the
   change is already made (a concurrent run), that is success. `rename_data` and `remove_data`
   must therefore tolerate a re-run.
+- **`pk_cli_core::lock_file`** (feature `lock`): the shared advisory lock file. `acquire(path,
+  wait, poll, contended)` opens it owner-only (tightening a wider one), polls `try_lock`, and
+  answers `Refused::Held` or `Refused::Broken`, the caller choosing the wait and the error;
+  `Held` unlocks on drop. `ConfigStore::update` and `pk_cli_auth::refresh_lock::RefreshLock` use
+  it. `RefreshLock` behaves as before (75 s, 100 ms, exit 5, the same messages), except that a
+  lock file an earlier run left wider than `0600` is now tightened. `pk-cli-browser`'s run lock
+  is not moved: it refuses a symlinked file (`O_NOFOLLOW`), keeps a record in the file, never
+  waits, and moving it would raise that crate's floor from 1.85 to 1.89.
 - `pk-cli-drive`: `google::ProfileStore::put` and `remove` are locked updates; new
-  `ProfileStore::update`.
-- `example-cli`: its `ProfileHost` overrides `update`; `config set|unset` use `update`.
+  `ProfileStore::update`. `for_binary`'s lock is in the binary's config directory; `at(path)`'s is
+  in that path's directory.
+- `example-cli`: its `ProfileHost` implements `update` with `update_in`; `config set|unset` use
+  `update`.
 - **Rust 1.89**: `pk-cli-config` now declares `rust-version = "1.89"` (`File::lock`), up from the
-  workspace's 1.75. Every crate that depends on it (`pk-cli-auth`, `pk-cli-drive`,
-  `example-cli`) already required 1.89, so no family CLI's minimum changes; the workspace floor
-  stays 1.75 for the crates that do not use it.
+  workspace's 1.75, and `pk-cli-core`'s new `lock` feature needs 1.89 too. Every crate that turns
+  it on (`pk-cli-config`, `pk-cli-auth`) or depends on `pk-cli-config` (`pk-cli-drive`,
+  `example-cli`) already required 1.89, so no family CLI's minimum changes; `pk-cli-core`
+  without the feature, and the workspace floor, stay 1.75.
 
 ## v0.49.0 — 2026-12-11
 

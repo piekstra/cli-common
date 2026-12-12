@@ -18,10 +18,11 @@
 pub mod profile;
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use pk_cli_core::lock_file;
 use pk_cli_core::private_file::{self, Replace};
 
 use pk_cli_core::CliError;
@@ -42,6 +43,8 @@ pub struct ConfigStore {
     override_path: Option<PathBuf>,
     /// How long [`ConfigStore::update`] waits for the lock.
     lock_wait: Duration,
+    /// Where the lock file goes instead of the app's own config directory.
+    lock_dir: Option<PathBuf>,
 }
 
 impl ConfigStore {
@@ -50,6 +53,7 @@ impl ConfigStore {
             app: app.into(),
             override_path: None,
             lock_wait: LOCK_WAIT,
+            lock_dir: None,
         }
     }
 
@@ -62,6 +66,14 @@ impl ConfigStore {
     /// of [`LOCK_WAIT`]. For a test, or a caller that would rather fail fast.
     pub fn with_lock_wait(mut self, wait: Duration) -> Self {
         self.lock_wait = wait;
+        self
+    }
+
+    /// Keep the lock file in `dir` instead of `~/.config/<app>/`. For a test,
+    /// or a store whose app directory is elsewhere. Every process writing the
+    /// same config must name the same directory.
+    pub fn with_lock_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.lock_dir = Some(dir.into());
         self
     }
 
@@ -118,14 +130,21 @@ impl ConfigStore {
     /// given; an `Err` from `f` is returned with nothing written. Either way
     /// the lock is released before this returns.
     ///
-    /// The lock is an OS advisory lock (`File::lock`) on `config.json.lock`
-    /// beside the file the config resolves to ([`ConfigStore::lock_path`]),
-    /// created owner-only. The operating system releases it when its holder
+    /// The lock is an OS advisory lock (`pk_cli_core::lock_file`) on a file
+    /// in the app's own config directory, keyed to the config file
+    /// ([`ConfigStore::lock_path`]), never beside a symlink's target in a
+    /// dotfiles checkout. The operating system releases it when its holder
     /// exits however it exits, so a crashed writer never leaves it stuck. A
     /// contender tries it every 25 ms for [`LOCK_WAIT`]
-    /// ([`ConfigStore::with_lock_wait`]), then fails naming the lock file,
-    /// having changed nothing. It only excludes writers that take it: a bare
-    /// `save` does not.
+    /// ([`ConfigStore::with_lock_wait`]), then fails with
+    /// [`CliError::Upstream`] (exit 5: retry) naming the lock file, having
+    /// changed nothing. It only excludes writers that take it: a bare `save`
+    /// does not.
+    ///
+    /// Where the lock file cannot be created at all (no home directory, a
+    /// read-only directory), `f` still runs on the loaded config: if it
+    /// changes nothing this succeeds, read-only; if it changes something,
+    /// nothing is written and the error (exit 1) names the lock.
     ///
     /// Keep `f` short: no network call, keychain read or prompt inside it.
     /// Do that work before, then re-check inside `f` that what it relied on
@@ -135,64 +154,102 @@ impl ConfigStore {
     where
         T: Serialize + DeserializeOwned + Default,
     {
-        let _held = self.lock()?;
+        let held = match self.lock() {
+            Ok(held) => Ok(held),
+            Err(Unlocked::Busy(e)) => return Err(e),
+            Err(Unlocked::Unavailable(why)) => Err(why),
+        };
         let mut config: T = self.load()?;
         let before = encode(&config)?;
         let result = f(&mut config)?;
         let after = encode(&config)?;
         if after != before {
+            if let Err(why) = &held {
+                return Err(CliError::Other(format!(
+                    "{why}; the config was not changed, because writing it unlocked could undo \
+                     another command's change"
+                )));
+            }
             self.write(&after)?;
         }
+        drop(held);
         Ok(result)
     }
 
-    /// The lock file [`ConfigStore::update`] takes: `<file>.lock` beside the
-    /// file the config path resolves to through any symlinks, so a config
-    /// linked from a dotfiles checkout is locked where it really lives, and
-    /// every path to it shares one lock.
+    /// The lock file [`ConfigStore::update`] takes. It lives in the app's
+    /// own config directory, `~/.config/<app>/` (from `HOME`, then
+    /// `USERPROFILE`, as `pk_cli_auth::refresh_lock` does, so a launchd job
+    /// and a shell agree), or [`ConfigStore::with_lock_dir`]'s. Its name is
+    /// keyed to the file the config path resolves to through its symlinks:
+    /// `<file>.lock` when that file is in the same directory (the usual
+    /// `config.json.lock`), else `<file>.<hash>.lock`, the hash of the
+    /// resolved absolute path. So a config linked into a dotfiles checkout
+    /// gets no lock file in the checkout, and every path to one file shares
+    /// one lock. The file holds nothing and is never removed.
     pub fn lock_path(&self) -> Result<PathBuf, CliError> {
-        let target = self.target()?;
-        let mut name = target
+        let dir = absolute(&self.lock_dir()?)?;
+        let target = absolute(&self.target()?)?;
+        let name = target
             .file_name()
-            .map(OsString::from)
-            .ok_or_else(|| CliError::Other(format!("`{}` names no file", target.display())))?;
-        name.push(".lock");
-        Ok(target.with_file_name(name))
+            .ok_or_else(|| CliError::Other(format!("`{}` names no file", target.display())))?
+            .to_string_lossy()
+            .into_owned();
+        if target.parent() == Some(dir.as_path()) {
+            Ok(dir.join(format!("{name}.lock")))
+        } else {
+            let key = fnv1a(target.as_os_str().as_encoded_bytes());
+            Ok(dir.join(format!("{name}.{key:016x}.lock")))
+        }
     }
 
-    fn lock(&self) -> Result<Held, CliError> {
-        let path = self.lock_path()?;
-        let file = open_lock(&path).map_err(|e| {
-            CliError::Other(format!("opening the config lock {}: {e}", path.display()))
-        })?;
-        let started = Instant::now();
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Held(file)),
-                Err(TryLockError::Error(e)) => {
-                    return Err(CliError::Other(format!(
-                        "locking the config lock {}: {e}",
-                        path.display()
-                    )))
-                }
-                Err(TryLockError::WouldBlock) => {
-                    let waited = started.elapsed();
-                    if waited >= self.lock_wait {
-                        return Err(CliError::Other(format!(
-                            "another process has held the config lock {} for over {:?}; \
-                             nothing was changed",
-                            path.display(),
-                            self.lock_wait
-                        ))
-                        .with_remedy(
-                            "try again; if it persists, find the stuck process that has the \
-                             file open (`lsof <file>`)",
-                        ));
-                    }
-                    std::thread::sleep(LOCK_POLL.min(self.lock_wait - waited));
-                }
-            }
+    fn lock_dir(&self) -> Result<PathBuf, CliError> {
+        if let Some(dir) = &self.lock_dir {
+            return Ok(dir.clone());
         }
+        let home = ["HOME", "USERPROFILE"]
+            .iter()
+            .find_map(|name| std::env::var_os(name).filter(|v| !v.is_empty()))
+            .ok_or_else(|| {
+                CliError::Other(
+                    "cannot locate the home directory for the config lock (HOME and \
+                     USERPROFILE are unset)"
+                        .into(),
+                )
+            })?;
+        Ok(PathBuf::from(home).join(".config").join(&self.app))
+    }
+
+    fn lock(&self) -> Result<lock_file::Held, Unlocked> {
+        let path = self
+            .lock_path()
+            .map_err(|e| Unlocked::Unavailable(e.to_string()))?;
+        if let Some(dir) = path.parent() {
+            private_file::create_dir_all(dir).map_err(|e| {
+                Unlocked::Unavailable(format!(
+                    "creating {} for the config lock: {e}",
+                    dir.display()
+                ))
+            })?;
+        }
+        lock_file::acquire(&path, self.lock_wait, LOCK_POLL, || {}).map_err(|refused| match refused
+        {
+            lock_file::Refused::Held => Unlocked::Busy(
+                CliError::Upstream(format!(
+                    "another process has held the config lock {} for over {:?}; nothing \
+                         was changed",
+                    path.display(),
+                    self.lock_wait
+                ))
+                .with_remedy(format!(
+                    "try again; if it persists, find the process holding it with `lsof {}`",
+                    path.display()
+                )),
+            ),
+            lock_file::Refused::Broken { step, error } => Unlocked::Unavailable(format!(
+                "{step} the config lock {}: {error}",
+                path.display()
+            )),
+        })
     }
 
     /// The file a write reaches: [`ConfigStore::path`] through its symlinks.
@@ -229,45 +286,25 @@ fn encode<T: Serialize>(config: &T) -> Result<String, CliError> {
         .map_err(|e| CliError::Other(format!("serializing config: {e}")))
 }
 
-/// Open (creating it, owner-only, with its directory) the lock file. It is
-/// never removed: deleting a lock file another process has open, or is about
-/// to lock, would let two holders lock two different files.
-fn open_lock(path: &Path) -> std::io::Result<File> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        private_file::create_dir_all(dir)?;
-    }
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(path)?;
-    // One an earlier run left wider (a umask, a copy) is tightened; it holds
-    // nothing, so a failure here is not worth refusing the update over.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = file.metadata() {
-            if meta.permissions().mode() & 0o077 != 0 {
-                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-            }
-        }
-    }
-    Ok(file)
+/// Why [`ConfigStore::update`] runs without the lock.
+enum Unlocked {
+    /// Another writer kept it past the wait: the update fails, retryable.
+    Busy(CliError),
+    /// The lock file cannot be made: the update may still read.
+    Unavailable(String),
 }
 
-/// The open lock file, locked until dropped.
-struct Held(File);
+fn absolute(path: &Path) -> Result<PathBuf, CliError> {
+    std::path::absolute(path)
+        .map_err(|e| CliError::Other(format!("resolving {}: {e}", path.display())))
+}
 
-impl Drop for Held {
-    /// Unlocks rather than relying on the close: a process another thread is
-    /// spawning holds a copy of the descriptor until it execs, and the lock
-    /// would last as long as that copy.
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
+/// FNV-1a, 64 bits: a lock file's name must be the same in every process
+/// and every release, which `std`'s hashers do not promise.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// Where configs live, from the environment `var` reads. An empty variable counts as unset.
@@ -286,6 +323,7 @@ mod tests {
     use serde::Deserialize;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
     struct Demo {
@@ -444,24 +482,40 @@ mod tests {
 
     type Counters = std::collections::BTreeMap<String, u32>;
 
+    /// A store for `dir/config.json` whose lock lives in `dir`, as the app's
+    /// own directory: no test touches the real `~/.config`.
+    fn store_in(dir: &Path) -> ConfigStore {
+        ConfigStore::new("test")
+            .with_override(Some(dir.join("config.json")))
+            .with_lock_dir(dir)
+    }
+
     /// Take the lock the way another process would: its own open file.
-    fn hold_lock(store: &ConfigStore) -> File {
-        let file = open_lock(&store.lock_path().unwrap()).unwrap();
+    fn hold_lock(store: &ConfigStore) -> fs::File {
+        let path = store.lock_path().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = lock_file::open(&path).unwrap();
         file.lock().unwrap();
         file
+    }
+
+    fn insert(key: &str) -> impl FnOnce(&mut Counters) -> Result<(), CliError> + '_ {
+        move |c: &mut Counters| {
+            c.insert(key.into(), 1);
+            Ok(())
+        }
     }
 
     #[test]
     fn concurrent_updates_all_land() {
         let dir = fresh_dir("concurrent");
-        let path = dir.join("config.json");
         const WRITERS: usize = 8;
         let barrier = std::sync::Barrier::new(WRITERS);
         std::thread::scope(|scope| {
             for i in 0..WRITERS {
-                let (path, barrier) = (&path, &barrier);
+                let (dir, barrier) = (&dir, &barrier);
                 scope.spawn(move || {
-                    let store = ConfigStore::new("test").with_override(Some(path.clone()));
+                    let store = store_in(dir);
                     barrier.wait();
                     store
                         .update(|c: &mut Counters| {
@@ -476,8 +530,7 @@ mod tests {
                 });
             }
         });
-        let store = ConfigStore::new("test").with_override(Some(path));
-        let got: Counters = store.load().unwrap();
+        let got: Counters = store_in(&dir).load().unwrap();
         assert_eq!(got.len(), WRITERS, "{got:?}");
         let _ = fs::remove_dir_all(dir);
     }
@@ -485,8 +538,7 @@ mod tests {
     #[test]
     fn update_returns_the_closure_result_and_an_error_writes_nothing() {
         let dir = fresh_dir("err");
-        let path = dir.join("config.json");
-        let store = ConfigStore::new("test").with_override(Some(path.clone()));
+        let store = store_in(&dir);
         let n = store
             .update(|c: &mut Counters| {
                 c.insert("a".into(), 1);
@@ -503,9 +555,9 @@ mod tests {
         assert_eq!(err, CliError::Usage("refused".into()));
         let got: Counters = store.load().unwrap();
         assert_eq!(got.keys().collect::<Vec<_>>(), ["a"]);
-        // The lock was released with the error: the next update gets it at once.
+        // The lock was released with the error: the next update gets it.
         store
-            .with_lock_wait(Duration::ZERO)
+            .with_lock_wait(Duration::from_secs(2))
             .update(|_: &mut Counters| Ok(()))
             .unwrap();
         let _ = fs::remove_dir_all(dir);
@@ -514,20 +566,15 @@ mod tests {
     #[test]
     fn an_update_that_changes_nothing_writes_nothing() {
         let dir = fresh_dir("unchanged");
-        let path = dir.join("config.json");
-        let store = ConfigStore::new("test").with_override(Some(path.clone()));
-        store.update(|_: &mut Counters| Ok(())).unwrap();
-        assert!(!path.exists());
+        store_in(&dir).update(|_: &mut Counters| Ok(())).unwrap();
+        assert!(!dir.join("config.json").exists());
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn a_held_lock_times_out_naming_the_lock_file_and_changes_nothing() {
+    fn a_held_lock_times_out_retryably_naming_the_lock_file() {
         let dir = fresh_dir("timeout");
-        let path = dir.join("config.json");
-        let store = ConfigStore::new("test")
-            .with_override(Some(path.clone()))
-            .with_lock_wait(Duration::from_millis(100));
+        let store = store_in(&dir).with_lock_wait(Duration::from_millis(100));
         store.save(&demo()).unwrap();
         let _other = hold_lock(&store);
         let started = Instant::now();
@@ -543,13 +590,14 @@ mod tests {
         assert!(!ran);
         assert!(waited >= Duration::from_millis(100), "{waited:?}");
         assert!(waited < Duration::from_secs(5), "{waited:?}");
-        assert_eq!(err.exit_code(), 1);
+        // Exit 5, as RefreshLock's: contention is transient, retry.
+        assert_eq!(err.exit_code(), 5);
         let lock = store.lock_path().unwrap();
         assert_eq!(lock, dir.join("config.json.lock"));
-        assert!(
-            err.to_string().contains(&lock.display().to_string()),
-            "{err}"
-        );
+        let lock = lock.display().to_string();
+        assert!(err.to_string().contains(&lock), "{err}");
+        let remedy = err.remedy().unwrap();
+        assert!(remedy.contains(&format!("`lsof {lock}`")), "{remedy}");
         assert_eq!(store.load::<Demo>().unwrap(), demo());
         let _ = fs::remove_dir_all(dir);
     }
@@ -560,28 +608,68 @@ mod tests {
         assert_eq!(ConfigStore::new("x").lock_wait, LOCK_WAIT);
     }
 
+    /// With no `with_lock_dir`, the lock is in `~/.config/<app>/`.
+    #[test]
+    fn the_lock_lives_in_the_apps_own_config_directory() {
+        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+            return;
+        };
+        let app = PathBuf::from(home).join(".config").join("demo-app");
+        let store = ConfigStore::new("demo-app").with_override(Some(app.join("config.json")));
+        assert_eq!(store.lock_path().unwrap(), app.join("config.json.lock"));
+        // Another config file is keyed by its path, in the same directory.
+        let other = ConfigStore::new("demo-app").with_override(Some("/elsewhere/config.json"));
+        let lock = other.lock_path().unwrap();
+        assert_eq!(lock.parent(), Some(app.as_path()));
+        let name = lock.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("config.json.") && name.ends_with(".lock"),
+            "{name}"
+        );
+        assert_ne!(name, "config.json.lock");
+    }
+
+    /// No lock file can be made: an update that changes nothing still
+    /// succeeds (read-only), and one that changes something writes nothing.
+    #[test]
+    fn without_a_lock_a_no_op_succeeds_and_a_change_is_refused() {
+        let dir = fresh_dir("nolock");
+        fs::create_dir_all(&dir).unwrap();
+        // A file where the lock's directory should be.
+        fs::write(dir.join("not-a-dir"), "").unwrap();
+        let store = ConfigStore::new("test")
+            .with_override(Some(dir.join("config.json")))
+            .with_lock_dir(dir.join("not-a-dir"));
+        store.save(&demo()).unwrap();
+        let read = store.update(|d: &mut Demo| Ok(d.username.clone())).unwrap();
+        assert_eq!(read, demo().username);
+        let err = store
+            .update(|d: &mut Demo| {
+                d.account = Some("acct".into());
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("config lock"), "{err}");
+        assert_eq!(store.load::<Demo>().unwrap(), demo());
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// A holder that goes away without unlocking (its file closed, as when
     /// its process dies) blocks nobody.
     #[test]
     fn a_dropped_holder_does_not_block() {
         let dir = fresh_dir("dropped");
-        let path = dir.join("config.json");
-        let store = ConfigStore::new("test")
-            .with_override(Some(path.clone()))
-            .with_lock_wait(Duration::ZERO);
+        let store = store_in(&dir).with_lock_wait(Duration::ZERO);
         let held = hold_lock(&store);
         assert!(store.update(|_: &mut Counters| Ok(())).is_err());
         drop(held);
         // Not `Duration::ZERO`: another test spawning a process at this
         // moment holds a copy of every descriptor until it execs, the lock
         // with them, for a moment.
-        ConfigStore::new("test")
-            .with_override(Some(path))
+        store_in(&dir)
             .with_lock_wait(Duration::from_secs(2))
-            .update(|c: &mut Counters| {
-                c.insert("after".into(), 1);
-                Ok(())
-            })
+            .update(insert("after"))
             .unwrap();
         let _ = fs::remove_dir_all(dir);
     }
@@ -589,14 +677,18 @@ mod tests {
     const HOLDER_DIR: &str = "PK_CLI_CONFIG_TEST_HOLDER";
 
     /// Does nothing unless run by `a_killed_holder_process_does_not_block`.
+    /// Its stderr is the parent's, so a failure here shows in that test's
+    /// output.
     #[test]
     fn holder_process() {
         if let Some(dir) = std::env::var_os(HOLDER_DIR) {
             let dir = PathBuf::from(dir);
-            let store = ConfigStore::new("test").with_override(Some(dir.join("config.json")));
-            store
+            store_in(&dir)
                 .update(|_: &mut Counters| {
-                    fs::write(dir.join("held"), "").unwrap();
+                    if let Err(e) = fs::write(dir.join("held"), "") {
+                        eprintln!("holder_process: writing the marker: {e}");
+                        std::process::exit(1);
+                    }
                     std::thread::sleep(Duration::from_secs(120));
                     Ok(())
                 })
@@ -604,40 +696,48 @@ mod tests {
         }
     }
 
+    /// Kills and reaps the child on every way out of the test, a failed
+    /// assertion included, so it never sleeps on holding the lock.
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn a_killed_holder_process_does_not_block() {
         let dir = fresh_dir("killed");
         fs::create_dir_all(&dir).unwrap();
-        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::holder_process", "--test-threads=1"])
-            .env(HOLDER_DIR, &dir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut holder = KillOnDrop(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::holder_process", "--test-threads=1"])
+                .env(HOLDER_DIR, &dir)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let deadline = Instant::now() + Duration::from_secs(30);
         while !dir.join("held").exists() {
+            if let Some(status) = holder.0.try_wait().unwrap() {
+                panic!("the holder exited ({status}) before taking the lock");
+            }
             assert!(Instant::now() < deadline, "the holder never took the lock");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let store = ConfigStore::new("test").with_override(Some(dir.join("config.json")));
-        assert!(store.update_waiting(Duration::from_millis(50)).is_err());
-        holder.kill().unwrap();
-        holder.wait().unwrap();
-        store.update_waiting(Duration::from_secs(10)).unwrap();
+        let contend = |wait| {
+            store_in(&dir)
+                .with_lock_wait(wait)
+                .update(insert("contender"))
+        };
+        assert!(contend(Duration::from_millis(50)).is_err());
+        holder.0.kill().unwrap();
+        holder.0.wait().unwrap();
+        contend(Duration::from_secs(10)).unwrap();
+        drop(holder);
         let _ = fs::remove_dir_all(dir);
-    }
-
-    impl ConfigStore {
-        fn update_waiting(&self, wait: Duration) -> Result<(), CliError> {
-            let store = ConfigStore::new("test")
-                .with_override(self.override_path.clone())
-                .with_lock_wait(wait);
-            store.update(|c: &mut Counters| {
-                c.insert("contender".into(), 1);
-                Ok(())
-            })
-        }
     }
 
     #[cfg(unix)]
@@ -646,68 +746,61 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = fresh_dir("lockmode");
         fs::create_dir_all(&dir).unwrap();
-        let store = ConfigStore::new("test").with_override(Some(dir.join("config.json")));
+        let store = store_in(&dir);
         let lock = store.lock_path().unwrap();
         fs::write(&lock, "").unwrap();
         fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
-        store
-            .update(|c: &mut Counters| {
-                c.insert("a".into(), 1);
-                Ok(())
-            })
-            .unwrap();
+        store.update(insert("a")).unwrap();
         assert_eq!(mode(&lock), 0o600);
         let fresh = fresh_dir("lockmode-new");
-        let store = ConfigStore::new("test").with_override(Some(fresh.join("app/config.json")));
-        store
-            .update(|c: &mut Counters| {
-                c.insert("a".into(), 1);
-                Ok(())
-            })
-            .unwrap();
+        let store = store_in(&fresh.join("app"));
+        store.update(insert("a")).unwrap();
         assert_eq!(mode(&fresh.join("app/config.json.lock")), 0o600);
         assert_eq!(mode(&fresh.join("app")), 0o700);
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(fresh);
     }
 
-    /// The lock sits beside the real file, so the link and the real path
-    /// share it, and the update writes through the link.
+    /// A config linked into a dotfiles checkout is locked in the app's own
+    /// directory, keyed to the real file: nothing lands in the checkout, the
+    /// link and the real path share one lock, and the update writes through
+    /// the link.
     #[cfg(unix)]
     #[test]
-    fn a_symlinked_config_is_locked_beside_its_target() {
+    fn a_symlinked_config_is_locked_in_the_app_directory_keyed_to_its_target() {
         let dir = fresh_dir("linklock");
-        fs::create_dir_all(dir.join("dotfiles")).unwrap();
-        fs::create_dir_all(dir.join("app")).unwrap();
-        let target = dir.join("dotfiles").join("config.json");
-        let link = dir.join("app").join("config.json");
+        let (dotfiles, app) = (dir.join("dotfiles"), dir.join("app"));
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::create_dir_all(&app).unwrap();
+        let target = dotfiles.join("config.json");
+        let link = app.join("config.json");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let via_link = ConfigStore::new("test").with_override(Some(link.clone()));
-        let direct = ConfigStore::new("test").with_override(Some(target.clone()));
-        assert_eq!(
-            via_link.lock_path().unwrap(),
-            dir.join("dotfiles").join("config.json.lock")
-        );
-        assert_eq!(via_link.lock_path().unwrap(), direct.lock_path().unwrap());
+        let store = |path: &Path| {
+            ConfigStore::new("test")
+                .with_override(Some(path.to_path_buf()))
+                .with_lock_dir(&app)
+        };
+        let (via_link, direct) = (store(&link), store(&target));
+        let lock = via_link.lock_path().unwrap();
+        assert_eq!(lock.parent(), Some(app.as_path()));
+        assert_ne!(lock, app.join("config.json.lock"));
+        assert_eq!(lock, direct.lock_path().unwrap());
 
         let held = hold_lock(&direct);
-        let impatient = ConfigStore::new("test")
-            .with_override(Some(link.clone()))
-            .with_lock_wait(Duration::from_millis(50));
+        let impatient = store(&link).with_lock_wait(Duration::from_millis(50));
         assert!(impatient.update(|_: &mut Counters| Ok(())).is_err());
         drop(held);
 
-        via_link
-            .update(|c: &mut Counters| {
-                c.insert("a".into(), 1);
-                Ok(())
-            })
-            .unwrap();
+        via_link.update(insert("a")).unwrap();
         assert!(fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
             .is_symlink());
-        assert!(!dir.join("app").join("config.json.lock").exists());
+        let in_checkout: Vec<_> = fs::read_dir(&dotfiles)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(in_checkout, ["config.json"]);
         let got: Counters = direct.load().unwrap();
         assert_eq!(got.get("a"), Some(&1));
         let _ = fs::remove_dir_all(dir);
