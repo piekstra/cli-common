@@ -1045,3 +1045,25 @@ fn a_vault_that_cannot_be_read_keeps_its_key() {
         "the key is still there"
     );
 }
+
+#[test]
+fn a_taken_entry_is_deleted_before_the_key_is_read() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    tmp.vault_with(&keys)
+        .put("home/token", &secret("one"))
+        .unwrap();
+    let vault = tmp.vault_with(&keys);
+    let reads = keys.reads();
+    let taken = vault.take("home/token").unwrap().unwrap();
+    assert!(!vault.contains("home/token").unwrap());
+    assert_eq!(keys.reads(), reads, "the delete read no key");
+    assert_eq!(vault.open_taken(&taken).unwrap().expose(), "one");
+    assert!(vault.take("home/token").unwrap().is_none());
+
+    vault.put("home/token", &secret("two")).unwrap();
+    keys.cut_off();
+    assert_eq!(vault.take("home/token").err().unwrap().exit_code(), 5);
+    keys.reconnect();
+    assert_eq!(vault.get("home/token").unwrap().unwrap().expose(), "two");
+}

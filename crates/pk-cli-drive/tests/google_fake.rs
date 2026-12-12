@@ -4033,3 +4033,141 @@ fn a_sign_in_or_import_finishing_after_a_rename_stores_nothing() {
         }
     }
 }
+
+/// Run `command` as `home` while a renewal in another process holds the lock
+/// past the first wait. Once the sign-in is gone from the vault, with the
+/// lock still held, `meanwhile` runs, then the lock is released.
+fn past_the_first_wait(
+    h: &Harness,
+    command: &DriveCommand,
+    meanwhile: impl FnOnce() + Send + 'static,
+) -> Result<(), CliError> {
+    let lock = RefreshLock::at(h.tmp.path().join("refresh.lock"));
+    let vault = h.vault();
+    let (held, is_held) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        lock.hold(|| {
+            held.send(()).unwrap();
+            let token = token_entry(&name("home"));
+            let started = std::time::Instant::now();
+            while vault.contains(&token).unwrap() {
+                // Well short of the full wait for the lock.
+                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            meanwhile();
+            Ok(())
+        })
+        .unwrap();
+    });
+    is_held.recv().unwrap();
+    let result = run(h, command.clone(), "home");
+    holder
+        .join()
+        .expect("the sign-in was deleted while the lock was held");
+    result
+}
+
+#[test]
+fn a_held_lock_does_not_keep_the_sign_in_on_the_machine() {
+    std::thread::scope(|all| {
+        for command in removals() {
+            all.spawn(move || {
+                let h = Harness::new();
+                h.sign_in("home");
+                let token = h.vault().get(&token_entry(&name("home"))).unwrap().unwrap();
+                let vault = h.vault();
+                past_the_first_wait(&h, &command, move || {
+                    // The renewal in flight stores the sign-in again.
+                    vault.put(&token_entry(&name("home")), &token).unwrap();
+                })
+                .unwrap();
+                assert!(!h.vault().contains(&token_entry(&name("home"))).unwrap());
+                let revokes = matches!(
+                    command,
+                    DriveCommand::Logout(LogoutArgs { revoke: true, .. })
+                );
+                assert_eq!(h.fake.revoked().len(), usize::from(revokes), "{command:?}");
+            });
+        }
+    });
+}
+
+/// The checks hold for the delete after the wait as well: a rename that
+/// recorded its mark, or finished, while the logout waited.
+#[test]
+fn a_rename_during_the_second_wait_is_reported() {
+    for finished in [true, false] {
+        let h = Harness::new();
+        h.sign_in("home");
+        let profiles = h.profiles();
+        let err = past_the_first_wait(&h, &logout(false, true), move || {
+            profiles
+                .update(|all| {
+                    let mut record: serde_json::Value = all.settings(&name("home"))?;
+                    if finished {
+                        all.remove(&name("home"));
+                    } else {
+                        record["renaming_from"] = "home".into();
+                    }
+                    all.add(name("owner1"));
+                    all.set_settings(&name("owner1"), &record)
+                })
+                .unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(err.exit_code(), if finished { 1 } else { 2 }, "{err}");
+        assert!(h.profiles().get(&name("owner1")).unwrap().is_some());
+    }
+}
+
+/// The revocation comes after the delete, and its failure says so.
+#[test]
+fn a_revocation_that_fails_leaves_no_sign_in_here() {
+    for forget in [false, true] {
+        let h = Harness::new();
+        h.sign_in("home");
+        h.fake
+            .fail_next("POST /revoke", 503, "backendError", 10, When::Before);
+        let err = run(&h, logout(true, forget), "home").unwrap_err();
+        assert_eq!(err.exit_code(), 5, "{err}");
+        assert!(err.message().contains("not revoked"), "{err}");
+        assert!(err.remedy().unwrap().contains("myaccount.google.com"));
+        assert!(!h.vault().contains(&token_entry(&name("home"))).unwrap());
+        assert_eq!(h.profiles().get(&name("home")).unwrap().is_none(), forget);
+        assert_eq!(h.has_key(), !forget);
+    }
+    // Nor does a lost key keep it.
+    let h = Harness::new();
+    h.sign_in("home");
+    h.keys.forget();
+    let err = run(&h, logout(true, true), "home").unwrap_err();
+    assert!(err.message().contains("not revoked"), "{err}");
+    assert_eq!(h.profiles().get(&name("home")).unwrap(), None);
+    assert!(h.fake.revoked().is_empty());
+}
+
+/// Refused before the confirmation, which nobody can answer here (exit 6).
+#[test]
+fn a_removal_names_an_unfinished_rename_before_it_asks() {
+    let h = Harness::new();
+    stopped_rename(&h, 2, 0);
+    let remove = |profile: &str| {
+        run(
+            &h,
+            DriveCommand::Profiles(ProfilesCommand::Remove {
+                name: None,
+                force: false,
+            }),
+            profile,
+        )
+        .unwrap_err()
+    };
+    for profile in ["home", "owner1"] {
+        let err = remove(profile);
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.remedy().unwrap().contains("rename home owner1"));
+    }
+    rename(&h, "home", "owner1").unwrap();
+    assert_eq!(remove("owner1").exit_code(), 6);
+}

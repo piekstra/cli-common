@@ -6,6 +6,7 @@
 //! means something else (medrec's records folders) mounts [`DriveCommand`]
 //! and passes the Drive profile it resolved to [`DriveCli::run`].
 
+use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,10 +15,11 @@ use std::time::Duration;
 use clap::{Args, Subcommand, ValueEnum};
 use pk_cli_auth::oauth::{self, AuthorizationCodeFlow, OAuthClient, TokenSet};
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_auth::vault::Vault;
+use pk_cli_auth::vault::{TakenEntry, Vault};
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
 use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_core::{block_on, confirm, output, CliError, Reason};
+use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
 use super::account::{now, Account, FixedToken};
@@ -295,6 +297,10 @@ pub struct DriveCli {
     /// A logout found the refresh lock held, and is about to wait for it.
     on_wait: Box<dyn Fn()>,
 }
+
+/// How long a logout waits for the refresh lock before it deletes without
+/// it: long enough for a rename, or a renewal the provider answers.
+const LOGOUT_WAIT: Duration = Duration::from_secs(3);
 
 impl DriveCli {
     /// The standard context for `bin`: its vault (the keychain service
@@ -1148,53 +1154,119 @@ impl DriveCli {
         Ok(())
     }
 
-    /// Revoke `name`'s grant at Google when asked, delete its tokens, and
-    /// with `forget` its client, its record and the vault's key once nothing
-    /// needs that. Whether it was signed in, and whether the grant was
+    /// Delete `name`'s tokens, with `forget` its client, its record and the
+    /// vault's key once nothing needs that, and revoke the grant at Google
+    /// when asked. Whether it was signed in, and whether the grant was
     /// revoked.
     ///
-    /// All of it under the refresh lock, after checking there that the
-    /// profile is still here and not being renamed. The lock is not a
-    /// condition for removing a credential, though: when it cannot be had
-    /// (held past the wait, or unusable), [`RefreshLock::forget`] deletes
-    /// without it, after the same check.
+    /// The tokens are gone from this machine before the revocation starts:
+    /// reading the key for it can wait on a dialog, and the request on the
+    /// network. One that fails is an error naming where to end the grant by
+    /// hand.
     fn sign_out(
         &self,
         name: &ProfileName,
         revoke: bool,
         forget: bool,
     ) -> Result<(bool, bool), CliError> {
+        if !revoke {
+            return Ok((self.delete_profile(name, forget, forget, None)?, false));
+        }
+        let taken = RefCell::new(None);
+        // The record and the key stay until the token is opened.
+        let mut done = self.delete_profile(name, forget, false, Some(&taken));
+        let refresh = taken.take().map(|taken| self.refresh_token_of(&taken));
+        if let (Ok(_), true) = (&done, forget) {
+            if let Err(e) = self.delete_profile(name, true, true, None) {
+                done = Err(e);
+            }
+        }
+        // Whatever went wrong since, a token that was deleted here is revoked.
+        let revoked = match refresh {
+            None | Some(Ok(None)) => Ok(false),
+            Some(Err(e)) => Err(e),
+            Some(Ok(Some(token))) => revoke_at(&self.endpoints.revoke, token.expose()),
+        };
+        match (done, revoked) {
+            (Ok(signed_out), Ok(revoked)) => Ok((signed_out, revoked)),
+            (Ok(_), Err(e)) => Err(self.not_revoked(name, e)),
+            (Err(e), Ok(_)) => Err(e),
+            (Err(e), Err(not)) => {
+                eprintln!("warning: {}", self.not_revoked(name, not));
+                Err(e)
+            }
+        }
+    }
+
+    fn refresh_token_of(&self, taken: &TakenEntry) -> Result<Option<Secret>, CliError> {
+        let set = self.vault.open_taken(taken)?;
+        let set: TokenSet = serde_json::from_str(set.expose())
+            .map_err(|_| CliError::Other("the stored sign-in does not parse".into()))?;
+        Ok(set.refresh_token())
+    }
+
+    /// `e`, which kept the grant of a profile already signed out here from
+    /// being revoked, with its exit code.
+    fn not_revoked(&self, name: &ProfileName, e: CliError) -> CliError {
+        let why = format!(
+            "Drive profile `{name}` is signed out on this machine, but its grant at Google was \
+             not revoked: {}",
+            e.message()
+        );
+        let error = match e.exit_code() {
+            3 => CliError::Auth(why),
+            5 => CliError::Upstream(why),
+            _ => CliError::Other(why),
+        };
+        match e.reason() {
+            Some(reason) => error.because(reason),
+            None => error,
+        }
+        .with_remedy("remove this app's access at https://myaccount.google.com/permissions")
+    }
+
+    /// Delete `name`'s token, with `client` its client, and with `record` its
+    /// record and the vault's key once nothing needs that. Whether it was
+    /// signed in. A token deleted goes to `taken`, when given.
+    ///
+    /// The lock must not be what keeps a credential on the machine, so it is
+    /// waited for only [`LOGOUT_WAIT`], enough for a rename or a renewal that
+    /// is going well: then all of it happens under the lock. After that, or
+    /// with an unusable lock, [`RefreshLock::forget`] deletes the entries at
+    /// once and again when the lock frees. Each time the profile must still be
+    /// here with no rename unfinished.
+    fn delete_profile(
+        &self,
+        name: &ProfileName,
+        client: bool,
+        record: bool,
+        taken: Option<&RefCell<Option<TakenEntry>>>,
+    ) -> Result<bool, CliError> {
         let lock = RefreshLock::at(self.lock_path.clone());
-        let ran = std::cell::Cell::new(false);
+        let ran = Cell::new(false);
         let all = || {
             ran.set(true);
-            let revoked = self.revoke_grant(name, revoke)?;
-            let signed_out = self.delete_entries(name, forget)?;
-            if forget {
+            let signed_in = self.delete_entries(name, client, taken)?;
+            if record {
                 self.drop_record(name)?;
             }
-            Ok((signed_out, revoked))
+            Ok(signed_in)
         };
         let done = match lock.try_hold(all) {
             Ok(None) => {
-                eprintln!(
-                    "waiting for another process to release {}; nothing is deleted yet",
-                    lock.path().display()
-                );
                 (self.on_wait)();
-                lock.hold(all).map(Some)
+                lock.clone().wait_at_most(LOGOUT_WAIT).hold(all).map(Some)
             }
             tried => tried,
         };
         if ran.get() {
             return done.map(|done| done.expect("it ran"));
         }
-        let revoked = self.revoke_grant(name, revoke)?;
-        let signed_out = lock.forget(|| self.delete_entries(name, forget))?;
-        if forget {
+        let signed_in = lock.forget(|| self.delete_entries(name, client, taken))?;
+        if record {
             self.drop_record(name)?;
         }
-        Ok((signed_out, revoked))
+        Ok(signed_in)
     }
 
     /// `name` is configured and no rename involves it.
@@ -1206,20 +1278,23 @@ impl DriveCli {
         }
     }
 
-    fn revoke_grant(&self, name: &ProfileName, wanted: bool) -> Result<bool, CliError> {
+    fn delete_entries(
+        &self,
+        name: &ProfileName,
+        client: bool,
+        taken: Option<&RefCell<Option<TakenEntry>>>,
+    ) -> Result<bool, CliError> {
         self.still_here(name)?;
-        if !wanted || !self.vault.contains(&token_entry(name))? {
-            return Ok(false);
-        }
-        match self.account(name).stored()?.refresh_token() {
-            Some(refresh) => revoke(&self.endpoints.revoke, refresh.expose()),
-            None => Ok(false),
-        }
-    }
-
-    fn delete_entries(&self, name: &ProfileName, client: bool) -> Result<bool, CliError> {
-        self.still_here(name)?;
-        let signed_in = self.vault.delete(&token_entry(name))?;
+        let signed_in = match taken {
+            None => self.vault.delete(&token_entry(name))?,
+            Some(taken) => match self.vault.take(&token_entry(name))? {
+                Some(entry) => {
+                    taken.replace(Some(entry));
+                    true
+                }
+                None => false,
+            },
+        };
         if client {
             self.vault.delete(&client_entry(name))?;
         }
@@ -1824,6 +1899,17 @@ impl DriveCli {
                 self.configured_names()?
             )));
         }
+        // Before anyone is asked. A lock that is held or unusable is passed
+        // over: it is no condition for removing a credential, and its holder
+        // may be a rename about to finish. The removal checks again.
+        let pending = Cell::new(None);
+        let _ = RefreshLock::at(self.lock_path.clone()).try_hold(|| {
+            pending.set(self.no_rename_of(&name).err());
+            Ok(())
+        });
+        if let Some(e) = pending.take() {
+            return Err(e);
+        }
         confirm::require_confirmable(
             force,
             interactive,
@@ -1846,7 +1932,7 @@ impl DriveCli {
 
 /// Revoke a token at Google: `true` when revoked, `false` when Google no
 /// longer knew it (already revoked or expired).
-fn revoke(endpoint: &str, token: &str) -> Result<bool, CliError> {
+fn revoke_at(endpoint: &str, token: &str) -> Result<bool, CliError> {
     pk_cli_core::transport::require_secure_url(endpoint)?;
     let http = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))

@@ -11,11 +11,15 @@ pk-cli-drive:
   again; until then both names read Drive with one token, every other command that changes either is
   refused with exit 2, and `profiles list --json` has `renaming_from` on the new name. Addresses,
   settings and scripts that name the old profile must be changed by hand.
-- `login` stores nothing when another command changed its profile while the browser was open. It
-  used to overwrite what the other command stored. `client import` checks the same.
-- `logout` and `profiles remove` wait for the token-refresh lock before they delete, and revoke
-  under it. They used to delete at once and again after the wait. When the lock cannot be had they
-  still delete without it.
+- `login` stores nothing when another command renamed or removed its profile, or changed its record
+  (account, scopes, client or sign-in time), while the browser was open. It used to overwrite what
+  the other command stored. `client import` checks the same. A plain `logout` does not count: a
+  `login` that finishes after it signs the profile in again.
+- `logout` and `profiles remove` wait up to three seconds for the token-refresh lock before they
+  delete without it, so a rename going on finishes first. They used to delete at once.
+- `logout --revoke` deletes the sign-in on this machine first and then revokes the grant. It used to
+  keep the sign-in when the revocation failed; now the error says the grant is still there and where
+  to remove it.
 - `logout --forget` and `profiles remove` delete the vault's key item once the vault holds no entry
   (`Vault::clear_if_empty`). It used to stay in the keychain. With any entry left, the key stays.
 - Every refusal over a profile lists the configured names: a missing, malformed or unknown
@@ -38,6 +42,8 @@ pk-cli-auth:
   `--profile` should use them, since the remedy's bare `auth key` is refused there. The default text
   is unchanged.
 - New `Vault::key_read_bound`.
+- New `Vault::take` and `Vault::open_taken`: delete an entry and open it afterwards, for a logout
+  that also revokes the credential.
 
 ## v0.51.0 — 2026-12-12
 

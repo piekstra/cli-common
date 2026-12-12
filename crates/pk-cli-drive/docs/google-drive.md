@@ -156,7 +156,7 @@ exist or none does.
 |---|---|---|
 | `login --profile <NAME>` | Opens the browser to Google's consent (PKCE, loopback redirect on 127.0.0.1), checks a refresh token came back and every scope asked for was granted, reads the account's email from Drive, then stores the client, the tokens and the profile together. `--no-browser` prints the address; `--wait <MINUTES>` (default 5) | `auth-login/v1` plus `profile`, `username`, `scopes` |
 | `status [--local]` | The stored sign-in, and one `about` call to Drive unless `--local` (which reads no keychain) | `auth-status/v1` plus `profile`, `scopes`, `client`, `signed_in_at` |
-| `logout [--revoke] [--forget]` | Removes the token set. `--revoke` also revokes the grant at Google, which ends every sign-in of that account through any client of the Cloud project (a web app's too), on every machine. `--forget` removes the profile and its client too, and the vault's key item once the vault holds no entry at all | `drive-logout/v1` |
+| `logout [--revoke] [--forget]` | Removes the token set. `--revoke` then also revokes the grant at Google, which ends every sign-in of that account through any client of the Cloud project (a web app's too), on every machine. `--forget` removes the profile and its client too, and the vault's key item once the vault holds no entry at all | `drive-logout/v1` |
 | `about` | The account's email and storage quota | `drive-about/v1` |
 | `client import --file <PATH> \| --stdin \| --from-profile <NAME> \| --from-cli <CLI> [--cli-profile <NAME>] [--overwrite]` | Stores a Desktop client's JSON (`--client-file`, `--client-stdin` as on `login` work too), or copies the client another profile of this CLI holds, without its sign-in (`from_profile` in the output), or the one another family CLI's profile holds (`from_cli`, and the profile it came from as `cli_profile`; `--cli-profile` is required, never inferred). Replacing a different client needs `--overwrite` and drops the profile's sign-in | `drive-client/v1` |
 | `folder create <NAME>` | Makes a folder at the top of My Drive for a store and prints its id and spec; one of that name already there (that this sign-in can see) is reused, two are an error. Under `drive.file` a store must be a folder the app's client made | `drive-folder/v1` |
@@ -179,12 +179,19 @@ on `<TO>`, and a warning). Until it is finished:
 - Both names read Drive. They use and renew one token, the one that is kept.
 
 Renewals, sign-ins, imports, logouts and renames take turns on the
-token-refresh lock. A `login` or `client import` stores nothing (exit 1) when
-another command changed its profile while it waited for a person, and a
-`logout` or `profiles remove` deletes nothing (exit 1) when its profile was
-renamed while it waited for the lock. When the lock stays held past the wait,
-or cannot be made, a logout deletes without it, since a lock must not keep a
-credential on the machine.
+token-refresh lock. A `login` or `client import` stores nothing (exit 1) when,
+while it waited for a person, another command renamed or removed its profile or
+changed its record (account, scopes, client or sign-in time). A plain `logout`
+does not count: a `login` that finishes after it signs the profile in again.
+
+A `logout` or `profiles remove` waits three seconds for the lock, so a rename
+going on finishes first, and then deletes without it, since a lock must not
+keep a credential on the machine. It deletes once more when the lock frees, in
+case a renewal stored the sign-in again, and is exit 5 when the lock stays
+held past that wait. It fails (exit 1) when its profile was renamed meanwhile:
+run it for the new name. `--revoke` calls Google after the sign-in is deleted
+here; when that fails, the error says the grant is still there and where to
+remove it.
 
 A store opened on a profile that is not configured is exit 2 listing the
 configured ones and naming `<cli> drive login --profile <NAME>`. A CLI that
