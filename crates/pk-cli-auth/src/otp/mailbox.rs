@@ -83,6 +83,13 @@ impl MailQuery {
 /// could not be read at all, and the caller stops looking.
 pub trait Mailbox {
     fn find_code(&self, query: &MailQuery, since_unix: u64) -> Result<Option<OtpCode>, CliError>;
+
+    /// Whether the mailbox can be read at all, checked before the code is
+    /// requested, so a mailbox that is not set up fails the login before
+    /// the provider sends anything. Reads nothing.
+    fn preflight(&self) -> Result<(), CliError> {
+        Ok(())
+    }
 }
 
 /// How [`GroMailbox`] runs a program. A seam so the parsing and the argv can
@@ -173,10 +180,12 @@ impl Runner for ProcessRunner {
 
 /// The family's Gmail reader, `gro`, as a [`Mailbox`].
 ///
-/// One look is `gro mail search --max 5 -- "<query> after:<t>"`; the code is
-/// read from the subject and snippet of the newest hit that carries one. Only
-/// when no hit's snippet does is the newest message itself read
-/// (`gro mail read -- <id>`), once.
+/// One look is `gro --profile <name> mail search --max 5 -- "<query> after:<t>"`;
+/// the code is read from the subject and snippet of the newest hit that
+/// carries one. Only when no hit's snippet does is the newest message itself
+/// read (`gro --profile <name> mail read -- <id>`), once. Needs gro 2.x. A
+/// mailbox with no profile fails its [`Mailbox::preflight`] with exit 2, so
+/// the login stops before a code is requested.
 pub struct GroMailbox {
     program: String,
     profile: Option<String>,
@@ -188,16 +197,13 @@ pub struct GroMailbox {
 /// cover a provider that sends a "new sign-in" notice alongside it.
 const MAX_HITS: u32 = 5;
 
-impl Default for GroMailbox {
-    fn default() -> Self {
-        GroMailbox::new()
-    }
-}
-
 impl GroMailbox {
     /// `gro` from `PATH`, a 30-second limit per call. Name the account with
     /// [`profile`](Self::profile): gro has no default profile, and a mailbox
     /// without one is refused before gro runs.
+    // No `Default`: a mailbox with no profile can never be read, so one is
+    // never built implicitly.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         GroMailbox {
             program: "gro".into(),
@@ -227,10 +233,10 @@ impl GroMailbox {
         Ok(self)
     }
 
-    /// A gro credential ref (`<service>/<profile>`, e.g.
-    /// `google-readonly/work`), read as its profile segment: the same as
-    /// [`profile`](Self::profile)`("work")`. gro no longer reads a ref from
-    /// the environment or a flag.
+    /// A gro credential ref (`google-readonly/<profile>`), read as its
+    /// profile segment: the same as [`profile`](Self::profile)`("work")` for
+    /// `google-readonly/work`. Only gro's own service is taken; any other is
+    /// refused rather than dropped.
     #[deprecated(since = "0.49.0", note = "use `profile(<name>)`")]
     pub fn credential_ref(self, credential_ref: impl Into<String>) -> Result<Self, CliError> {
         let r = credential_ref.into();
@@ -249,6 +255,11 @@ impl GroMailbox {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if !service_ok || !profile_name_ok(profile) {
             return Err(bad());
+        }
+        if service != "google-readonly" {
+            return Err(CliError::Usage(format!(
+                "`{r}` is not gro's: gro's credential refs are google-readonly/<profile>"
+            )));
         }
         self.profile(profile)
     }
@@ -291,6 +302,10 @@ fn profile_name_ok(name: &str) -> bool {
 }
 
 impl Mailbox for GroMailbox {
+    fn preflight(&self) -> Result<(), CliError> {
+        self.args(&[]).map(|_| ())
+    }
+
     fn find_code(&self, query: &MailQuery, since_unix: u64) -> Result<Option<OtpCode>, CliError> {
         let max = MAX_HITS.to_string();
         let q = query.after(since_unix);
@@ -618,6 +633,8 @@ mod tests {
     fn without_a_profile_gro_is_never_run() {
         let runner = Canned::new(vec![Ok(NONE)]);
         let mb = GroMailbox::new().with_runner(runner.clone());
+        assert_eq!(mb.preflight().unwrap_err().exit_code(), 2);
+        assert!(work().preflight().is_ok());
         let err = mb.find_code(&query(), 1).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("no default profile"), "{err}");
@@ -644,6 +661,7 @@ mod tests {
             "google-readonly/--ref",
             "google-readonly/a b",
             "a\nb/work",
+            "other-service/work",
         ] {
             assert!(GroMailbox::new().credential_ref(bad).is_err(), "{bad:?}");
         }

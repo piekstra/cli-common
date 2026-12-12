@@ -7,7 +7,13 @@
   is refused with exit 2 before gro runs, rather than reading gro's active account. Breaking for a CLI
   that used `GroMailbox::new()` alone: it now names the mailbox's profile.
 - `GroMailbox::credential_ref` is deprecated. It reads `<service>/<profile>` as `--profile <profile>`.
-  Nothing reaches gro through `GOOGLE_READONLY_CREDENTIAL_REF` any more.
+  Nothing reaches gro through `GOOGLE_READONLY_CREDENTIAL_REF` any more. It takes only gro's service
+  (`google-readonly/<profile>`): a ref for any other service is refused instead of having its service
+  dropped.
+- gro 2.x is required: 1.x spells the flag `--ref` and rejects `--profile`.
+- `otp::Mailbox` gains `preflight`, which `OtpLogin` runs before requesting a code. A `GroMailbox`
+  with no profile therefore fails the login before the provider sends anything. `GroMailbox` no
+  longer implements `Default`.
 
 ## v0.48.0 — 2026-12-11
 

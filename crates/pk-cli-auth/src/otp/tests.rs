@@ -191,6 +191,23 @@ fn the_mailbox_finishes_the_login_unattended() {
 }
 
 #[test]
+fn a_mailbox_that_is_not_set_up_fails_before_a_code_is_requested() {
+    let provider = FakeProvider::new("482917");
+    let slot = MemorySlot::new();
+    let mailbox = GroMailbox::new(); // no profile
+    let prompt = Script::none();
+    let err = OtpLogin::new(BIN, &provider, &slot)
+        .mailbox(&mailbox, query())
+        .prompt(&prompt)
+        .quiet(true)
+        .login(None)
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(provider.requests.get(), 0, "no code was requested");
+    assert_eq!(slot.peek(), None);
+}
+
+#[test]
 fn without_a_tty_or_mailbox_the_login_parks_and_exits_3_with_the_resume() {
     let provider = FakeProvider::new("482917");
     let slot = MemorySlot::new();

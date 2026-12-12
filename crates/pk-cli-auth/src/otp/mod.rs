@@ -287,6 +287,11 @@ impl<'a, T: OtpTransport> OtpLogin<'a, T> {
     pub fn start(&self) -> Result<T::Session, CliError> {
         // Taken before the request, so the mailbox search can never match a
         // code email sent before this one.
+        // A mailbox that cannot be read fails here, before the provider
+        // sends a code nobody will collect.
+        if let Some((mailbox, _)) = &self.mailbox {
+            mailbox.preflight()?;
+        }
         let requested_at = self.clock.now_unix();
         let sent = self.transport.request_code()?;
         let mut parked = ParkedLogin::new(sent.in_flight, requested_at);
