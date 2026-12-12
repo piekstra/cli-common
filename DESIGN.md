@@ -326,9 +326,6 @@ CliInfo::new(/* … */).with_build(pk_cli_core::build_info!())
   the machine: at once if another process holds it, and again when the lock frees.
   Past the wait, or with no home directory to find the lock in, it exits 5 saying
   to run it again.
-  A CLI whose profiles can be renamed under the lock first waits for it a few
-  seconds (`pk-cli-drive`: three), so that a rename going on finishes and the
-  logout does not delete one of its two copies; no longer, for the same reason.
   A revocation at the provider comes after the delete (`Vault::take`), since it
   can wait on the keychain and the network.
   The lock is an
@@ -966,7 +963,7 @@ the tokens are vault entries, never a plain-text config. The rules:
 | Rule | |
 |---|---|
 | A Drive profile is one Google account | its Desktop app OAuth client (imported from Google's JSON, by file or stdin, or copied from another profile or another family CLI's profile) and its token set are vault entries (`drive/<profile>/client`, `…/token`); the account's email verified at sign-in, the scopes granted and the client id are in `drive.json` beside the config. No default profile; a sign-in landing on another account is refused, naming `--account` to move the profile, and one that cannot see a folder the CLI requires (`DriveCli::require_folder`) is refused before anything is stored |
-| Mountable commands | `drive login --profile <NAME>` (PKCE, loopback redirect, the browser opened by the command), `status` (`auth-status/v1`), `logout [--revoke] [--forget]`, `about`, `client import`, `folder create\|list`, `profiles list\|rename\|remove`, run by `DriveCli::run` with the profile the CLI resolved |
+| Mountable commands | `drive login --profile <NAME>` (PKCE, loopback redirect, the browser opened by the command), `status` (`auth-status/v1`), `logout [--revoke] [--forget]`, `about`, `client import`, `folder create\|list`, `profiles list\|remove`, run by `DriveCli::run` with the profile the CLI resolved |
 | A store is a spec | `gdrive:<profile>/<folder-id>[/<path>]` (`root` for My Drive); the folder and the path are checked once, so a wrong id or a missing path is exit 4, never an empty store or a second folder (`mkdir`, or `Backend::ensure_dir`, makes the path) |
 | Paths, never guesses | paths resolve to ids through a map cached for the command; two items of one name are an error naming both (reason `duplicate_name`) |
 | Writes replace in place | `files.update` keeps the id; never a second file of one name; every upload checked against Drive's md5; above 5 MiB a resumable session |
@@ -1356,7 +1353,7 @@ CLI's local config and nowhere else.
 | `ProfileName` | 1 to 32 lowercase ASCII letters, digits, `-` or `_`, starting with a letter or a digit; anything else is exit 2 quoting it. Lowercase only, so two names never differ by case where a file system or a keychain folds it |
 | `Profiles` | a field of the CLI's config (`#[serde(default)] profiles: Profiles`), serialised as an object of name to the CLI's settings for that login (`{"adult1": {}, "adult2": {"org": "…"}}`), read and written typed with `settings::<T>` and `set_settings`; `add`, `remove`, `names` (sorted). A grant names a person's account at a provider, so `ConfigStore::save` writes the file `0600` by temporary file and rename, and creates a missing directory `0700`: no other local account reads it, and a crash leaves the old file or the new one |
 | `require(given, &profiles, bin)` | the profile a command runs as: the CLI's `--profile` flag and nothing else. There is no default, no environment fallback, and a lone profile is never picked: a missing, empty, malformed or unknown name is exit 2, listing the configured names, or, with none, naming `<bin> profiles add <NAME>` and, for a sign-in from before profiles, `<bin> profiles adopt <NAME>` as the remedy. Only commands that use a login call it; one that needs none never asks. `resolve(given, env_var, …)` is deprecated: it no longer reads `env_var`, and fails naming it when it is set without the flag |
-| `ProfileList` | `profiles list --json`: `{"schema": "profile-list/v1", "profiles": [{"name": "adult1"}, …]}`, sorted by name; fields are added within `/v1` only as optional ones. `pk-cli-drive`'s list adds `account`, `signed_in`, `scopes`, `client`, and `renaming_from` on the new name of a `profiles rename` that was not finished: that profile and the one named are one sign-in, and only the same rename may change either |
+| `ProfileList` | `profiles list --json`: `{"schema": "profile-list/v1", "profiles": [{"name": "adult1"}, …]}`, sorted by name; fields are added within `/v1` only as optional ones. `pk-cli-drive`'s list adds `account`, `signed_in`, `scopes` and `client` |
 
 What a CLI keeps for a login it keys by the name: vault entries
 `<profile>/…` (below), and a browser profile through

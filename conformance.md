@@ -158,7 +158,7 @@ release that enforces `--profile` is installed and every caller passes it.
 | CLI | Status |
 |---|---|
 | example-cli | reference implementation (cli-common v0.48.0): `ProfileArg`, `profiles` subcommand, `adopt` of the username-keyed item |
-| gdrv (drive-cli), through `pk-cli-drive` | profiles from the start; `<PREFIX>_DRIVE_PROFILE` and the lone-profile pick in `client import --from-cli` removed in cli-common v0.48.0; from v0.52.0 every refusal lists the configured names, there is `profiles rename`, and the key item goes with the vault's last entry |
+| gdrv (drive-cli), through `pk-cli-drive` | profiles from the start; `<PREFIX>_DRIVE_PROFILE` and the lone-profile pick in `client import --from-cli` removed in cli-common v0.48.0; from v0.52.0 every refusal lists the configured names and the key item goes with the vault's last entry |
 
 ## Browser sign-in (DESIGN.md §2.2)
 

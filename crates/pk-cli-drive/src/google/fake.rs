@@ -147,7 +147,6 @@ struct State {
     clock: i64,
     access: String,
     refresh: String,
-    rotate: bool,
     granted: Option<String>,
     email: String,
     limit: Option<u64>,
@@ -228,7 +227,6 @@ impl FakeDrive {
             clock: 1_767_225_600,
             access: "fake-access-0".into(),
             refresh: "fake-refresh-0".into(),
-            rotate: false,
             granted: None,
             email: ACCOUNT.into(),
             limit: Some(15 * 1024 * 1024 * 1024),
@@ -305,12 +303,6 @@ impl FakeDrive {
     /// Refuse the refresh token from now on (`invalid_grant`).
     pub fn revoke_refresh_token(&self) {
         self.state().refresh = "fake-refresh-revoked".into();
-    }
-
-    /// From now on each refresh grant answers with a new refresh token and
-    /// the one it spent is refused, as a provider that rotates them does.
-    pub fn rotate_refresh_tokens(&self) {
-        self.state().rotate = true;
     }
 
     /// Grant this scope string at sign-in instead of what was asked.
@@ -1652,13 +1644,11 @@ fn token(req: &Request, s: &mut State) -> Response {
             let n = s.next + 1;
             s.next = n;
             s.access = format!("fake-access-{n}");
-            let mut answer = json!({"access_token": s.access, "expires_in": 3599,
-                "scope": "https://www.googleapis.com/auth/drive.file", "token_type": "Bearer"});
-            if s.rotate {
-                s.refresh = format!("fake-refresh-{n}");
-                answer["refresh_token"] = json!(s.refresh);
-            }
-            Response::json(200, answer)
+            Response::json(
+                200,
+                json!({"access_token": s.access, "expires_in": 3599,
+                    "scope": "https://www.googleapis.com/auth/drive.file", "token_type": "Bearer"}),
+            )
         }
         _ => Response::json(400, json!({"error": "unsupported_grant_type"})),
     }

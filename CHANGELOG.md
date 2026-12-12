@@ -4,19 +4,10 @@
 
 pk-cli-drive:
 
-- **Breaking for an exhaustive match: `ProfilesCommand` has a `Rename` variant.**
-- New `profiles rename <FROM> <TO>`: the sign-in, the OAuth client and the record move to the new
-  name with no new sign-in. Refused when `TO` exists or the vault holds entries under it. One that
-  cannot read or copy an entry is undone. One that was killed partway is finished by running it
-  again; until then both names read Drive with one token, every other command that changes either is
-  refused with exit 2, and `profiles list --json` has `renaming_from` on the new name. Addresses,
-  settings and scripts that name the old profile must be changed by hand.
-- `login` stores nothing when another command renamed or removed its profile, or changed its record
-  (account, scopes, client or sign-in time), while the browser was open. It used to overwrite what
-  the other command stored. `client import` checks the same. A plain `logout` does not count: a
-  `login` that finishes after it signs the profile in again.
-- `logout` and `profiles remove` wait up to three seconds for the token-refresh lock before they
-  delete without it, so a rename going on finishes first. They used to delete at once.
+- `login` stores nothing when another command removed its profile, or changed its record (account,
+  scopes, client or sign-in time), while the browser was open. It used to overwrite what the other
+  command stored. `client import` checks the same. A plain `logout` does not count: a `login` that
+  finishes after it signs the profile in again.
 - `logout --revoke` deletes the sign-in on this machine first and then revokes the grant. It used to
   keep the sign-in when the revocation failed; now the error says the grant is still there and where
   to remove it.
@@ -31,7 +22,7 @@ pk-cli-drive:
   answer Allow. It used to wait without limit. A CLI that bounds only its first read, with
   `load_key`, sets `bound_key_reads` too to be covered.
 - `client import` stores the client under the token-refresh lock, so it cannot interleave with a
-  renewal or a rename.
+  renewal or a sign-in.
 - New `DriveCli::require_configured` (the check `DriveCli::drive` makes, for a CLI that confirms
   before it opens a store) and `DriveCli::configured_names`.
 

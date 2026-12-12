@@ -6,7 +6,6 @@
 
 use std::path::{Path, PathBuf};
 
-use pk_cli_auth::vault::Vault;
 use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
@@ -28,60 +27,6 @@ pub struct DriveProfile {
     /// RFC 3339, the last sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_in_at: Option<String>,
-}
-
-/// A record as `profiles rename` writes it while it runs: the new name's,
-/// marked with the old one until everything has moved.
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub(crate) struct Renaming {
-    #[serde(flatten)]
-    pub(crate) record: DriveProfile,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) renaming_from: Option<ProfileName>,
-}
-
-/// A rename that was recorded and has not been finished. The two names hold
-/// one sign-in, and no command but the same rename changes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Unfinished {
-    pub(crate) from: ProfileName,
-    pub(crate) to: ProfileName,
-}
-
-impl Unfinished {
-    /// The one `name` is part of, as either of its names.
-    pub(crate) fn of(profiles: &Profiles, name: &ProfileName) -> Result<Option<Self>, CliError> {
-        for to in profiles.names() {
-            if let Some(from) = profiles.settings::<Renaming>(to)?.renaming_from {
-                if to == name || from == *name {
-                    return Ok(Some(Unfinished {
-                        from,
-                        to: to.clone(),
-                    }));
-                }
-            }
-        }
-        Ok(None)
-    }
-}
-
-/// The vault entry `name`'s client or token is in (`entry` is
-/// [`client_entry`] or [`token_entry`]). During an unfinished rename both
-/// names read and renew one copy: the old name's until it is deleted, then
-/// the new name's. A rename copies from the old name and deletes there last,
-/// so the copy used is always the newest, and a refresh token the provider
-/// replaced is never left behind in the other.
-pub(crate) fn holder(
-    profiles: &Profiles,
-    vault: &Vault,
-    name: &ProfileName,
-    entry: fn(&ProfileName) -> String,
-) -> Result<String, CliError> {
-    Ok(match Unfinished::of(profiles, name)? {
-        Some(renaming) if vault.contains(&entry(&renaming.from))? => entry(&renaming.from),
-        Some(renaming) => entry(&renaming.to),
-        None => entry(name),
-    })
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
