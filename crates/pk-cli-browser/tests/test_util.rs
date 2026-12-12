@@ -392,15 +392,16 @@ fn a_cli_s_tests_keep_the_profile_under_their_own_root() {
             .quiet(true)
             .profile_root(&root)
     };
+    let spouse = pk_cli_core::StorageName::parse("Spouse").unwrap();
     drop(launch().spawn().unwrap());
-    drop(launch().profile_name("Spouse").spawn().unwrap());
+    drop(launch().profile_name(&spouse).spawn().unwrap());
     let dir = root.join("piekstra.example-cli");
     assert!(dir.join("browser-profile").join("args").exists());
     assert!(dir.join("browser-profile-+spouse").join("args").exists());
 
     assert!(forget_profile_in(&root, "example-cli").unwrap());
     assert!(!forget_profile_in(&root, "example-cli").unwrap());
-    assert!(forget_named_profile_in(&root, "example-cli", "Spouse").unwrap());
+    assert!(forget_named_profile_in(&root, "example-cli", &spouse).unwrap());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     std::fs::remove_dir_all(&root).unwrap();
 }

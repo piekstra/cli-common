@@ -1,0 +1,480 @@
+//! The cases the storage name was designed against (DESIGN.md §2.5), over a
+//! config file and a vault of the test's own: no case may reach another
+//! account's sign-in.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use pk_cli_auth::profile::{store_signin, Slot};
+use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::vault::{MemoryKeys, Vault};
+use pk_cli_config::profile::command::{
+    run, update_in, Change, DropEntry, ProfileHost, ProfilesCommand,
+};
+use pk_cli_config::profile::{require, ProfileName, Profiles, StoredProfile, NEWER_KEY};
+use pk_cli_config::ConfigStore;
+use pk_cli_core::{CliError, CommonArgs};
+use serde::{Deserialize, Serialize};
+
+mod release_0_51;
+
+#[derive(Serialize, Deserialize, Default, Debug)]
+struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    #[serde(default, skip_serializing_if = "Profiles::is_empty")]
+    profiles: Profiles,
+}
+
+/// The same config as a CLI on cli-common v0.51.0 reads it.
+#[derive(Serialize, Deserialize, Default, Debug)]
+struct Config051 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    #[serde(default)]
+    profiles: release_0_51::Profiles,
+}
+
+/// And as one from before profiles does.
+#[derive(Serialize, Deserialize, Default, Debug)]
+struct ConfigBeforeProfiles {
+    #[serde(default)]
+    account: Option<String>,
+}
+
+/// One machine: a vault and a refresh lock, shared by every config.
+struct Machine {
+    dir: tempfile::TempDir,
+    vault: Vault,
+    keys: Arc<MemoryKeys>,
+}
+
+/// The CLI run with one config file.
+struct Cli<'a> {
+    machine: &'a Machine,
+    config: ConfigStore,
+    path: PathBuf,
+}
+
+impl Machine {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryKeys::new());
+        let vault = Vault::new(Arc::clone(&keys), dir.path().join("vault"));
+        Self { dir, vault, keys }
+    }
+
+    fn cli(&self, file: &str) -> Cli<'_> {
+        let path = self.dir.path().join(file);
+        Cli {
+            machine: self,
+            config: ConfigStore::new("ex")
+                .with_override(Some(path.clone()))
+                .with_lock_dir(self.dir.path()),
+            path,
+        }
+    }
+
+    fn lock(&self) -> RefreshLock {
+        RefreshLock::at(self.dir.path().join("token-refresh.lock"))
+    }
+}
+
+impl ProfileHost for Cli<'_> {
+    fn bin(&self) -> &str {
+        "ex"
+    }
+    fn load(&self) -> Result<Profiles, CliError> {
+        Ok(self.config.load::<Config>()?.profiles)
+    }
+    fn save(&self, _: &Profiles) -> Result<(), CliError> {
+        unreachable!("every change is an update")
+    }
+    fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+        update_in(&self.config, |cfg: &mut Config| &mut cfg.profiles, change)
+    }
+    fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
+        self.machine
+            .lock()
+            .forget_then(
+                || self.machine.vault.remove_profile(gone.storage()),
+                drop_entry,
+            )
+            .map(drop)
+    }
+    fn legacy_credential(&self) -> Result<Option<String>, CliError> {
+        Ok(Some("session".into()))
+    }
+}
+
+fn name(s: &str) -> ProfileName {
+    ProfileName::parse(s).unwrap()
+}
+
+impl Cli<'_> {
+    fn profiles(&self, args: ProfilesCommand) {
+        let common = CommonArgs {
+            json: true,
+            quiet: true,
+            ..CommonArgs::default()
+        };
+        run(&args, self, &common).unwrap();
+    }
+    fn add(&self, n: &str) {
+        self.profiles(ProfilesCommand::Add { name: n.into() });
+    }
+    fn rename(&self, from: &str, to: &str) {
+        self.profiles(ProfilesCommand::Rename {
+            from: from.into(),
+            to: to.into(),
+        });
+    }
+    fn remove(&self, n: &str) {
+        self.profiles(ProfilesCommand::Remove {
+            name: n.into(),
+            force: true,
+        });
+    }
+    fn stored(&self, n: &str) -> StoredProfile {
+        self.load().unwrap().stored(&name(n)).unwrap()
+    }
+    /// The end of an `auth login` that started with `started`.
+    fn store(&self, started: &StoredProfile, who: &str) -> Result<(), CliError> {
+        store_signin(
+            &self.machine.lock(),
+            || self.load(),
+            started,
+            |_| {
+                self.machine
+                    .vault
+                    .put_json(&started.storage().entry("session"), &who)
+            },
+        )
+    }
+    fn login(&self, n: &str, who: &str) {
+        self.store(&self.stored(n), who).unwrap();
+    }
+    /// Whose sign-in `--profile <n>` finds.
+    fn whose(&self, n: &str) -> Option<String> {
+        match Slot::of(&self.load().unwrap(), &name(n), "session") {
+            Slot::Vault(entry) | Slot::Keychain(entry) => {
+                self.machine.vault.get_json(&entry).unwrap()
+            }
+        }
+    }
+    fn file(&self) -> String {
+        std::fs::read_to_string(&self.path).unwrap()
+    }
+}
+
+fn write(path: &Path, json: &str) {
+    std::fs::write(path, json).unwrap();
+}
+
+/// A config and vault as a 0.51 release left them: two profiles, signed in.
+fn left_by_0_51(machine: &Machine) -> Cli<'_> {
+    let cli = machine.cli("config.json");
+    write(
+        &cli.path,
+        r#"{"account":"a","profiles":{"adult1":{},"adult2":{"org":"o"}}}"#,
+    );
+    machine.vault.put_json("adult1/session", &"one").unwrap();
+    machine.vault.put_json("adult2/session", &"two").unwrap();
+    cli
+}
+
+#[test]
+fn an_existing_config_keeps_working_and_stays_readable_by_the_older_release() {
+    let machine = Machine::new();
+    let cli = left_by_0_51(&machine);
+    assert_eq!(cli.whose("adult1").as_deref(), Some("one"));
+    // Signing in again and storing a setting record no storage name.
+    cli.login("adult1", "one again");
+    cli.config
+        .update(|cfg: &mut Config| {
+            cfg.account = Some("b".into());
+            cfg.profiles
+                .set_settings(&name("adult1"), &serde_json::json!({"org": "n"}))
+        })
+        .unwrap();
+    assert!(!cli.file().contains(NEWER_KEY), "{}", cli.file());
+    let old: Config051 = cli.config.load().unwrap();
+    let adult1 = release_0_51::ProfileName::parse("adult1").unwrap();
+    let entry = release_0_51::slot(&old.profiles, &adult1, "session");
+    assert_eq!(
+        machine.vault.get_json::<String>(&entry).unwrap().as_deref(),
+        Some("one again")
+    );
+}
+
+#[test]
+fn the_old_name_added_again_renames_back_and_chains_keep_each_sign_in() {
+    let machine = Machine::new();
+    let cli = left_by_0_51(&machine);
+    cli.rename("adult1", "adult3");
+    cli.add("adult1");
+    assert_eq!(cli.whose("adult1"), None, "a new profile starts signed out");
+    cli.login("adult1", "new");
+    // A chain through every name, onto names other profiles had.
+    cli.rename("adult2", "home");
+    cli.rename("adult3", "adult2");
+    cli.rename("home", "adult3");
+    assert_eq!(cli.whose("adult1").as_deref(), Some("new"));
+    assert_eq!(cli.whose("adult2").as_deref(), Some("one"));
+    assert_eq!(cli.whose("adult3").as_deref(), Some("two"));
+    cli.remove("adult1");
+    cli.rename("adult2", "adult1");
+    cli.rename("adult3", "adult2");
+    assert_eq!(cli.whose("adult1").as_deref(), Some("one"));
+    assert_eq!(cli.whose("adult2").as_deref(), Some("two"));
+    // Back where it started, so the older release may read it again.
+    assert!(!cli.file().contains(NEWER_KEY), "{}", cli.file());
+    cli.config.load::<Config051>().unwrap();
+}
+
+#[test]
+fn a_rename_needs_no_key_and_writes_nothing_in_the_vault() {
+    let machine = Machine::new();
+    let cli = left_by_0_51(&machine);
+    let before = machine.vault.names().unwrap();
+    let reads = machine.keys.reads();
+    cli.rename("adult1", "adult3");
+    cli.add("adult1");
+    assert_eq!(machine.keys.reads(), reads);
+    assert_eq!(machine.vault.names().unwrap(), before);
+}
+
+#[test]
+fn two_configs_sharing_a_vault_never_reach_each_other_s_new_profiles() {
+    let machine = Machine::new();
+    let (a, b) = (machine.cli("a.json"), machine.cli("b.json"));
+    // Both add the name before either signs in.
+    a.add("adult1");
+    b.add("adult1");
+    a.login("adult1", "a's");
+    assert_eq!(b.whose("adult1"), None);
+    b.login("adult1", "b's");
+    assert_eq!(a.whose("adult1").as_deref(), Some("a's"));
+    b.remove("adult1");
+    assert_eq!(a.whose("adult1").as_deref(), Some("a's"));
+
+    // One that both configs had from before: a rename in one leaves the
+    // other's as it was.
+    for cli in [&a, &b] {
+        write(&cli.path, r#"{"profiles":{"home":{}}}"#);
+    }
+    a.login("home", "shared");
+    a.rename("home", "house");
+    a.add("home");
+    assert_eq!(a.whose("home"), None);
+    assert_eq!(a.whose("house").as_deref(), Some("shared"));
+    assert_eq!(b.whose("home").as_deref(), Some("shared"));
+}
+
+#[test]
+fn a_config_made_again_finds_none_of_the_earlier_sign_ins() {
+    let machine = Machine::new();
+    let cli = left_by_0_51(&machine);
+    std::fs::remove_file(&cli.path).unwrap();
+    cli.add("adult1");
+    assert_eq!(cli.whose("adult1"), None);
+}
+
+/// Another process renames, or removes and adds again, while a sign-in
+/// waits for a person.
+#[test]
+fn a_sign_in_lands_in_the_profile_it_started_for_or_nowhere() {
+    let machine = Machine::new();
+    let cli = machine.cli("config.json");
+    cli.add("adult1");
+    let started = cli.stored("adult1");
+    cli.rename("adult1", "adult3");
+    cli.add("adult1");
+    cli.store(&started, "one").unwrap();
+    assert_eq!(cli.whose("adult3").as_deref(), Some("one"));
+    assert_eq!(cli.whose("adult1"), None);
+
+    cli.remove("adult3");
+    cli.add("adult3");
+    assert_eq!(cli.store(&started, "late").unwrap_err().exit_code(), 1);
+    assert_eq!(cli.whose("adult3"), None);
+    assert!(machine.vault.names().unwrap().is_empty());
+}
+
+/// A sign-in stored after the delete by a release or a path without the
+/// check: left behind, and never another profile's.
+#[test]
+fn what_is_left_behind_is_never_attached_to_a_new_profile() {
+    let machine = Machine::new();
+    let cli = machine.cli("config.json");
+    cli.add("adult1");
+    let gone = cli.stored("adult1");
+    cli.remove("adult1");
+    machine
+        .vault
+        .put_json(&gone.storage().entry("session"), &"late")
+        .unwrap();
+    cli.add("adult1");
+    assert_eq!(cli.whose("adult1"), None);
+    cli.remove("adult1");
+    assert_eq!(machine.vault.names().unwrap().len(), 1);
+}
+
+#[test]
+fn an_adopted_profile_is_renamed_and_its_freed_name_added_again() {
+    let machine = Machine::new();
+    let cli = machine.cli("config.json");
+    machine.vault.put_json("session", &"earlier").unwrap();
+    cli.profiles(ProfilesCommand::Adopt {
+        name: "owner1".into(),
+    });
+    assert_eq!(cli.whose("owner1").as_deref(), Some("earlier"));
+    cli.rename("owner1", "owner");
+    cli.add("owner1");
+    assert_eq!(cli.whose("owner").as_deref(), Some("earlier"));
+    assert_eq!(cli.whose("owner1"), None);
+}
+
+/// A 0.51 `rename_data` that stopped partway: what it had moved is under a
+/// name no profile has, and a profile added with that name does not get it.
+#[test]
+fn a_rename_the_older_release_left_half_done_crosses_no_accounts() {
+    let machine = Machine::new();
+    let cli = left_by_0_51(&machine);
+    machine.vault.put_json("home/session", &"one").unwrap();
+    machine.vault.delete("adult1/session").unwrap();
+    assert_eq!(cli.whose("adult1"), None);
+    cli.add("home");
+    assert_eq!(cli.whose("home"), None);
+}
+
+/// The reason for [`NEWER_KEY`]. Without it, 0.51 opens the wrong account:
+/// this is what it does with the recorded names alone.
+#[test]
+fn without_the_key_the_older_release_would_open_another_account() {
+    let machine = Machine::new();
+    let cli = left_by_0_51(&machine);
+    cli.rename("adult1", "adult3");
+    cli.add("adult1");
+    cli.login("adult1", "new");
+
+    // A config serialised to be shown has no such key; 0.51 reads that.
+    let shown = serde_json::to_string(&cli.load().unwrap()).unwrap();
+    let mut old: release_0_51::Profiles = serde_json::from_str(&shown).unwrap();
+    let old_name = |s: &str| release_0_51::ProfileName::parse(s).unwrap();
+    let entry = release_0_51::slot(&old, &old_name("adult1"), "session");
+    let found: Option<String> = machine.vault.get_json(&entry).unwrap();
+    assert_eq!(found.as_deref(), Some("one"), "adult3's sign-in");
+    // And its settings write drops the recorded name.
+    old.set_settings(&old_name("adult3"), &serde_json::json!({"org": "x"}))
+        .unwrap();
+    let dropped = serde_json::to_value(&old).unwrap();
+    assert_eq!(dropped["adult3"], serde_json::json!({"org": "x"}));
+}
+
+#[test]
+fn the_older_release_refuses_the_config_and_leaves_it() {
+    let machine = Machine::new();
+    for change in ["rename", "add", "adopt"] {
+        let cli = left_by_0_51(&machine);
+        match change {
+            "rename" => cli.rename("adult1", "adult3"),
+            "add" => cli.add("home"),
+            _ => cli.profiles(ProfilesCommand::Adopt {
+                name: "owner1".into(),
+            }),
+        }
+        let before = cli.file();
+        let read = cli.config.load::<Config051>().unwrap_err();
+        assert_eq!(read.exit_code(), 1);
+        let written = cli
+            .config
+            .update(|old: &mut Config051| {
+                old.account = None;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(cli.file(), before);
+        for err in [read, written] {
+            let text = err.to_string();
+            let (_, said) = text.split_once("config.json: ").unwrap();
+            assert_eq!(
+                said,
+                "`this file was written by a newer version of this program; update this copy \
+                 of the program to use it` is not a profile name: use 1 to 32 lowercase \
+                 letters, digits, `-` or `_`, starting with a letter or a digit at line 4 \
+                 column 105"
+            );
+        }
+    }
+}
+
+/// Going back past profiles, the way the migrated CLIs document it: that
+/// release knows no `profiles` and reads the rest of the file.
+#[test]
+fn a_release_from_before_profiles_still_reads_the_file() {
+    let machine = Machine::new();
+    let cli = left_by_0_51(&machine);
+    machine.vault.put_json("session", &"earlier").unwrap();
+    cli.profiles(ProfilesCommand::Adopt {
+        name: "owner1".into(),
+    });
+    assert!(cli.file().contains(NEWER_KEY));
+    let old: ConfigBeforeProfiles = cli.config.load().unwrap();
+    assert_eq!(old.account.as_deref(), Some("a"));
+    let found: Option<String> = machine.vault.get_json("session").unwrap();
+    assert_eq!(found.as_deref(), Some("earlier"));
+}
+
+#[test]
+fn the_key_goes_with_the_last_recorded_storage_name() {
+    let machine = Machine::new();
+    let cli = left_by_0_51(&machine);
+    cli.add("home");
+    assert!(cli.file().contains(NEWER_KEY));
+    cli.remove("home");
+    assert!(!cli.file().contains(NEWER_KEY));
+    cli.config.load::<Config051>().unwrap();
+}
+
+/// Settings the CLI's type cannot read, from an edit by hand or another
+/// release, keep no one from signing the profile out, renaming it or
+/// removing it.
+#[test]
+fn a_profile_whose_settings_do_not_read_is_still_signed_out_renamed_and_removed() {
+    #[derive(Deserialize, Default, Debug)]
+    struct Settings {
+        #[allow(dead_code)]
+        org: Option<String>,
+    }
+    let machine = Machine::new();
+    let cli = machine.cli("config.json");
+    write(
+        &cli.path,
+        r#"{"profiles":{"adult1":{"org":["not a string"]},"adult2":{}}}"#,
+    );
+    let settings = |n: &str| cli.load().unwrap().settings::<Settings>(&name(n));
+    assert!(settings("adult1").is_err());
+    let given = |n: &str| require(Some(n), &cli.load().unwrap(), "ex").unwrap();
+    assert_eq!(given("adult1"), name("adult1"));
+    cli.login("adult1", "one");
+    cli.login("adult2", "two");
+
+    cli.rename("adult1", "adult3");
+    assert!(settings("adult3").is_err(), "kept as they were");
+    assert_eq!(cli.whose("adult3").as_deref(), Some("one"));
+
+    let Slot::Vault(entry) = Slot::of(&cli.load().unwrap(), &given("adult3"), "session") else {
+        panic!("no adopted item");
+    };
+    assert!(machine
+        .lock()
+        .forget(|| machine.vault.delete(&entry))
+        .unwrap());
+    assert_eq!(cli.whose("adult3"), None);
+
+    cli.login("adult3", "one again");
+    cli.remove("adult3");
+    assert_eq!(machine.vault.names().unwrap(), ["adult2/session"]);
+    assert_eq!(cli.load().unwrap().names().count(), 1);
+}

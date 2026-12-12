@@ -22,6 +22,7 @@ pub mod money;
 pub mod output;
 pub mod private_file;
 pub mod resolve;
+pub mod storage_name;
 pub mod transport;
 
 pub use args::CommonArgs;
@@ -30,6 +31,7 @@ pub use buildinfo::BuildInfo;
 pub use error::{CliError, Reason};
 pub use list::{ListWarning, Paged, RangeArgs};
 pub use money::Money;
+pub use storage_name::StorageName;
 
 /// What [`build_info!`] expands to; not for a CLI to call.
 #[doc(hidden)]

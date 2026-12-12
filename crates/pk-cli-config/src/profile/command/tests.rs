@@ -1,0 +1,391 @@
+use super::*;
+use std::cell::{Cell, RefCell};
+
+/// Another command's write, landing while `remove_data` runs unlocked.
+type Concurrent = Box<dyn FnOnce(&mut Profiles)>;
+
+#[derive(Default)]
+struct Host {
+    profiles: RefCell<Profiles>,
+    legacy: Option<String>,
+    removed: RefCell<Vec<StoredProfile>>,
+    /// `remove_data` stops before it drops the entry.
+    fail_remove: Cell<bool>,
+    /// `remove_data` never runs `drop_entry`.
+    forgets_to_drop: bool,
+    saves: Cell<usize>,
+    during: RefCell<Option<Concurrent>>,
+}
+
+impl Host {
+    fn meanwhile(&self, write: impl FnOnce(&mut Profiles) + 'static) {
+        *self.during.borrow_mut() = Some(Box::new(write));
+    }
+    fn concurrent_write(&self) {
+        if let Some(write) = self.during.borrow_mut().take() {
+            write(&mut self.profiles.borrow_mut());
+        }
+    }
+}
+
+impl ProfileHost for Host {
+    fn bin(&self) -> &str {
+        "ex"
+    }
+    fn load(&self) -> Result<Profiles, CliError> {
+        Ok(self.profiles.borrow().clone())
+    }
+    fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
+        self.saves.set(self.saves.get() + 1);
+        *self.profiles.borrow_mut() = profiles.clone();
+        Ok(())
+    }
+    /// In memory, one thread: nothing else writes while it runs.
+    fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+        update_unlocked(self, change)
+    }
+    fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
+        self.concurrent_write();
+        self.removed.borrow_mut().push(gone.clone());
+        if self.fail_remove.get() {
+            return Err(CliError::Other("interrupted".into()));
+        }
+        if self.forgets_to_drop {
+            return Ok(());
+        }
+        drop_entry()
+    }
+    fn legacy_credential(&self) -> Result<Option<String>, CliError> {
+        Ok(self.legacy.clone())
+    }
+}
+
+fn quiet_json() -> CommonArgs {
+    CommonArgs {
+        json: true,
+        quiet: true,
+        ..CommonArgs::default()
+    }
+}
+
+fn names(host: &Host) -> Vec<String> {
+    host.profiles
+        .borrow()
+        .names()
+        .map(|n| n.to_string())
+        .collect()
+}
+
+fn add(host: &Host, name: &str) {
+    run(
+        &ProfilesCommand::Add { name: name.into() },
+        host,
+        &quiet_json(),
+    )
+    .unwrap();
+}
+
+fn stored(host: &Host, name: &str) -> StoredProfile {
+    host.profiles.borrow().stored(&n(name)).unwrap()
+}
+
+#[test]
+fn add_rename_remove() {
+    let host = Host::default();
+    add(&host, "adult1");
+    add(&host, "adult2");
+    let again = run(
+        &ProfilesCommand::Add {
+            name: "adult1".into(),
+        },
+        &host,
+        &quiet_json(),
+    );
+    assert_eq!(again.unwrap_err().exit_code(), 2);
+    run(
+        &ProfilesCommand::Rename {
+            from: "adult2".into(),
+            to: "parent".into(),
+        },
+        &host,
+        &quiet_json(),
+    )
+    .unwrap();
+    assert_eq!(names(&host), ["adult1", "parent"]);
+    let adult1 = stored(&host, "adult1");
+    run(
+        &ProfilesCommand::Remove {
+            name: "adult1".into(),
+            force: true,
+        },
+        &host,
+        &quiet_json(),
+    )
+    .unwrap();
+    assert_eq!(names(&host), ["parent"]);
+    assert_eq!(*host.removed.borrow(), [adult1]);
+}
+
+#[test]
+fn remove_without_force_cannot_ask_under_json_and_changes_nothing() {
+    let host = Host::default();
+    add(&host, "adult1");
+    let err = run(
+        &ProfilesCommand::Remove {
+            name: "adult1".into(),
+            force: false,
+        },
+        &host,
+        &quiet_json(),
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 6);
+    assert_eq!(names(&host), ["adult1"]);
+    assert!(host.removed.borrow().is_empty());
+}
+
+#[test]
+fn a_rename_onto_an_existing_name_changes_nothing() {
+    let host = Host::default();
+    add(&host, "a");
+    add(&host, "b");
+    let err = run(
+        &ProfilesCommand::Rename {
+            from: "a".into(),
+            to: "b".into(),
+        },
+        &host,
+        &quiet_json(),
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(names(&host), ["a", "b"]);
+    assert_eq!(host.saves.get(), 2);
+}
+
+#[test]
+fn adopt_names_the_earlier_sign_in_and_remove_passes_it_on() {
+    let host = Host {
+        legacy: Some("credentials".into()),
+        ..Host::default()
+    };
+    run(
+        &ProfilesCommand::Adopt {
+            name: "owner1".into(),
+        },
+        &host,
+        &quiet_json(),
+    )
+    .unwrap();
+    let owner1 = ProfileName::parse("owner1").unwrap();
+    assert_eq!(
+        host.profiles.borrow().legacy_credential(&owner1),
+        Some("credentials")
+    );
+    run(
+        &ProfilesCommand::Remove {
+            name: "owner1".into(),
+            force: true,
+        },
+        &host,
+        &quiet_json(),
+    )
+    .unwrap();
+    assert_eq!(
+        host.removed.borrow()[0].legacy_credential(),
+        Some("credentials")
+    );
+}
+
+#[test]
+fn adopt_with_nothing_to_adopt_is_a_usage_error() {
+    let host = Host::default();
+    let err = run(
+        &ProfilesCommand::Adopt {
+            name: "owner1".into(),
+        },
+        &host,
+        &quiet_json(),
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(names(&host).is_empty());
+}
+
+fn n(s: &str) -> ProfileName {
+    ProfileName::parse(s).unwrap()
+}
+
+fn rename(host: &Host, from: &str, to: &str) -> Result<(), CliError> {
+    run(
+        &ProfilesCommand::Rename {
+            from: from.into(),
+            to: to.into(),
+        },
+        host,
+        &quiet_json(),
+    )
+}
+
+fn remove(host: &Host, name: &str) -> Result<(), CliError> {
+    run(
+        &ProfilesCommand::Remove {
+            name: name.into(),
+            force: true,
+        },
+        host,
+        &quiet_json(),
+    )
+}
+
+fn org(id: &str) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    map.insert("org".into(), Value::String(id.into()));
+    map
+}
+
+/// A rename is one config write, which another command's write cannot
+/// come between, and keeps the storage name; so does renaming it on and back.
+#[test]
+fn a_rename_is_one_write_that_keeps_the_storage_name() {
+    let host = Host::default();
+    add(&host, "work");
+    let before = stored(&host, "work");
+    rename(&host, "work", "job").unwrap();
+    assert_eq!(host.saves.get(), 2);
+    rename(&host, "job", "post").unwrap();
+    rename(&host, "post", "work").unwrap();
+    assert_eq!(stored(&host, "work"), before);
+    assert_eq!(rename(&host, "job", "x").unwrap_err().exit_code(), 2);
+}
+
+/// Stopped after the data went, the profile is still listed, and the same
+/// command finishes it.
+#[test]
+fn an_interrupted_remove_is_finished_by_the_same_command() {
+    let host = Host::default();
+    add(&host, "work");
+    host.fail_remove.set(true);
+    assert!(remove(&host, "work").is_err());
+    assert_eq!(names(&host), ["work"]);
+    host.fail_remove.set(false);
+    remove(&host, "work").unwrap();
+    assert!(names(&host).is_empty());
+    let removed = host.removed.borrow();
+    assert_eq!(removed[0], removed[1]);
+}
+
+#[test]
+fn a_host_that_never_drops_the_entry_has_it_dropped() {
+    let host = Host {
+        forgets_to_drop: true,
+        ..Host::default()
+    };
+    add(&host, "work");
+    remove(&host, "work").unwrap();
+    assert!(names(&host).is_empty());
+}
+
+/// A setting stored, or a rename made, while the sign-in is deleted does not
+/// save the profile: it is the same one, whose sign-in is gone.
+#[test]
+fn a_remove_follows_a_change_to_the_same_profile() {
+    let host = Host::default();
+    add(&host, "work");
+    host.meanwhile(|p| {
+        p.set_settings(&n("work"), &org("org-1")).unwrap();
+        p.rename(&n("work"), &n("job")).unwrap();
+    });
+    remove(&host, "work").unwrap();
+    assert!(names(&host).is_empty());
+}
+
+/// Another run removed it and the name was added again: the new profile is
+/// not the one this run was asked to remove.
+#[test]
+fn a_remove_leaves_a_profile_added_under_the_name_meanwhile() {
+    let host = Host::default();
+    add(&host, "work");
+    let first = stored(&host, "work");
+    host.meanwhile(|p| {
+        p.remove(&n("work"));
+        p.add(n("work"));
+    });
+    remove(&host, "work").unwrap();
+    assert_eq!(names(&host), ["work"]);
+    assert_eq!(*host.removed.borrow(), std::slice::from_ref(&first));
+    assert_ne!(stored(&host, "work").storage(), first.storage());
+}
+
+/// Other profiles changing meanwhile is not a conflict: the change lands.
+#[test]
+fn a_change_to_another_profile_meanwhile_is_kept() {
+    let host = Host::default();
+    add(&host, "work");
+    add(&host, "home");
+    host.meanwhile(|p| p.set_settings(&n("home"), &org("org-2")).unwrap());
+    remove(&host, "work").unwrap();
+    assert_eq!(names(&host), ["home"]);
+    let home: serde_json::Map<String, Value> = host.profiles.borrow().settings(&n("home")).unwrap();
+    assert_eq!(home, org("org-2"));
+}
+
+/// The subcommand of a CLI that had profiles from the start has no `adopt`,
+/// and otherwise runs as the full one does.
+#[test]
+fn the_subcommand_without_adopt() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Probe {
+        #[command(subcommand)]
+        cmd: ProfilesWithoutAdopt,
+    }
+    assert!(Probe::try_parse_from(["profiles", "adopt", "work"]).is_err());
+    let host = Host::default();
+    for args in [
+        vec!["profiles", "add", "work"],
+        vec!["profiles", "rename", "work", "job"],
+        vec!["profiles", "ls"],
+        vec!["profiles", "add", "home"],
+        vec!["profiles", "rm", "job", "--force"],
+    ] {
+        let cmd = Probe::try_parse_from(args).unwrap().cmd;
+        run_without_adopt(&cmd, &host, &quiet_json()).unwrap();
+    }
+    assert_eq!(names(&host), ["home"]);
+}
+
+#[test]
+fn the_unlocked_update_saves_only_a_change() {
+    let host = Host {
+        legacy: Some("credentials".into()),
+        ..Host::default()
+    };
+    add(&host, "work");
+    assert_eq!(host.saves.get(), 1);
+    let adopt = || {
+        run(
+            &ProfilesCommand::Adopt {
+                name: "owner1".into(),
+            },
+            &host,
+            &quiet_json(),
+        )
+        .unwrap()
+    };
+    adopt();
+    assert_eq!(host.saves.get(), 2);
+    // Adopted already: `unchanged`, nothing written.
+    adopt();
+    assert_eq!(host.saves.get(), 2);
+    // A refused add writes nothing either.
+    assert!(run(
+        &ProfilesCommand::Add {
+            name: "work".into()
+        },
+        &host,
+        &quiet_json()
+    )
+    .is_err());
+    assert_eq!(host.saves.get(), 2);
+}

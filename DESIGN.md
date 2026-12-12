@@ -1312,15 +1312,72 @@ no command ever acts on "whatever is configured".
 
 | Piece | Where |
 |---|---|
-| The flag | `pk_cli_config::profile::ProfileArg`, `#[command(flatten)]` beside `CommonArgs`: global `--profile <NAME>`, no `env`, no default |
+| The flag | `pk_cli_config::profile::ProfileArg`, `#[command(flatten)]` beside `CommonArgs`: global `--profile <NAME>`, no `env`, no default. A CLI with another sign-in command, or with commands that read an account without the flag, flattens `ProfileFlag<H>` with its own `FlagHelp` instead, so `--help` names the command that works |
 | The check | `ProfileArg::require(&config.profiles, BIN)` (or `profile::require`) at the top of every command that touches an account, before any keychain or network work, so a missing flag never raises a keychain dialog |
-| The subcommand | `pk_cli_config::profile::command::{ProfilesCommand, run}`: `profiles list` (`profile-list/v1`), `add <NAME>`, `rename <FROM> <TO>`, `remove <NAME>` (asks; `--force`; exit 6 when it cannot ask), `adopt <NAME>`; results are `profile-change/v1` (`action`, `name`, `from` on a rename). The CLI implements `ProfileHost`: load and save its config's `profiles`, and `update`, which is required: a host over a `ConfigStore` file calls `update_in(store, \|cfg: &mut Config\| &mut cfg.profiles, change)`, the locked one, and only an in-memory test double calls `update_unlocked`. It also moves and removes what it keeps under a name. `rename` and `remove` move or delete the data outside the lock, then commit in one `update` that re-checks the profile: changed meanwhile, they refuse (exit 1) and a re-run finishes; already done, they succeed |
-| Where a credential lives | `pk_cli_auth::profile::Slot::of(&profiles, &name, "<entry>")`: the vault entry `<profile>/<entry>` (one keychain item, the vault's key, for every profile), or, for the profile that adopted the pre-profiles sign-in, the keychain item it always used |
+| The subcommand | `pk_cli_config::profile::command::{ProfilesCommand, run}`: `profiles list` (`profile-list/v1`), `add <NAME>`, `rename <FROM> <TO>`, `remove <NAME>` (asks; `--force`; exit 6 when it cannot ask), `adopt <NAME>`; results are `profile-change/v1` (`action`, `name`, `from` on a rename). A CLI that had profiles from its first release uses `ProfilesWithoutAdopt`, `run_without_adopt` and `require_without_adopt`, and no message names `adopt`. The CLI implements `ProfileHost`: load and save its config's `profiles`; `update`, which is required: a host over a `ConfigStore` file calls `update_in(store, \|cfg: &mut Config\| &mut cfg.profiles, change)`, the locked one, and only an in-memory test double calls `update_unlocked`; `sign_in`, its sign-in command where that is not `auth login --profile <NAME>`; and `remove_data`, which deletes what it keeps for a profile and then drops the config entry |
+| Storage name | What a CLI keeps for a profile is keyed by the profile's storage name (`StorageName`), never by its name. See below |
+| Where a credential lives | `pk_cli_auth::profile::Slot::of(&profiles, &name, "<entry>")`: the vault entry `<storage name>/<entry>` (one keychain item, the vault's key, for every profile), or, for the profile that adopted the pre-profiles sign-in, the keychain item it always used |
 | Writing config | A command that writes config, a per-profile setting included, calls `ConfigStore::update(\|cfg\| …)` and never `load` then `save` across a network or keychain call. `update` takes an OS advisory lock (`pk_cli_core::lock_file`, `File::lock`), loads the file under it, applies the closure, saves atomically only when the closure returns `Ok` and changed something, and releases the lock. The kernel drops the lock when its holder dies, so it cannot go stale. A contender retries every 25 ms for 10 s (`with_lock_wait`), then fails with exit 5 (retry), naming the lock file in the error and in its `lsof` remedy, having changed nothing. The slow work (a provider call, a keychain read) runs first, outside the lock; the closure re-checks what it relied on. A bare `save` takes no lock |
 | Where the config lock lives | Preferred: the app's own config directory, `~/.config/<bin>/` (`~` from `HOME`, then `USERPROFILE`, as `token-refresh.lock`), so a config file linked into a dotfiles checkout leaves no lock file in the checkout. Where `~/.config/<bin>` is itself a link into one, the checkout is the app's directory and the lock is in it: ignore `*.lock` there. Fallback, with no home directory or where the lock cannot be created there: the config file's own directory, after its links are followed. Created `0600` (a wider one tightened), holds nothing, never removed. Where neither can hold it, an `update` whose closure changes nothing succeeds read-only, and one that changes something writes nothing and fails (exit 1) naming both. A preferred lock file that exists and will not open (one a root run left), or may exist in a directory this user cannot search, is an error, never a reason to fall back |
 | Which lock a config gets | `<file>.lock` when the file is in the lock's directory (the usual `config.json.lock`), else `<file>.<hash>.lock`, FNV-1a of the file's canonical path: links followed in every component, a dangling one included, `..` resolved, and the part that does not exist yet appended. Every path to one file gets one lock, before and after its directory is created |
 | Who the config lock excludes | **Only processes with the same home directory**, and only copies built on cli-common v0.50.0 or later: an older copy takes no lock. The usual config, `~/.config/<bin>/config.json`, is safe with no home directory too, because its fallback is the same `config.json.lock`. A config elsewhere (a linked file, `--config`, `XDG_CONFIG_HOME`) is not: a writer with another `HOME` (`sudo`, a sandbox, a container), with none, or unable to create the lock under it takes a different lock, and one of two updates can be lost with no error. Give every writer of such a config the same `HOME`. A lock beside the config file would not depend on `HOME`, but it would put an untracked file in a dotfiles checkout |
-| Moving entries | `Vault::rename_profile(from, to)` (each entry written, read back, then the old one deleted; resumable, since an entry already moved with the same value only has its source removed, and a different value under the new name stops it before anything is written) and `Vault::remove_profile(name)` for `ProfileHost::rename_data` / `remove_data`; both report the vault's files that do not decrypt, which they cannot attribute. A browser profile is `Launch::profile_name(name)`, moved by `rename_named_profile(bin, from, to)` and removed by `forget_named_profile(bin, name)` (§2.2) |
+| Removing | `RefreshLock::forget_then(\|\| vault.remove_profile(gone.storage()), drop_entry)` in `ProfileHost::remove_data`: §1.7's delete at once and again when the lock frees, then the config entry, with the lock still held. Stopped before that, the profile is still listed and the same command finishes it. `Vault::remove_profile` reports the vault's files that do not decrypt, which it cannot attribute. A browser profile is `Launch::profile_name(storage)`, removed by `forget_named_profile(bin, storage)` (§2.2) |
+| Storing a sign-in | `pk_cli_auth::profile::store_signin(&lock, load, &started, store)`, for a sign-in and for a renewal's write-back: under the refresh lock it reads the profiles again and stores only if the profile the command started for (`Profiles::stored`, read before the sign-in) is still there. One removed meanwhile, even if a profile of that name was added again, is exit 1 with nothing stored. A rename meanwhile changes nothing |
+
+**The storage name.** A profile has a name, which its owner chooses and may
+change, and a storage name, which never changes and which no other profile
+has. `rename` is therefore one config write: the entry moves to the new
+name, the storage name goes with it, and the sign-in, the browser profile
+and any index stay where they are. Moving them took several steps in places
+no one lock covers, and every point it could stop at was a state some later
+command read wrongly, up to one person's sign-in under another's name.
+
+- `add` and `adopt` draw a new storage name, `<name>.<16 hex digits>` from
+  the OS random source. A new profile so starts signed out whatever an
+  earlier one of that name, another `--config` sharing the vault, or an
+  interrupted removal left. It also means that **a config made anew does not
+  find the sign-ins of the one it replaces**: each profile signs in again.
+- A profile from before v0.53.0 records none, and its storage name is the
+  name it has; nothing is rewritten for it. A rename records it
+  (`storage_name` in the profile's entry, beside `legacy_credential` and
+  like it never among `settings`), and renaming back drops it.
+- `Profiles::stored(&name)` gives a `StoredProfile`: the name for messages,
+  `storage()` for every key. `StorageName` has no conversion from a
+  `ProfileName`, and the vault and browser calls that take a profile take
+  only a `StorageName`, so a key built from a name does not compile there.
+  A key a CLI formats itself is its own to change.
+- A `storage_name` that is not one, or that two profiles have, can only come
+  from an edit by hand; those profiles are refused (exit 1), the others work.
+
+**Older releases refuse such a config.** A release before v0.53.0 takes the
+name for the storage name. After a rename it could open another account's
+sign-in, and storing a setting it drops the recorded name. So while any
+profile records a storage name, the file's `profiles` also has a first key
+that is no profile name, `NEWER_KEY`, and an older release stops there, with
+the file as it was:
+
+```
+error: parsing <path>: `this file was written by a newer version of this program; update this copy of the program to use it` is not a profile name: use 1 to 32 lowercase letters, digits, `-` or `_`, starting with a letter or a digit at line 4 column 105
+```
+
+`ConfigStore` writes the key with the first storage name recorded and drops
+it with the last. Nothing else shows it: not `Profiles`' names, count or
+comparison, and not a config serialised to be shown. A config that was only
+upgraded and used, with no `add`, `adopt` or `rename`, has no such key and
+the older release still reads it. `pk-cli-drive`'s `drive.json` never has it:
+that store keys its entries by the profile's name and has no rename, and adds
+with `Profiles::add_keyed_by_name`. A CLI that writes its config file by any
+other means than `ConfigStore` leaves the key out and loses this protection.
+
+**Going back to an older release.** Either finish on the new one, or put
+back the copy of the config file made before the first `add`, `adopt` or
+`rename` on v0.53.0 or later. With that copy, **a profile added since is not
+there and needs a new sign-in**, and one removed since is listed with no
+sign-in. Removing every profile added or adopted since, and renaming the
+others back, makes the file readable again without a copy. A release from before profiles does not look
+at `profiles` and reads the file as it is, so going back to the adopted
+sign-in works as before; but if it writes the config it drops `profiles`,
+and each profile then has to be added or adopted again.
 
 **Migrating a CLI that had one implicit account.** Adoption is an
 upgrade, not a rename of anything in the keychain:
@@ -1342,8 +1399,8 @@ upgrade, not a rename of anything in the keychain:
    accepted `--profile`; otherwise callers move first, in the same sweep.
 
 Renaming a keychain item's service or account forces a new Always Allow,
-so it is avoided: `profiles rename` moves vault entries (file writes, no
-keychain prompt) and leaves an adopted item where it is.
+so it is avoided: `profiles rename` touches no keychain item, an adopted one
+included.
 
 **Profiles.** One per login, named by the owner (`adult1`), kept in the
 CLI's local config and nowhere else.
@@ -1355,10 +1412,10 @@ CLI's local config and nowhere else.
 | `require(given, &profiles, bin)` | the profile a command runs as: the CLI's `--profile` flag and nothing else. There is no default, no environment fallback, and a lone profile is never picked: a missing, empty, malformed or unknown name is exit 2, listing the configured names, or, with none, naming `<bin> profiles add <NAME>` and, for a sign-in from before profiles, `<bin> profiles adopt <NAME>` as the remedy. Only commands that use a login call it; one that needs none never asks. `resolve(given, env_var, …)` is deprecated: it no longer reads `env_var`, and fails naming it when it is set without the flag |
 | `ProfileList` | `profiles list --json`: `{"schema": "profile-list/v1", "profiles": [{"name": "adult1"}, …]}`, sorted by name; fields are added within `/v1` only as optional ones. `pk-cli-drive`'s list adds `account`, `signed_in`, `scopes` and `client` |
 
-What a CLI keeps for a login it keys by the name: vault entries
-`<profile>/…` (below), and a browser profile through
-`Launch::profile_name(profile)` (§2.2), removed with
-`forget_named_profile(bin, profile)` when the profile is.
+What a CLI keeps for a login it keys by the profile's storage name: vault
+entries `<storage name>/…` (below), and a browser profile through
+`Launch::profile_name(storage)` (§2.2), removed with
+`forget_named_profile(bin, storage)` when the profile is.
 
 **The vault.** macOS asks once per keychain item for each newly built or
 upgraded binary (the partition list holds the binary's `cdhash:` when it has

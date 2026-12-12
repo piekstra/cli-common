@@ -316,8 +316,9 @@ impl ConfigStore {
             .map_err(|e| CliError::Other(format!("writing {}: {e}", target.display())))
     }
 
-    /// Remove the config file entirely (used by `auth logout --forget`).
-    /// Returns `true` if a file was removed.
+    /// Remove the config file entirely. Returns `true` if a file was removed.
+    /// Not for a CLI with profiles: where each one's sign-in is kept goes
+    /// with the file, so every profile has to sign in again.
     pub fn clear(&self) -> Result<bool, CliError> {
         let path = self.path()?;
         match fs::remove_file(&path) {
@@ -328,8 +329,10 @@ impl ConfigStore {
     }
 }
 
+/// The config as it goes in the file. Only here does `Profiles` write the
+/// key that older releases refuse ([`profile::NEWER_KEY`]).
 fn encode<T: Serialize>(config: &T) -> Result<String, CliError> {
-    serde_json::to_string_pretty(config)
+    profile::for_file(|| serde_json::to_string_pretty(config))
         .map_err(|e| CliError::Other(format!("serializing config: {e}")))
 }
 

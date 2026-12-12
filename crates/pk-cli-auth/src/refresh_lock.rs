@@ -221,29 +221,49 @@ impl RefreshLock {
 
     /// [`forget_for_binary`](Self::forget_for_binary) for this lock.
     pub fn forget<T>(&self, delete: impl Fn() -> Result<T, CliError>) -> Result<T, CliError> {
+        self.forget_then(delete, || Ok(()))
+    }
+
+    /// [`forget`](Self::forget) for a profile being removed: `drop_entry`
+    /// takes it out of the config after the last `delete`, before the lock is
+    /// released. A sign-in that waited for the lock then finds the profile
+    /// gone when it checks again ([`store_signin`](crate::profile::store_signin))
+    /// and stores nothing. `delete` still runs at once when another process
+    /// holds the lock, and again when it is free. `drop_entry` does not run
+    /// when the wait ends without the lock: the profile stays listed, and the
+    /// same command finishes it.
+    pub fn forget_then<T>(
+        &self,
+        delete: impl Fn() -> Result<T, CliError>,
+        drop_entry: impl FnOnce() -> Result<(), CliError>,
+    ) -> Result<T, CliError> {
+        let settle = |found: T| drop_entry().map(|()| found);
         match self.acquire_within(Duration::ZERO, || {}) {
-            Ok(_held) => return delete(),
-            Err(Refused::Broken(why)) => return forget_unlocked(&why, delete),
+            Ok(_held) => return settle(delete()?),
+            Err(Refused::Broken(why)) => return settle(forget_unlocked(&why, delete)?),
             Err(Refused::Held(_)) => {}
         }
         let found = delete()?;
         eprintln!(
             "the stored session is deleted, but a renewal in another process may store it \
              again: waiting up to {:?} for {} to delete it once more. If you interrupt this, run \
-             the logout again",
+             the same command again",
             self.wait,
             self.path.display()
         );
         match self.acquire() {
             Ok(_held) => {
                 delete()?;
-                Ok(found)
+                settle(found)
             }
             Err(Refused::Held(why)) => Err(CliError::Upstream(format!(
                 "the stored session is deleted, but {why}, and a renewal in flight can store it \
-                 again: run this logout again in a minute"
+                 again: run the same command again in a minute"
             ))),
-            Err(Refused::Broken(why)) => forget_unlocked(&why, delete).map(|_| found),
+            Err(Refused::Broken(why)) => {
+                forget_unlocked(&why, delete)?;
+                settle(found)
+            }
         }
     }
 
@@ -802,7 +822,7 @@ mod tests {
                 assert_eq!(err.exit_code(), 5, "{err}");
                 let message = err.to_string();
                 assert!(message.contains("is deleted"), "{message}");
-                assert!(message.contains("run this logout again"), "{message}");
+                assert!(message.contains("run the same command again"), "{message}");
                 Ok(())
             })
             .unwrap();

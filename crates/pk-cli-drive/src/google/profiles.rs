@@ -126,7 +126,9 @@ impl ProfileStore {
     /// Add or replace `name`'s record.
     pub fn put(&self, name: &ProfileName, profile: &DriveProfile) -> Result<(), CliError> {
         self.update(|profiles| {
-            profiles.add(name.clone());
+            // Its vault entries are keyed by the name ([`token_entry`]), and
+            // it has no rename, so it records no storage name.
+            profiles.add_keyed_by_name(name.clone());
             profiles.set_settings(name, profile)
         })
     }
@@ -164,6 +166,19 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        // The file as an earlier release writes it, which can still read it:
+        // no storage name, and not the key that makes one refuse it.
+        let file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
+        assert_eq!(
+            file,
+            serde_json::json!({"profiles": {"adult1": {
+                "account": "person@example.test",
+                "scopes": ["https://www.googleapis.com/auth/drive.file"],
+                "client_id": "1-x.apps.googleusercontent.com",
+                "signed_in_at": "2026-01-02T03:04:05Z"
+            }}})
+        );
         assert_eq!(client_entry(&name), "drive/adult1/client");
         assert_eq!(token_entry(&name), "drive/adult1/token");
         assert!(store.remove(&name).unwrap());

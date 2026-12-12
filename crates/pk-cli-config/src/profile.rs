@@ -16,10 +16,24 @@
 //! adds, renames and removes them, and adopts a sign-in kept from before
 //! profiles as a named one. `profiles list --json` is [`ProfileList`]
 //! (`profile-list/v1`). Names are the owner's own (`adult1`) and stay in
-//! local config; a CLI keys what it keeps for a login by the name (a vault
-//! entry `<profile>/…`, a browser profile `Launch::profile_name`).
+//! local config.
+//!
+//! What a CLI keeps for a profile (vault entries, a browser profile, an
+//! index) is keyed by the profile's [`StorageName`], never by its name:
+//! [`Profiles::stored`] gives it. It does not change when the profile is
+//! renamed, so a rename is one config write and moves nothing, and every
+//! [`Profiles::add`] makes a new one, so a profile never finds what an
+//! earlier one of that name left behind. A profile from before storage names
+//! has none recorded, and then it is the profile's name.
 
 pub mod command;
+mod file;
+mod flag;
+
+pub(crate) use file::for_file;
+pub use file::NEWER_KEY;
+pub use flag::{DefaultHelp, FlagHelp, ProfileFlag};
+pub use pk_cli_core::StorageName;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -36,6 +50,11 @@ pub const MAX_LEN: usize = 32;
 /// before profiles, and holds where that credential is stored. A CLI's own
 /// settings never use this name.
 pub const LEGACY_KEY: &str = "legacy_credential";
+
+/// Where a profile's entry records its [`StorageName`], when that is not the
+/// profile's name. Beside [`LEGACY_KEY`], and like it never among a CLI's
+/// own settings.
+pub const STORAGE_KEY: &str = "storage_name";
 
 /// A profile's name: 1 to [`MAX_LEN`] lowercase ASCII letters, digits, `-`
 /// or `_`, starting with a letter or a digit. Lowercase only, so two names
@@ -85,29 +104,17 @@ impl<'de> Deserialize<'de> for ProfileName {
     }
 }
 
-/// The global `--profile <NAME>` flag, `#[command(flatten)]`ed into a CLI's
-/// top-level arguments. It has no environment variable and no default: a
-/// command that touches an account calls [`ProfileArg::require`].
-#[derive(clap::Args, Debug, Default, Clone)]
-pub struct ProfileArg {
-    /// The profile (one account) this command acts on. Required by every
-    /// command that touches an account or its credentials; there is no
-    /// default. `profiles list` names them.
-    #[arg(long, global = true, value_name = "NAME")]
-    pub profile: Option<String>,
-}
-
-impl ProfileArg {
-    /// The configured profile named by `--profile`; see [`require`].
-    pub fn require(&self, configured: &Profiles, bin: &str) -> Result<ProfileName, CliError> {
-        require(self.profile.as_deref(), configured, bin)
-    }
-}
+/// The global `--profile <NAME>` flag with the help every CLI can use.
+/// A CLI whose sign-in command is not `auth login --profile <NAME>`, or that
+/// has commands which read an account without this flag, says so in a
+/// [`FlagHelp`] and flattens [`ProfileFlag`] with it.
+pub type ProfileArg = ProfileFlag<DefaultHelp>;
 
 /// The configured profiles, name to the CLI's settings for it. Serialised as
-/// an object, `{"adult1": {}, "adult2": {"org": "…"}}`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
+/// an object, `{"adult1": {}, "adult2": {"org": "…"}}`. In a config file,
+/// and nowhere else, the object also holds [`NEWER_KEY`] while a profile
+/// records a storage name.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Profiles(BTreeMap<ProfileName, Map<String, Value>>);
 
 impl Profiles {
@@ -128,14 +135,112 @@ impl Profiles {
         self.0.contains_key(name)
     }
 
-    /// Add `name` with no settings. `false` when it was there already, its
-    /// settings kept.
+    /// Add `name` with no settings and a new [`StorageName`], so it starts
+    /// signed out whatever an earlier profile of that name left. `false` when
+    /// it was there already, its settings and sign-in kept.
+    ///
+    /// # Panics
+    /// When the operating system has no randomness to give, as
+    /// `std::collections::HashMap` does.
     pub fn add(&mut self, name: ProfileName) -> bool {
+        if self.0.contains_key(&name) {
+            return false;
+        }
+        let mut entry = Map::new();
+        record(&mut entry, &self.unused_storage(&name));
+        self.0.insert(name, entry);
+        true
+    }
+
+    /// [`Profiles::add`] for a store that keys what it keeps by the profile's
+    /// name and never renames one (`pk-cli-drive`'s `drive.json`): records no
+    /// storage name, so an older release still reads the file. Not for a
+    /// CLI's own profiles, where a new one could find what an earlier one of
+    /// that name left.
+    pub fn add_keyed_by_name(&mut self, name: ProfileName) -> bool {
         if self.0.contains_key(&name) {
             return false;
         }
         self.0.insert(name, Map::new());
         true
+    }
+
+    /// `<name>.<16 hex digits>` from the OS random source. A `.` is in no
+    /// profile name, so it is never the name a profile from before storage
+    /// names is kept under. The name in front is for a person reading the
+    /// file, and stays the one the profile was added with.
+    fn unused_storage(&self, name: &ProfileName) -> StorageName {
+        loop {
+            let mut raw = [0u8; 8];
+            getrandom::fill(&mut raw).expect("the operating system gave no random bytes");
+            let drawn = format!("{name}.{:016x}", u64::from_be_bytes(raw));
+            if !self.0.iter().any(|(n, e)| kept_under(n, e) == Some(&drawn)) {
+                return StorageName::parse(&drawn).expect("a profile name, a dot and hex digits");
+            }
+        }
+    }
+
+    /// `name` with where what it keeps is stored: what a command that reads,
+    /// writes or deletes any of it works from, and what it checks again with
+    /// [`Profiles::holder`] before it stores. A `name` that is not configured
+    /// is exit 2. A recorded storage name that is not one, or that another
+    /// profile has too (a file edited by hand), is exit 1: guessing could
+    /// open another account.
+    pub fn stored(&self, name: &ProfileName) -> Result<StoredProfile, CliError> {
+        let Some(entry) = self.0.get(name) else {
+            return Err(unknown(name, self));
+        };
+        let storage = kept_under(name, entry)
+            .and_then(|raw| StorageName::parse(raw).ok())
+            .ok_or_else(|| {
+                CliError::Other(format!(
+                    "profile `{name}` has a `{STORAGE_KEY}` in the config file that is not a \
+                     storage name"
+                ))
+                .with_remedy(
+                    "put back the value it had, or delete the profile's entry from the config file",
+                )
+            })?;
+        if let Some((other, _)) = self
+            .0
+            .iter()
+            .find(|(n, e)| *n != name && kept_under(n, e) == Some(storage.as_str()))
+        {
+            return Err(CliError::Other(format!(
+                "profiles `{name}` and `{other}` are both stored as `{storage}` in the config \
+                 file, so which account is meant is unknown"
+            ))
+            .with_remedy("delete the entry that was added by hand from the config file"));
+        }
+        Ok(StoredProfile {
+            name: name.clone(),
+            storage,
+            legacy: self.legacy_credential(name).map(str::to_string),
+        })
+    }
+
+    /// The name `stored`'s profile has now, or an error (exit 1) when it was
+    /// removed since it was read, even if a profile of that name was added
+    /// again. Call it under the lock a sign-in or a renewal stores with, on
+    /// the profiles as they are then. A rename meanwhile is no obstacle: the
+    /// storage name is the same, and the sign-in is the renamed profile's.
+    pub fn holder(&self, stored: &StoredProfile) -> Result<ProfileName, CliError> {
+        self.0
+            .iter()
+            .find(|(n, e)| kept_under(n, e) == Some(stored.storage.as_str()))
+            .map(|(n, _)| n.clone())
+            .ok_or_else(|| {
+                CliError::Other(format!(
+                    "profile `{}` was removed while this command ran; its sign-in was not stored",
+                    stored.name
+                ))
+                .with_remedy("add the profile and sign it in again if it is still wanted")
+            })
+    }
+
+    /// Whether any profile records a storage name.
+    fn records_storage(&self) -> bool {
+        self.0.values().any(|e| e.contains_key(STORAGE_KEY))
     }
 
     /// Remove `name` and its settings. `false` when it was not there. What
@@ -145,18 +250,20 @@ impl Profiles {
         self.0.remove(name).is_some()
     }
 
-    /// Rename `from` to `to`, keeping its settings. `from` must be
-    /// configured and `to` must not be. What the CLI keeps under the name
-    /// (vault entries, a browser profile) is the CLI's to move, before this;
-    /// [`command::ProfileHost::rename_data`] is where it does.
+    /// Rename `from` to `to`. `from` must be configured and `to` must not be.
+    /// The entry moves with its settings and records the storage name it
+    /// has, so what the CLI keeps for the profile stays where it is.
     pub fn rename(&mut self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
         if self.0.contains_key(to) {
             return Err(CliError::Usage(format!("profile `{to}` exists already")));
         }
-        let Some(settings) = self.0.remove(from) else {
-            return Err(unknown(from, self));
-        };
-        self.0.insert(to.clone(), settings);
+        let storage = self.stored(from)?.storage;
+        let mut entry = self.0.remove(from).unwrap_or_default();
+        entry.shift_remove(STORAGE_KEY);
+        if storage.as_str() != to.as_str() {
+            record(&mut entry, &storage);
+        }
+        self.0.insert(to.clone(), entry);
         Ok(())
     }
 
@@ -182,22 +289,18 @@ impl Profiles {
         }
         let mut settings = Map::new();
         settings.insert(LEGACY_KEY.into(), Value::String(legacy.to_string()));
+        // What the profile keeps besides that credential (a browser profile,
+        // an upload ledger) is stored like any new profile's.
+        record(&mut settings, &self.unused_storage(&name));
         self.0.insert(name, settings);
         Ok(true)
     }
 
     /// Where `name`'s credential is kept when it is the sign-in adopted by
     /// [`Profiles::adopt_legacy`]; `None` for a profile signed in since,
-    /// whose credential the CLI keys by its name.
+    /// whose credential the CLI keys by its storage name.
     pub fn legacy_credential(&self, name: &ProfileName) -> Option<&str> {
         self.0.get(name)?.get(LEGACY_KEY)?.as_str()
-    }
-
-    /// `name`'s whole entry as stored, the adopted-credential pointer
-    /// included: what `profiles rename|remove` compare to see whether the
-    /// profile changed while they worked outside the lock.
-    fn entry(&self, name: &ProfileName) -> Option<&Map<String, Value>> {
-        self.0.get(name)
     }
 
     /// The profile that adopted the earlier sign-in, if one did.
@@ -210,14 +313,17 @@ impl Profiles {
 
     /// `name`'s settings as `T`; `T::default()` when it has none. Settings
     /// that do not read as `T` are an error naming the profile. The
-    /// adopted-credential pointer ([`LEGACY_KEY`]) is not part of them: it is
-    /// left out here, so a `T` with `deny_unknown_fields` reads.
+    /// adopted-credential pointer ([`LEGACY_KEY`]) and the storage name
+    /// ([`STORAGE_KEY`]) are not part of them: they are left out here, so a
+    /// `T` with `deny_unknown_fields` reads.
     pub fn settings<T: DeserializeOwned + Default>(
         &self,
         name: &ProfileName,
     ) -> Result<T, CliError> {
         let mut map = self.0.get(name).cloned().unwrap_or_default();
-        map.remove(LEGACY_KEY);
+        for key in OURS {
+            map.shift_remove(key);
+        }
         if map.is_empty() {
             return Ok(T::default());
         }
@@ -227,7 +333,8 @@ impl Profiles {
     }
 
     /// Replace `name`'s settings; the profile must be configured. The
-    /// adopted-credential pointer is kept whatever `settings` holds.
+    /// adopted-credential pointer and the storage name are kept whatever
+    /// `settings` holds.
     pub fn set_settings<T: Serialize>(
         &mut self,
         name: &ProfileName,
@@ -238,12 +345,13 @@ impl Profiles {
         };
         match serde_json::to_value(settings) {
             Ok(Value::Object(mut map)) => {
-                // The adopted-credential pointer is the library's, not the
-                // CLI's: it survives a CLI writing its own settings, and a
-                // CLI cannot set it this way.
-                map.remove(LEGACY_KEY);
-                if let Some(pointer) = slot.get(LEGACY_KEY).cloned() {
-                    map.insert(LEGACY_KEY.into(), pointer);
+                // These are the library's, not the CLI's: they survive a CLI
+                // writing its own settings, and a CLI cannot set them here.
+                for key in OURS {
+                    map.shift_remove(key);
+                    if let Some(kept) = slot.get(key).cloned() {
+                        map.insert(key.into(), kept);
+                    }
                 }
                 *slot = map;
                 Ok(())
@@ -276,6 +384,48 @@ impl Profiles {
     }
 }
 
+/// The keys of a profile's entry that are the library's.
+const OURS: [&str; 2] = [LEGACY_KEY, STORAGE_KEY];
+
+/// What `entry` says `name` is kept under: what it records, else the name.
+/// `None` for a recorded value that is no string.
+fn kept_under<'a>(name: &'a ProfileName, entry: &'a Map<String, Value>) -> Option<&'a str> {
+    match entry.get(STORAGE_KEY) {
+        None => Some(name.as_str()),
+        Some(recorded) => recorded.as_str(),
+    }
+}
+
+fn record(entry: &mut Map<String, Value>, storage: &StorageName) {
+    entry.insert(STORAGE_KEY.into(), Value::String(storage.to_string()));
+}
+
+/// A configured profile and where what it keeps is stored, as
+/// [`Profiles::stored`] read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredProfile {
+    name: ProfileName,
+    storage: StorageName,
+    legacy: Option<String>,
+}
+
+impl StoredProfile {
+    /// The profile's name when it was read: for messages, never for a key.
+    pub fn name(&self) -> &ProfileName {
+        &self.name
+    }
+
+    /// What its vault entries, browser profile and indexes are keyed by.
+    pub fn storage(&self) -> &StorageName {
+        &self.storage
+    }
+
+    /// Where the sign-in it adopted is kept; [`Profiles::legacy_credential`].
+    pub fn legacy_credential(&self) -> Option<&str> {
+        self.legacy.as_deref()
+    }
+}
+
 /// The profile a command runs as: `given` (the CLI's `--profile`), which
 /// must name a configured profile. There is no fallback of any kind: no
 /// environment variable, no config value, and a lone profile is never
@@ -287,28 +437,52 @@ pub fn require(
     configured: &Profiles,
     bin: &str,
 ) -> Result<ProfileName, CliError> {
+    require_as(given, configured, bin, true)
+}
+
+/// [`require`], for a CLI that had profiles from its first release: it has
+/// no earlier sign-in, so the remedies never name `profiles adopt`. Its
+/// `profiles` subcommand is [`command::ProfilesWithoutAdopt`].
+pub fn require_without_adopt(
+    given: Option<&str>,
+    configured: &Profiles,
+    bin: &str,
+) -> Result<ProfileName, CliError> {
+    require_as(given, configured, bin, false)
+}
+
+fn require_as(
+    given: Option<&str>,
+    configured: &Profiles,
+    bin: &str,
+    adopts: bool,
+) -> Result<ProfileName, CliError> {
     let Some(raw) = given.filter(|g| !g.is_empty()) else {
-        return Err(missing(configured, bin));
+        return Err(missing(configured, bin, adopts));
     };
     let name = ProfileName::parse(raw)?;
     if !configured.contains(&name) {
         let mut remedy = format!("add it with `{bin} profiles add {name}`");
-        if configured.is_empty() {
+        if configured.is_empty() && adopts {
             remedy.push_str(&adopt_hint(bin, name.as_str()));
         }
         return Err(unknown(&name, configured).with_remedy(remedy));
     }
+    // Nothing runs as a profile whose storage the config leaves in doubt.
+    configured.stored(&name)?;
     Ok(name)
 }
 
 /// How to get a first profile. Right after an upgrade there is none, and the
 /// sign-in from before profiles is still there: `profiles add` alone would
 /// leave it, and whatever the CLI keeps with it, behind unused.
-fn first_profile(bin: &str) -> String {
-    format!(
-        "add one with `{bin} profiles add <NAME>`{}",
+fn first_profile(bin: &str, adopts: bool) -> String {
+    let adopt = if adopts {
         adopt_hint(bin, "<NAME>")
-    )
+    } else {
+        String::new()
+    };
+    format!("add one with `{bin} profiles add <NAME>`{adopt}")
 }
 
 fn adopt_hint(bin: &str, name: &str) -> String {
@@ -318,11 +492,12 @@ fn adopt_hint(bin: &str, name: &str) -> String {
     )
 }
 
-fn missing(configured: &Profiles, bin: &str) -> CliError {
+fn missing(configured: &Profiles, bin: &str, adopts: bool) -> CliError {
     let base = "this command acts on an account and needs `--profile <NAME>`; \
                 there is no default profile";
     if configured.is_empty() {
-        CliError::Usage(format!("{base}; no profile is configured")).with_remedy(first_profile(bin))
+        CliError::Usage(format!("{base}; no profile is configured"))
+            .with_remedy(first_profile(bin, adopts))
     } else {
         CliError::Usage(format!("{base}; profiles: {}", configured.joined()))
             .with_remedy(format!("pass one, e.g. `{bin} --profile <NAME> …`"))
@@ -400,258 +575,4 @@ pub struct ProfileEntry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn name(s: &str) -> ProfileName {
-        ProfileName::parse(s).unwrap()
-    }
-
-    fn two() -> Profiles {
-        let mut p = Profiles::new();
-        p.add(name("adult2"));
-        p.add(name("adult1"));
-        p
-    }
-
-    #[test]
-    fn names_are_lowercase_letters_digits_dash_and_underscore() {
-        for ok in [
-            "adult1",
-            "a",
-            "1st",
-            "kid_one",
-            "kid-one",
-            &"x".repeat(MAX_LEN),
-        ] {
-            assert!(ProfileName::parse(ok).is_ok(), "{ok}");
-        }
-        for bad in [
-            "",
-            "Adult1",
-            "adult 1",
-            "a/b",
-            "a%2Fb",
-            "-a",
-            "_a",
-            "é",
-            &"x".repeat(MAX_LEN + 1),
-        ] {
-            let err = ProfileName::parse(bad).unwrap_err();
-            assert_eq!(err.exit_code(), 2, "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_missing_profile_is_exit_2_and_lists_the_configured_ones() {
-        for given in [None, Some("")] {
-            let err = require(given, &two(), "ex").unwrap_err();
-            assert_eq!(err.exit_code(), 2);
-            let text = err.to_string();
-            assert!(text.contains("--profile <NAME>"), "{text}");
-            assert!(text.contains("no default profile"), "{text}");
-            assert!(text.contains("profiles: adult1, adult2"), "{text}");
-            assert_eq!(err.remedy(), Some("pass one, e.g. `ex --profile <NAME> …`"));
-        }
-    }
-
-    #[test]
-    fn a_lone_profile_is_never_picked() {
-        let mut one = Profiles::new();
-        one.add(name("adult1"));
-        let err = require(None, &one, "ex").unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-        assert!(err.to_string().contains("profiles: adult1"), "{err}");
-    }
-
-    #[test]
-    fn with_none_configured_the_remedy_is_profiles_add() {
-        let err = require(None, &Profiles::new(), "ex").unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-        let remedy = err.remedy().unwrap();
-        assert!(remedy.contains("`ex profiles add <NAME>`"), "{remedy}");
-        assert!(remedy.contains("`ex profiles adopt <NAME>`"), "{remedy}");
-        // A named profile on a CLI that has none: the same choice. Once one
-        // exists, an unknown name is only added.
-        let err = require(Some("owner1"), &Profiles::new(), "ex").unwrap_err();
-        let remedy = err.remedy().unwrap();
-        assert!(remedy.contains("`ex profiles adopt owner1`"), "{remedy}");
-        let mut one = Profiles::new();
-        one.add(ProfileName::parse("owner1").unwrap());
-        let err = require(Some("owner2"), &one, "ex").unwrap_err();
-        assert_eq!(err.remedy(), Some("add it with `ex profiles add owner2`"));
-    }
-
-    #[test]
-    fn the_flag_must_name_a_configured_profile() {
-        let p = two();
-        assert_eq!(require(Some("adult1"), &p, "ex").unwrap(), name("adult1"));
-        let err = require(Some("adult3"), &p, "ex").unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-        assert!(
-            err.to_string()
-                .contains("no profile `adult3`; configured: adult1, adult2"),
-            "{err}"
-        );
-        let err = require(Some("Adult1"), &p, "ex").unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn the_old_environment_variable_is_refused_by_name_and_never_used() {
-        let p = two();
-        let err = resolve_from(None, Some("adult2"), "EX_PROFILE", &p, "ex").unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-        assert!(
-            err.to_string().contains("EX_PROFILE is no longer read"),
-            "{err}"
-        );
-        assert_eq!(err.remedy(), Some("pass `--profile adult2` instead"));
-        assert_eq!(
-            resolve_from(Some("adult1"), Some("adult2"), "EX_PROFILE", &p, "ex").unwrap(),
-            name("adult1")
-        );
-        assert!(resolve_from(None, None, "EX_PROFILE", &p, "ex").is_err());
-    }
-
-    #[test]
-    fn the_flag_parses_globally_and_has_no_environment_fallback() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct Probe {
-            #[command(flatten)]
-            profile: ProfileArg,
-            #[command(subcommand)]
-            cmd: Sub,
-        }
-        #[derive(clap::Subcommand)]
-        enum Sub {
-            Go,
-        }
-        let probe = Probe::try_parse_from(["ex", "go", "--profile", "adult1"]).unwrap();
-        assert!(matches!(probe.cmd, Sub::Go));
-        assert_eq!(probe.profile.require(&two(), "ex").unwrap(), name("adult1"));
-        let probe = Probe::try_parse_from(["ex", "go"]).unwrap();
-        assert!(probe.profile.profile.is_none());
-    }
-
-    #[test]
-    fn rename_keeps_settings_and_refuses_clashes() {
-        let mut p = two();
-        p.set_settings(&name("adult2"), &serde_json::json!({"org": "o"}))
-            .unwrap();
-        p.rename(&name("adult2"), &name("parent")).unwrap();
-        assert_eq!(
-            p.names().map(ProfileName::as_str).collect::<Vec<_>>(),
-            ["adult1", "parent"]
-        );
-        let back: serde_json::Value = p.settings(&name("parent")).unwrap();
-        assert_eq!(back, serde_json::json!({"org": "o"}));
-        assert_eq!(
-            p.rename(&name("adult1"), &name("parent"))
-                .unwrap_err()
-                .exit_code(),
-            2
-        );
-        assert_eq!(
-            p.rename(&name("nobody"), &name("x"))
-                .unwrap_err()
-                .exit_code(),
-            2
-        );
-    }
-
-    #[test]
-    fn the_earlier_sign_in_is_adopted_once_and_found_by_name() {
-        let mut p = two();
-        assert!(p.adopt_legacy(name("adult1"), "token").is_err());
-        assert!(p.adopt_legacy(name("owner1"), "token").unwrap());
-        assert!(!p.adopt_legacy(name("owner1"), "token").unwrap());
-        assert!(p.adopt_legacy(name("other"), "token").is_err());
-        assert_eq!(p.legacy_credential(&name("owner1")), Some("token"));
-        assert_eq!(p.legacy_credential(&name("adult1")), None);
-        assert_eq!(p.legacy_owner(), Some(&name("owner1")));
-        #[derive(Serialize, Deserialize, Default, PartialEq, Debug)]
-        #[serde(deny_unknown_fields)]
-        struct Strict {
-            org: Option<String>,
-        }
-        p.set_settings(
-            &name("owner1"),
-            &Strict {
-                org: Some("o".into()),
-            },
-        )
-        .unwrap();
-        assert_eq!(p.legacy_credential(&name("owner1")), Some("token"));
-        assert_eq!(
-            p.settings::<Strict>(&name("owner1"))
-                .unwrap()
-                .org
-                .as_deref(),
-            Some("o")
-        );
-        p.set_settings(
-            &name("owner1"),
-            &serde_json::json!({ LEGACY_KEY: "elsewhere" }),
-        )
-        .unwrap();
-        assert_eq!(p.legacy_credential(&name("owner1")), Some("token"));
-        p.rename(&name("owner1"), &name("owner")).unwrap();
-        assert_eq!(p.legacy_credential(&name("owner")), Some("token"));
-    }
-
-    #[test]
-    fn profiles_keep_settings_and_serialise_as_an_object() {
-        #[derive(Serialize, Deserialize, Default, PartialEq, Debug)]
-        struct Settings {
-            org: Option<String>,
-        }
-        let mut p = two();
-        assert!(!p.add(name("adult1")));
-        p.set_settings(
-            &name("adult2"),
-            &Settings {
-                org: Some("o-1".into()),
-            },
-        )
-        .unwrap();
-        let json = serde_json::to_string(&p).unwrap();
-        assert_eq!(json, r#"{"adult1":{},"adult2":{"org":"o-1"}}"#);
-        let back: Profiles = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            back.settings::<Settings>(&name("adult2"))
-                .unwrap()
-                .org
-                .as_deref(),
-            Some("o-1")
-        );
-        assert_eq!(
-            back.settings::<Settings>(&name("adult1")).unwrap(),
-            Settings::default()
-        );
-        assert!(serde_json::from_str::<Profiles>(r#"{"Bad":{}}"#).is_err());
-        assert!(p.remove(&name("adult1")) && !p.remove(&name("adult1")));
-        assert!(p
-            .set_settings(&name("adult1"), &Settings::default())
-            .is_err());
-    }
-
-    #[test]
-    fn the_list_document_is_fixed() {
-        let json = serde_json::to_value(two().list()).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "schema": "profile-list/v1",
-                "profiles": [{"name": "adult1"}, {"name": "adult2"}]
-            })
-        );
-        let empty = serde_json::to_value(Profiles::new().list()).unwrap();
-        assert_eq!(
-            empty,
-            serde_json::json!({"schema": "profile-list/v1", "profiles": []})
-        );
-    }
-}
+mod tests;

@@ -35,11 +35,12 @@ use std::sync::Arc;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
+use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::KeyStore;
 use pk_cli_auth::{key, AuthStatus, KeyArgs, LoginArgs, LogoutArgs, SetCredentialArgs};
 use pk_cli_browser::{BrowserArgs, BrowserError, Capture, Captured, Confirm, HostRule, Launch};
-use pk_cli_config::profile::command::{update_in, Change, ProfileHost, ProfilesCommand};
-use pk_cli_config::profile::{ProfileArg, ProfileName, Profiles};
+use pk_cli_config::profile::command::{update_in, Change, DropEntry, ProfileHost, ProfilesCommand};
+use pk_cli_config::profile::{ProfileArg, Profiles, StorageName, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::{confirm, output, resolve, CliError, CommonArgs};
@@ -322,15 +323,33 @@ struct Config {
 
 /// The keychain account a profile's credential is kept under: the account
 /// the CLI used before it had profiles, for the profile that adopted it, so
-/// its grant carries over; else `<profile>/<username>`. A CLI with a vault
-/// uses `pk_cli_auth::profile::Slot` instead, which keeps every profile but
-/// an adopted one in the vault and so adds no keychain item per profile.
-fn credential_account(cfg: &Config, profile: &ProfileName) -> String {
-    let user = cfg.username.clone().unwrap_or_else(|| "demo".into());
-    match cfg.profiles.legacy_credential(profile) {
+/// its grant carries over; else `<storage name>/<username>`, which a rename
+/// leaves as it is. A CLI with a vault uses `pk_cli_auth::profile::Slot`
+/// instead, which keeps every profile but an adopted one in the vault and so
+/// adds no keychain item per profile.
+fn credential_account(cfg: &Config, profile: &StoredProfile) -> String {
+    let user = cfg.username.as_deref().unwrap_or("demo");
+    match profile.legacy_credential() {
         Some(legacy) => legacy.to_string(),
-        None => format!("{profile}/{user}"),
+        None => profile.storage().entry(user),
     }
+}
+
+/// Store a sign-in, unless its profile was removed while it ran.
+fn store_credential(
+    store: &ConfigStore,
+    creds: &dyn KeyStore,
+    lock: &RefreshLock,
+    profile: &StoredProfile,
+    account: &str,
+    secret: &pk_cli_secrets::Secret,
+) -> Result<(), CliError> {
+    pk_cli_auth::profile::store_signin(
+        lock,
+        || Ok(store.load::<Config>()?.profiles),
+        profile,
+        |_name| creds.set(account, secret),
+    )
 }
 
 /// The `profiles` command's view of this CLI: profiles in its config, and
@@ -338,9 +357,13 @@ fn credential_account(cfg: &Config, profile: &ProfileName) -> String {
 struct Host<'a> {
     store: &'a ConfigStore,
     creds: &'a dyn KeyStore,
-    /// Moves the browser profile kept for a profile: under the per-user data
-    /// dir in the binary, under a temp root in the tests.
-    rename_browser: &'a dyn Fn(&str, &str) -> Result<bool, BrowserError>,
+    /// What a sign-in is stored under, so a removal and a sign-in of one
+    /// profile cannot cross. Made when it is needed: it has no place without
+    /// a home directory, and no other change to the profiles needs it.
+    lock: &'a dyn Fn() -> Result<RefreshLock, CliError>,
+    /// Removes the browser profile kept for a profile: under the per-user
+    /// data dir in the binary, under a temp root in the tests.
+    forget_browser: &'a dyn Fn(&StorageName) -> Result<bool, BrowserError>,
 }
 
 impl ProfileHost for Host<'_> {
@@ -361,30 +384,12 @@ impl ProfileHost for Host<'_> {
     fn update(&self, change: Change<'_>) -> Result<(), CliError> {
         update_in(self.store, |cfg: &mut Config| &mut cfg.profiles, change)
     }
-    fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
+    fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
         // The browser profile first: it is the step that refuses (a Chrome
-        // still open on it), and refusing before the credential moves
-        // leaves everything under the old name.
-        (self.rename_browser)(from.as_str(), to.as_str())?;
-        let cfg: Config = self.store.load()?;
-        if cfg.profiles.legacy_credential(from).is_some() {
-            // The adopted item stays where it is: the profile points at it.
-            return Ok(());
-        }
-        let (old, new) = (credential_account(&cfg, from), credential_account(&cfg, to));
-        // Copy, then delete: run again after a failure, it finds the
-        // credential under the new account and only deletes the old one.
-        if let Some(secret) = self.creds.get(&old)? {
-            self.creds.set(&new, &secret)?;
-            self.creds.delete(&old)?;
-        }
-        Ok(())
-    }
-    fn remove_data(&self, name: &ProfileName, legacy: Option<&str>) -> Result<(), CliError> {
-        let cfg: Config = self.store.load()?;
-        let account = legacy.map_or_else(|| credential_account(&cfg, name), str::to_string);
-        self.creds.delete(&account)?;
-        pk_cli_browser::forget_named_profile(BIN, name.as_str())?;
+        // still open on it), and refusing then leaves everything in place.
+        (self.forget_browser)(gone.storage())?;
+        let account = credential_account(&self.store.load()?, gone);
+        (self.lock)()?.forget_then(|| self.creds.delete(&account), drop_entry)?;
         Ok(())
     }
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {
@@ -475,7 +480,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             &Host {
                 store: &store,
                 creds: &creds,
-                rename_browser: &|from, to| pk_cli_browser::rename_named_profile(BIN, from, to),
+                lock: &|| RefreshLock::for_binary(BIN),
+                forget_browser: &|storage| pk_cli_browser::forget_named_profile(BIN, storage),
             },
             &cli.common,
         ),
@@ -486,6 +492,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // the provider call.
             let cfg: Config = store.load()?;
             let profile = cli.profile.require(&cfg.profiles, BIN)?;
+            let profile = cfg.profiles.stored(&profile)?;
             let spec = SecretSpec::new(credential_account(&cfg, &profile))
                 .env("EXAMPLE_CLI_PASSWORD")
                 .op(cfg.op_ref.clone());
@@ -609,7 +616,10 @@ fn auth(
     creds: &CredentialStore,
 ) -> Result<(), CliError> {
     let cfg: Config = store.load()?;
-    let profile = cli.profile.require(&cfg.profiles, BIN)?;
+    // What the command started for: a sign-in checks it again when it stores.
+    let profile = cfg
+        .profiles
+        .stored(&cli.profile.require(&cfg.profiles, BIN)?)?;
     let user = credential_account(&cfg, &profile);
     match cmd {
         AuthCmd::Login(LoginCmd {
@@ -631,10 +641,12 @@ fn auth(
                     "a credential is already stored; pass --overwrite to replace it".into(),
                 ));
             }
+            let lock = RefreshLock::for_binary(BIN)?;
+            lock.before_signin()?;
             if browser.browser {
                 let session = pk_cli_browser::capture(
                     Launch::new(BIN)
-                        .profile_name(profile.as_str())
+                        .profile_name(profile.storage())
                         .url("https://app.example.com/login")
                         // The demo portal keeps its tokens in `localStorage`
                         // (`browser_session`).
@@ -649,7 +661,7 @@ fn auth(
                 // `browser_session`'s confirm hook is where a real CLI
                 // verifies the session with one provider read; it stores
                 // it as one JSON item.
-                creds.set(&user, &session)?;
+                store_credential(store, creds, &lock, &profile, &user, &session)?;
                 eprintln!("session captured from the browser and stored in the OS keychain");
                 return Ok(());
             }
@@ -666,7 +678,7 @@ fn auth(
                 _ => op.clone(),
             };
             let secret = args.source.read_with_op(&op, &OnePassword::new(), prompt)?;
-            creds.set(&user, &secret)?;
+            store_credential(store, creds, &lock, &profile, &user, &secret)?;
             eprintln!("credential stored in the OS keychain");
             Ok(())
         }
@@ -678,7 +690,7 @@ fn auth(
             status.credential_in_keychain = Some(stored);
             status.authenticated = stored;
             status.browser_profile = browser_profile_status(|| {
-                pk_cli_browser::named_profile_exists(BIN, profile.as_str())
+                pk_cli_browser::named_profile_exists(BIN, profile.storage())
             });
             status.emit(cli.common.json);
             Ok(())
@@ -689,7 +701,7 @@ fn auth(
             let keys: Arc<dyn KeyStore> = Arc::new(CredentialStore::for_binary(BIN));
             // `auth key` takes a profile here, so its remedy names one.
             let code = key::check_item(&keys, &user, args, |_| Ok(()))?
-                .in_command(&format!("{BIN} auth key --profile {profile}"))
+                .in_command(&format!("{BIN} auth key --profile {}", profile.name()))
                 .emit(cli.common.json);
             if code != 0 {
                 // The report is the one document; an error would be another.
@@ -699,14 +711,17 @@ fn auth(
         }
         AuthCmd::Logout(args) => {
             if args.forget {
-                creds.delete(&user)?;
-                store.clear()?;
+                // This profile's only: the config holds the others, and where
+                // each one's sign-in is kept.
+                RefreshLock::forget_for_binary(BIN, || creds.delete(&user))?;
             }
             // Last, so a refusal (its window still open) leaves the rest
             // done.
             eprintln!(
                 "{}",
-                logout_browser(|| pk_cli_browser::forget_profile(BIN))?
+                logout_browser(|| {
+                    pk_cli_browser::forget_named_profile(BIN, profile.storage())
+                })?
             );
             Ok(())
         }
@@ -716,8 +731,10 @@ fn auth(
                     "a credential is already stored; pass --overwrite to replace it".into(),
                 ));
             }
+            let lock = RefreshLock::for_binary(BIN)?;
+            lock.before_signin()?;
             let secret = args.source.read(None)?;
-            creds.set(&user, &secret)?;
+            store_credential(store, creds, &lock, &profile, &user, &secret)?;
             eprintln!("credential stored");
             Ok(())
         }
@@ -727,7 +744,7 @@ fn auth(
 /// `auth status`'s browser field: whether a `--browser` sign-in keeps a
 /// profile here. `auth status` works whatever state the CLI is in, so a
 /// profile that needs repair is a warning on stderr and leaves the field out.
-/// The check is passed in: the binary binds it to `profile_exists(BIN)`, the
+/// The check is passed in: the binary binds it to `named_profile_exists`, the
 /// tests to `profile_exists_in` under a temp dir, so a test never reads the
 /// owner's real data dir.
 fn browser_profile_status(exists: impl FnOnce() -> Result<bool, BrowserError>) -> Option<bool> {
@@ -743,7 +760,7 @@ fn browser_profile_status(exists: impl FnOnce() -> Result<bool, BrowserError>) -
 /// `auth logout`'s browser step. The profile a `--browser` sign-in keeps
 /// holds the portal's own cookies (its remembered device and session), so a
 /// logout removes it too and the next sign-in starts signed out. The
-/// removal is passed in: the binary binds it to `forget_profile(BIN)`, the
+/// removal is passed in: the binary binds it to `forget_named_profile`, the
 /// tests to `forget_profile_in` under a temp dir, so a test never removes
 /// the owner's real profile. Returns the status line.
 fn logout_browser(forget: impl FnOnce() -> Result<bool, BrowserError>) -> Result<String, CliError> {
@@ -994,75 +1011,92 @@ mod tests {
         }
     }
 
-    fn name(n: &str) -> ProfileName {
-        ProfileName::parse(n).unwrap()
+    fn name(n: &str) -> pk_cli_config::profile::ProfileName {
+        pk_cli_config::profile::ProfileName::parse(n).unwrap()
     }
 
-    fn browser_dir(root: &std::path::Path, profile: &str) -> std::path::PathBuf {
-        root.join(format!("piekstra.{BIN}"))
-            .join(format!("browser-profile-{profile}"))
-    }
-
-    /// `Host::rename_data` moves the browser profile first, for a plain
-    /// profile and an adopted one alike; then a plain profile's credential
-    /// is copied and the old one deleted, and an adopted one's stays where
-    /// it is. A run cut short in the credential step finishes when run again.
+    /// A sign-in stays with its profile through a rename, with nothing moved;
+    /// a new profile under the freed name has none of it; and removing that
+    /// one leaves the renamed one's alone.
     #[test]
-    fn a_rename_moves_the_browser_profile_then_the_credential_and_resumes() {
+    fn a_renamed_profile_keeps_its_sign_in_and_a_new_one_never_gets_it() {
         let tmp = Scratch::new("rename");
         let root = tmp.0.join("browser");
         let store = ConfigStore::new(BIN)
             .with_override(Some(tmp.0.join("config.json")))
             .with_lock_dir(&tmp.0);
-        let mut profiles = Profiles::default();
-        profiles.add(name("work"));
-        profiles.adopt_legacy(name("old"), "demo").unwrap();
-        let cfg = Config {
-            username: Some("demo".into()),
-            profiles,
-            ..Config::default()
-        };
-        store.save(&cfg).unwrap();
-        for p in ["work", "old"] {
-            std::fs::create_dir_all(browser_dir(&root, p)).unwrap();
-        }
         let keys = pk_cli_auth::vault::MemoryKeys::new();
-        keys.set("work/demo", &pk_cli_secrets::Secret::new("work-secret"))
-            .unwrap();
-        keys.set("demo", &pk_cli_secrets::Secret::new("legacy-secret"))
-            .unwrap();
-        let rename =
-            |from: &str, to: &str| pk_cli_browser::rename_named_profile_in(&root, BIN, from, to);
-        let host = Host {
+        let forget =
+            |storage: &StorageName| pk_cli_browser::forget_named_profile_in(&root, BIN, storage);
+        let lock = || Ok(RefreshLock::at(tmp.0.join("refresh.lock")));
+        let host = || Host {
             store: &store,
             creds: &keys,
-            rename_browser: &rename,
+            lock: &lock,
+            forget_browser: &forget,
+        };
+        let run = |cmd: ProfilesCommand| {
+            let common = CommonArgs {
+                json: true,
+                quiet: true,
+                ..CommonArgs::default()
+            };
+            pk_cli_config::profile::command::run(&cmd, &host(), &common)
+        };
+        let add = |n: &str| run(ProfilesCommand::Add { name: n.into() }).unwrap();
+        let account = |n: &str| {
+            let cfg: Config = store.load().unwrap();
+            credential_account(&cfg, &cfg.profiles.stored(&name(n)).unwrap())
         };
 
-        // The keychain is out of reach: the browser profile has moved, the
-        // credential has not, and the error says so.
-        keys.cut_off();
-        assert!(host.rename_data(&name("work"), &name("job")).is_err());
-        assert!(browser_dir(&root, "job").is_dir());
-        assert!(!browser_dir(&root, "work").exists());
-        keys.reconnect();
-        assert!(keys.get("work/demo").unwrap().is_some());
+        add("work");
+        keys.set(
+            &account("work"),
+            &pk_cli_secrets::Secret::new("work-secret"),
+        )
+        .unwrap();
+        run(ProfilesCommand::Rename {
+            from: "work".into(),
+            to: "job".into(),
+        })
+        .unwrap();
+        add("work");
+        let read = |n: &str| {
+            keys.get(&account(n))
+                .unwrap()
+                .map(|s| s.expose().to_string())
+        };
+        assert_eq!(read("job").as_deref(), Some("work-secret"));
+        assert_eq!(read("work"), None);
 
-        // Run again, it finishes: the browser step finds nothing left to
-        // move, and the credential is copied, then the old one deleted.
-        host.rename_data(&name("work"), &name("job")).unwrap();
-        assert_eq!(
-            keys.get("job/demo").unwrap().unwrap().expose(),
-            "work-secret"
+        run(ProfilesCommand::Remove {
+            name: "work".into(),
+            force: true,
+        })
+        .unwrap();
+        assert_eq!(read("job").as_deref(), Some("work-secret"));
+
+        // A sign-in started before its profile was removed stores nothing.
+        let cfg: Config = store.load().unwrap();
+        let signing_in = cfg.profiles.stored(&name("job")).unwrap();
+        let user = credential_account(&cfg, &signing_in);
+        run(ProfilesCommand::Remove {
+            name: "job".into(),
+            force: true,
+        })
+        .unwrap();
+        add("job");
+        let late = store_credential(
+            &store,
+            &keys,
+            &lock().unwrap(),
+            &signing_in,
+            &user,
+            &pk_cli_secrets::Secret::new("late"),
         );
-        assert!(keys.get("work/demo").unwrap().is_none());
-
-        // An adopted profile's browser profile moves; its credential stays.
-        host.rename_data(&name("old"), &name("owner1")).unwrap();
-        assert!(browser_dir(&root, "owner1").is_dir());
-        assert!(!browser_dir(&root, "old").exists());
-        assert_eq!(keys.get("demo").unwrap().unwrap().expose(), "legacy-secret");
-        assert!(keys.get("owner1/demo").unwrap().is_none());
+        assert!(late.unwrap_err().to_string().contains("was removed"));
+        assert!(keys.get(&user).unwrap().is_none());
+        assert_eq!(read("job"), None);
     }
 
     /// `profiles add` in several processes' worth of threads, and another
@@ -1086,7 +1120,8 @@ mod tests {
                     let host = Host {
                         store: &store,
                         creds: &keys,
-                        rename_browser: &|_, _| Ok(false),
+                        lock: &|| Ok(RefreshLock::at(lock_dir.join("refresh.lock"))),
+                        forget_browser: &|_| Ok(false),
                     };
                     let common = CommonArgs {
                         json: true,

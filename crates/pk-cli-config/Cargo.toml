@@ -12,6 +12,8 @@ authors.workspace = true
 
 [dependencies]
 clap = { workspace = true }
+# The random part of a new profile's storage name.
+getrandom = { workspace = true }
 pk-cli-core = { workspace = true, features = ["lock"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1,7 +1,7 @@
 //! Where a profile's credential is kept (DESIGN.md §2.5).
 //!
 //! A profile signed in since profiles existed keeps its credential in the
-//! CLI's [`Vault`] under `<profile>/<entry>`: one keychain item (the vault's
+//! CLI's [`Vault`] under `<storage name>/<entry>`: one keychain item (the vault's
 //! key) serves every profile, so adding a profile asks the keychain for
 //! nothing new. A profile that adopted the sign-in the CLI kept before it
 //! had profiles (`profiles adopt`) keeps reading that keychain item where it
@@ -12,12 +12,18 @@
 //! let slot = Slot::of(&config.profiles, &name, "session");
 //! let session: Option<Session> = slot.get_json(&keychain, &vault)?;
 //! ```
+//!
+//! The storage name is not the profile's name once the profile was renamed,
+//! and a new profile never has an earlier one's, so a key is never built
+//! from a [`ProfileName`]. An entry [`Slot`] does not cover is
+//! `profiles.stored(&name)?.storage().entry("<entry>")`.
 
-use pk_cli_config::profile::{ProfileName, Profiles};
+use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile};
 use pk_cli_core::CliError;
 use pk_cli_secrets::CredentialStore;
 use serde::{de::DeserializeOwned, Serialize};
 
+use crate::refresh_lock::RefreshLock;
 use crate::vault::Vault;
 
 /// Where one profile's credential lives.
@@ -26,17 +32,29 @@ pub enum Slot {
     /// The keychain item the CLI used before profiles, by account, in the
     /// CLI's own service (`piekstra.<bin>`).
     Keychain(String),
-    /// The vault entry `<profile>/<entry>`.
+    /// The vault entry `<storage name>/<entry>`.
     Vault(String),
 }
 
 impl Slot {
     /// The slot of `name`'s credential: the adopted keychain item when it
-    /// owns one, else the vault entry `<name>/<entry>`.
+    /// owns one, else the vault entry `<storage name>/<entry>`. `name` comes
+    /// from `require` on the same `profiles`. For one that is not configured
+    /// there, the slot is one no profile ever has: a read finds nothing,
+    /// never another profile's sign-in.
     pub fn of(profiles: &Profiles, name: &ProfileName, entry: &str) -> Self {
-        match profiles.legacy_credential(name) {
+        match profiles.stored(name) {
+            Ok(stored) => Self::for_profile(&stored, entry),
+            // No storage name starts with `_`.
+            Err(_) => Slot::Vault(format!("_not-configured/{name}/{entry}")),
+        }
+    }
+
+    /// [`Slot::of`] for a profile already read.
+    pub fn for_profile(stored: &StoredProfile, entry: &str) -> Self {
+        match stored.legacy_credential() {
             Some(account) => Slot::Keychain(account.to_string()),
-            None => Slot::Vault(format!("{name}/{entry}")),
+            None => Slot::Vault(stored.storage().entry(entry)),
         }
     }
 
@@ -72,26 +90,23 @@ impl Slot {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn name(s: &str) -> ProfileName {
-        ProfileName::parse(s).unwrap()
-    }
-
-    #[test]
-    fn an_adopted_profile_reads_its_old_item_and_others_the_vault() {
-        let mut p = Profiles::new();
-        p.add(name("adult2"));
-        p.adopt_legacy(name("adult1"), "credentials").unwrap();
-        assert_eq!(
-            Slot::of(&p, &name("adult1"), "session"),
-            Slot::Keychain("credentials".into())
-        );
-        assert_eq!(
-            Slot::of(&p, &name("adult2"), "session"),
-            Slot::Vault("adult2/session".into())
-        );
-    }
+/// Store what `signed_in`'s sign-in or renewal got, under `lock`, only while
+/// the profile it started for is still there: `load` reads the profiles as
+/// they are once the lock is held, and one removed meanwhile, even if added
+/// again, is an error (exit 1) with nothing stored. `store` is given the name
+/// the profile has now, for its messages and its settings; a rename
+/// meanwhile does not move what it stores.
+///
+/// Read `signed_in` ([`Profiles::stored`]) before the sign-in starts. The
+/// lock and its messages are [`RefreshLock::store_signin`]'s.
+pub fn store_signin<T>(
+    lock: &RefreshLock,
+    load: impl FnOnce() -> Result<Profiles, CliError>,
+    signed_in: &StoredProfile,
+    store: impl FnOnce(&ProfileName) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    lock.store_signin(|| store(&load()?.holder(signed_in)?))
 }
+
+#[cfg(test)]
+mod tests;

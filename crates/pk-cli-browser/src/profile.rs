@@ -24,6 +24,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use pk_cli_core::StorageName;
+
 use crate::error::BrowserError;
 
 /// The advice the kept profile's errors end with, to sign in in a scratch
@@ -151,7 +153,7 @@ impl ProfileDir {
     pub fn open_kept(
         root: &Path,
         bin: &str,
-        name: Option<&str>,
+        name: Option<&StorageName>,
         chrome: &Path,
     ) -> Result<Self, BrowserError> {
         let path = kept_profile_path(root, bin, name);
@@ -407,12 +409,8 @@ pub fn forget_profile(bin: &str) -> Result<bool, BrowserError> {
 
 /// [`forget_profile`] for a profile kept under `name`
 /// ([`Launch::profile_name`](crate::Launch::profile_name)): removes that
-/// account's profile and leaves the CLI's others. A `name` a launch would
-/// refuse is [`BrowserError::Invalid`].
-pub fn forget_named_profile(bin: &str, name: &str) -> Result<bool, BrowserError> {
-    if !profile_name_ok(name) {
-        return Err(invalid_name(name));
-    }
+/// account's profile and leaves the CLI's others.
+pub fn forget_named_profile(bin: &str, name: &StorageName) -> Result<bool, BrowserError> {
     forget_in(&default_root()?, bin, Some(name))
 }
 
@@ -428,85 +426,12 @@ pub fn forget_profile_in(root: &Path, bin: &str) -> Result<bool, BrowserError> {
 /// [`forget_named_profile`] under `root` instead of the per-user data dir.
 /// For a CLI's tests only (the `test-util` feature).
 #[cfg(any(test, feature = "test-util"))]
-pub fn forget_named_profile_in(root: &Path, bin: &str, name: &str) -> Result<bool, BrowserError> {
-    if !profile_name_ok(name) {
-        return Err(invalid_name(name));
-    }
+pub fn forget_named_profile_in(
+    root: &Path,
+    bin: &str,
+    name: &StorageName,
+) -> Result<bool, BrowserError> {
     forget_in(root, bin, Some(name))
-}
-
-/// Move the browser profile kept under `from` to `to`, for a CLI's
-/// `profiles rename`, so the account's sign-in at the portal moves with it.
-/// `Ok(false)` when `from` keeps none. Refused when `to` already keeps one,
-/// when either name is one a launch would refuse, and, as
-/// [`forget_named_profile`] refuses, while a sign-in or a Chrome is using
-/// the profile.
-pub fn rename_named_profile(bin: &str, from: &str, to: &str) -> Result<bool, BrowserError> {
-    rename_in(&default_root()?, bin, from, to)
-}
-
-/// [`rename_named_profile`] under `root` instead of the per-user data dir.
-/// For a CLI's tests only (the `test-util` feature).
-#[cfg(any(test, feature = "test-util"))]
-pub fn rename_named_profile_in(
-    root: &Path,
-    bin: &str,
-    from: &str,
-    to: &str,
-) -> Result<bool, BrowserError> {
-    rename_in(root, bin, from, to)
-}
-
-pub(crate) fn rename_in(
-    root: &Path,
-    bin: &str,
-    from: &str,
-    to: &str,
-) -> Result<bool, BrowserError> {
-    for name in [from, to] {
-        if !profile_name_ok(name) {
-            return Err(invalid_name(name));
-        }
-    }
-    let source = kept_profile_path(root, bin, Some(from));
-    let target = kept_profile_path(root, bin, Some(to));
-    if !kept_profile_there(&source, "refusing to move it")? {
-        return Ok(false);
-    }
-    if kept_profile_there(&target, "refusing to replace it")? {
-        return Err(BrowserError::Profile(format!(
-            "a browser profile is kept for `{to}` already ({}); remove it first",
-            target.display()
-        )));
-    }
-    let (run_lock, known) = match lock_for_run(&source)? {
-        RunLock::Acquired(mut held) => {
-            let known = read_record(&mut held.0);
-            (Some(held), known)
-        }
-        RunLock::Busy => {
-            return Err(BrowserError::ProfileInUse(format!(
-                "{}; finish or cancel it, then rename again",
-                held_message(bin, &source, None)
-            )))
-        }
-        RunLock::Unsupported => (None, Vec::new()),
-    };
-    if let Some(pid) = chrome_holder(&source, &known)? {
-        return Err(BrowserError::ProfileInUse(format!(
-            "{}; close that window, then rename again",
-            held_message(bin, &source, Some(pid))
-        )));
-    }
-    drop(run_lock);
-    std::fs::rename(&source, &target).map_err(|e| {
-        BrowserError::Profile(format!(
-            "could not move the browser profile {} to {} ({e})",
-            source.display(),
-            target.display()
-        ))
-    })?;
-    Ok(true)
 }
 
 /// Whether `bin` keeps a browser profile, for a CLI's `auth status`. `Ok(true)`
@@ -526,12 +451,8 @@ pub fn profile_exists(bin: &str) -> Result<bool, BrowserError> {
 }
 
 /// [`profile_exists`] for a profile kept under `name`
-/// ([`Launch::profile_name`](crate::Launch::profile_name)). A `name` a launch
-/// would refuse is [`BrowserError::Invalid`].
-pub fn named_profile_exists(bin: &str, name: &str) -> Result<bool, BrowserError> {
-    if !profile_name_ok(name) {
-        return Err(invalid_name(name));
-    }
+/// ([`Launch::profile_name`](crate::Launch::profile_name)).
+pub fn named_profile_exists(bin: &str, name: &StorageName) -> Result<bool, BrowserError> {
     exists_in(&default_root()?, bin, Some(name))
 }
 
@@ -546,34 +467,29 @@ pub fn profile_exists_in(root: &Path, bin: &str) -> Result<bool, BrowserError> {
 /// [`named_profile_exists`] under `root` instead of the per-user data dir.
 /// For a CLI's tests only (the `test-util` feature).
 #[cfg(any(test, feature = "test-util"))]
-pub fn named_profile_exists_in(root: &Path, bin: &str, name: &str) -> Result<bool, BrowserError> {
-    if !profile_name_ok(name) {
-        return Err(invalid_name(name));
-    }
+pub fn named_profile_exists_in(
+    root: &Path,
+    bin: &str,
+    name: &StorageName,
+) -> Result<bool, BrowserError> {
     exists_in(root, bin, Some(name))
-}
-
-pub(crate) fn invalid_name(name: &str) -> BrowserError {
-    BrowserError::Invalid(format!(
-        "browser profile name `{name}` must be 1 to 64 ASCII letters, digits, `-` or `_`"
-    ))
 }
 
 /// `<root>/piekstra.<bin>/browser-profile`, or
 /// `browser-profile-<`[`name_dir`]`(name)>` for a named profile. `bin` is
-/// made filesystem-safe; `name` must already have passed
-/// [`profile_name_ok`].
-pub(crate) fn kept_profile_path(root: &Path, bin: &str, name: Option<&str>) -> PathBuf {
+/// made filesystem-safe; a [`StorageName`] holds nothing a path could climb
+/// out with.
+pub(crate) fn kept_profile_path(root: &Path, bin: &str, name: Option<&StorageName>) -> PathBuf {
     let leaf = match name {
         None => KEPT_PROFILE.to_string(),
-        Some(name) => format!("{KEPT_PROFILE}-{}", name_dir(name)),
+        Some(name) => format!("{KEPT_PROFILE}-{}", name_dir(name.as_str())),
     };
     root.join(format!("piekstra.{}", fs_safe(bin))).join(leaf)
 }
 
 /// A profile name as a directory name that stays distinct on a filesystem
 /// that folds case (APFS and NTFS do by default): lowercase letters, digits,
-/// `-` and `_` stay as they are, and each uppercase letter becomes `+` and
+/// `-`, `_` and `.` stay as they are, and each uppercase letter becomes `+` and
 /// its lowercase, so `Alice` is `+alice` and `alice` is `alice`. A name never
 /// holds a `+` and the result holds no uppercase, so two names never share
 /// a directory, whether or not the filesystem tells case apart.
@@ -590,24 +506,17 @@ pub(crate) fn name_dir(name: &str) -> String {
     out
 }
 
-/// A profile name is 1 to 64 ASCII letters, digits, `-` or `_`; upper and
-/// lower case are told apart ([`name_dir`]). The account name is checked,
-/// never rewritten into another name, so two names can never map onto one
-/// profile.
-pub(crate) fn profile_name_ok(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
 /// Remove `bin`'s kept profile under `root` (the default one, or `name`'s).
 /// `Ok(false)` when there was none. Refused when the path is a symlink, is
 /// not a directory or is another user's, and while a sign-in or a running
 /// Chrome (a program the profile's record names, or one named like the
 /// Chromium family) is using the profile. Removes the profile directory
 /// only, never its parent or anything a link in it points to.
-pub(crate) fn forget_in(root: &Path, bin: &str, name: Option<&str>) -> Result<bool, BrowserError> {
+pub(crate) fn forget_in(
+    root: &Path,
+    bin: &str,
+    name: Option<&StorageName>,
+) -> Result<bool, BrowserError> {
     let path = kept_profile_path(root, bin, name);
     if !kept_profile_there(&path, "refusing to remove it")? {
         return Ok(false);
@@ -647,7 +556,11 @@ pub(crate) fn forget_in(root: &Path, bin: &str, name: Option<&str>) -> Result<bo
 
 /// Whether `bin`'s kept profile is there under `root`, with the refusals of
 /// [`forget_in`]. No lock, nothing created.
-pub(crate) fn exists_in(root: &Path, bin: &str, name: Option<&str>) -> Result<bool, BrowserError> {
+pub(crate) fn exists_in(
+    root: &Path,
+    bin: &str,
+    name: Option<&StorageName>,
+) -> Result<bool, BrowserError> {
     kept_profile_there(&kept_profile_path(root, bin, name), "refusing to use it")
 }
 
