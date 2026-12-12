@@ -40,8 +40,8 @@
 //!   the provider needs up to "a code was sent" and returns the in-flight
 //!   session; `redeem` presents a code against that session.
 //! - A [`ParkingSlot`]: where the parked login lives. [`KeychainSlot`] is one
-//!   keychain item; a CLI with a one-item credential bundle implements the
-//!   trait over its bundle instead.
+//!   keychain item and [`VaultSlot`] an entry of the CLI's vault; a CLI with a
+//!   one-item credential bundle implements the trait over its bundle instead.
 //! - Optionally a [`Mailbox`] and the [`MailQuery`] naming the provider's
 //!   code email.
 //!
@@ -83,8 +83,8 @@ use pk_cli_core::CliError;
 pub use code::{extract_code, CodeArgs, CodeShape, OtpCode};
 pub use mailbox::{GroMailbox, MailQuery, Mailbox, ZmailMailbox};
 pub use park::{
-    check_slot_contract, KeychainSlot, MemorySlot, ParkedLogin, ParkingSlot, DEFAULT_MAX_AGE_SECS,
-    DEFAULT_MAX_REJECTED,
+    check_slot_contract, KeychainSlot, MemorySlot, ParkedLogin, ParkingSlot, VaultSlot,
+    DEFAULT_MAX_AGE_SECS, DEFAULT_MAX_REJECTED,
 };
 
 /// What the provider said when it sent a code.

@@ -277,6 +277,21 @@ pub trait ProfileHost {
     /// already.
     fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError>;
 
+    /// Whether the CLI ends a sign-in at its provider when it removes one. Then
+    /// the question of `profiles leftovers --remove` says that another
+    /// `--config` with a profile stored there is signed out as well.
+    fn ends_signins(&self) -> bool {
+        false
+    }
+
+    /// An error of [`leftovers`](Self::leftovers) or
+    /// [`remove_leftover`](Self::remove_leftover) in this CLI's words: for a
+    /// lost vault key (`pk_cli_auth::vault::KEY_UNUSABLE`) the CLI's own command
+    /// as the remedy, as its other commands give it.
+    fn leftovers_failure(&self, e: CliError) -> CliError {
+        e
+    }
+
     /// Where the CLI kept its one sign-in before it had profiles (a keychain
     /// account, a vault entry), when it holds one; `None` when it holds none
     /// or never had one. Look without raising a keychain dialog where the

@@ -411,6 +411,8 @@ impl ProfileHost for Host<'_> {
         remove_with_browser(
             &(self.lock)()?,
             gone,
+            // Its credential is a keychain item, deleted by name.
+            || self.creds.reach().failure().map_or(Ok(()), Err),
             self.forget_browser,
             || self.creds.delete(&account),
             drop_entry,

@@ -220,7 +220,40 @@ pub struct MemoryKeys {
     writes: Mutex<usize>,
     /// Why the store is out of reach, while [`MemoryKeys::cut_off`] holds.
     cut_off: Mutex<Option<String>>,
+    /// How reads are refused, and whether only the next one is.
+    refusing: Mutex<Option<(Refusal, bool)>>,
 }
+
+/// How [`MemoryKeys::refuse`] does not give what it holds. With
+/// [`MemoryKeys::cut_off`] these are the ways a key is not given though nothing
+/// is lost; a CLI's tests run its sign-in, logout and removal against each and
+/// find nothing changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The dialog was denied: exit 1.
+    Denied,
+    /// macOS refused the read, as `auth key` reports it: exit 3.
+    Refused,
+    /// Nobody answered the dialog: exit 3.
+    Unanswered,
+}
+
+impl Refusal {
+    pub const ALL: [Refusal; 3] = [Self::Denied, Self::Refused, Self::Unanswered];
+
+    fn error(self) -> CliError {
+        match self {
+            Self::Denied => key::not_read(CliError::Keychain(
+                "reading credential: the dialog was denied".into(),
+            )),
+            Self::Refused => key::refused(REFUSED_STATUS),
+            Self::Unanswered => waiting_for_keychain(),
+        }
+    }
+}
+
+/// `errSecUserCanceled`, for [`Refusal::Refused`].
+const REFUSED_STATUS: i32 = -128;
 
 impl MemoryKeys {
     pub fn new() -> Self {
@@ -252,9 +285,34 @@ impl MemoryKeys {
             Some("the keychain search list does not read: status -50".into());
     }
 
-    /// Bring a store [`cut_off`](Self::cut_off) back, its items as they were.
+    /// Bring a store [`cut_off`](Self::cut_off) back, its items as they were,
+    /// and end [`refuse`](Self::refuse).
     pub fn reconnect(&self) {
         *self.cut_off.lock().unwrap() = None;
+        *self.refusing.lock().unwrap() = None;
+    }
+
+    /// Refuse every read as `how`, keeping the items, until
+    /// [`reconnect`](Self::reconnect). [`KeyStore::get_quiet`] then answers
+    /// that a person is needed, as macOS does before its dialog. An item that is
+    /// not there is still answered as absent: macOS raises no dialog for one.
+    pub fn refuse(&self, how: Refusal) {
+        *self.refusing.lock().unwrap() = Some((how, false));
+    }
+
+    /// Refuse the next read as `how` and give the one after it, as with a
+    /// dialog that is denied and then allowed.
+    pub fn refuse_next(&self, how: Refusal) {
+        *self.refusing.lock().unwrap() = Some((how, true));
+    }
+
+    fn refusal(&self) -> Option<Refusal> {
+        let mut refusing = self.refusing.lock().unwrap();
+        let (how, once) = (*refusing)?;
+        if once {
+            *refusing = None;
+        }
+        Some(how)
     }
 
     fn reached(&self) -> Result<(), CliError> {
@@ -269,7 +327,11 @@ impl KeyStore for MemoryKeys {
     fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
         *self.reads.lock().unwrap() += 1;
         self.reached()?;
-        Ok(self.items.lock().unwrap().get(account).map(Secret::new))
+        let item = self.items.lock().unwrap().get(account).map(Secret::new);
+        match item.is_some().then(|| self.refusal()).flatten() {
+            Some(how) => Err(how.error()),
+            None => Ok(item),
+        }
     }
 
     fn set(&self, account: &str, value: &Secret) -> Result<(), CliError> {
@@ -288,10 +350,25 @@ impl KeyStore for MemoryKeys {
     }
 
     fn get_quiet(&self, account: &str) -> Result<QuietRead, CliError> {
+        let there = self.items.lock().unwrap().contains_key(account);
+        if there && self.refusing.lock().unwrap().is_some() {
+            return Ok(QuietRead::NeedsPerson);
+        }
         Ok(match self.get(account)? {
             Some(item) => QuietRead::Found(item),
             None => QuietRead::Absent,
         })
+    }
+
+    fn get_asking(&self, account: &str) -> Result<AskedRead, CliError> {
+        match self.get(account) {
+            Ok(Some(item)) => Ok(AskedRead::Found(item)),
+            Ok(None) => Ok(AskedRead::Absent),
+            Err(e) if e == Refusal::Refused.error() => Ok(AskedRead::Refused {
+                status: REFUSED_STATUS,
+            }),
+            Err(e) => Err(e),
+        }
     }
 
     fn reach(&self) -> Reach {
@@ -466,7 +543,7 @@ pub enum QuietLoad {
 impl QuietLoad {
     /// What a CLI that stops on this answer fails with, so that every CLI
     /// says the same and exits the same: exit 3 for
-    /// [`NeedsPerson`](Self::NeedsPerson) (reason `credential_unreadable`)
+    /// [`NeedsPerson`](Self::NeedsPerson) (reason `key_not_read`)
     /// and [`EmptyLocked`](Self::EmptyLocked) (reason `no_credential`), 1
     /// for [`Missing`](Self::Missing) and
     /// [`Unsupported`](Self::Unsupported). `None` where the vault can be
@@ -538,6 +615,55 @@ struct Pending {
 enum Settled {
     Idle,
     Waiting,
+}
+
+/// What is stored for a sign-in. A read that answers none of these is an
+/// error, and the error means that the keychain did not give it
+/// ([`CliError::key_not_given`]): nothing is lost, and the same command can do
+/// it all later. So a command that removes or replaces a sign-in may go on
+/// with each of these, and stops on an error with nothing changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held<T> {
+    /// Nothing is stored.
+    Nothing,
+    Is(T),
+    /// Something is stored that can never be read: the vault's key is gone or is
+    /// no key ([`KEY_UNUSABLE`]), or the entry itself does not decrypt or parse
+    /// ([`Reason::CredentialUnreadable`]). It can only be replaced or removed.
+    Lost(CliError),
+}
+
+impl<T> Held<T> {
+    /// For a command that needs the sign-in: `None` with nothing stored, and the
+    /// error of one that is lost.
+    pub fn into_result(self) -> Result<Option<T>, CliError> {
+        match self {
+            Self::Nothing => Ok(None),
+            Self::Is(held) => Ok(Some(held)),
+            Self::Lost(e) => Err(e),
+        }
+    }
+
+    /// The error of a lost one, in the CLI's own words: the command that mends
+    /// it.
+    pub fn map_lost(self, say: impl FnOnce(CliError) -> CliError) -> Self {
+        match self {
+            Self::Lost(e) => Self::Lost(say(e)),
+            kept => kept,
+        }
+    }
+}
+
+/// What [`Vault::read_key`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyState {
+    /// The vault has no entry, so nothing was read: the first write makes a key.
+    NoEntries,
+    /// The key is in this vault's cache.
+    Read,
+    /// The vault has entries, and its key is gone or is no key
+    /// ([`KEY_UNUSABLE`]).
+    Lost(CliError),
 }
 
 /// An entry [`Vault::take`] deleted, still sealed.
@@ -697,24 +823,26 @@ impl Vault {
             return Ok(QuietLoad::Loaded);
         }
         let id = self.current_id()?;
-        Ok(match self.keys.get_quiet(KEY_ACCOUNT)? {
-            QuietRead::Found(item) => {
-                *cached = Some(Cached {
-                    key: parse_key(&item)?,
-                    id,
-                });
-                QuietLoad::Loaded
-            }
-            QuietRead::Absent if self.entry_files()?.is_empty() => QuietLoad::Empty,
-            QuietRead::AbsentLocked if self.entry_files()?.is_empty() => QuietLoad::EmptyLocked,
-            QuietRead::Absent | QuietRead::AbsentLocked => {
-                self.refuse_unreachable()?;
-                QuietLoad::Missing
-            }
-            QuietRead::NeedsPerson => QuietLoad::NeedsPerson,
-            // `Unsupported`, as any answer not known here is taken to be.
-            _ => QuietLoad::Unsupported,
-        })
+        Ok(
+            match self.keys.get_quiet(KEY_ACCOUNT).map_err(key::not_read)? {
+                QuietRead::Found(item) => {
+                    *cached = Some(Cached {
+                        key: parse_key(&item)?,
+                        id,
+                    });
+                    QuietLoad::Loaded
+                }
+                QuietRead::Absent if self.entry_files()?.is_empty() => QuietLoad::Empty,
+                QuietRead::AbsentLocked if self.entry_files()?.is_empty() => QuietLoad::EmptyLocked,
+                QuietRead::Absent | QuietRead::AbsentLocked => {
+                    self.refuse_unreachable()?;
+                    QuietLoad::Missing
+                }
+                QuietRead::NeedsPerson => QuietLoad::NeedsPerson,
+                // `Unsupported`, as any answer not known here is taken to be.
+                _ => QuietLoad::Unsupported,
+            },
+        )
     }
 
     /// `auth key`: read the vault's key from the keychain once, past this
@@ -748,7 +876,7 @@ impl Vault {
     /// `id`, the vault's key id read before this call.
     fn fetch_key(&self, id: &Option<String>) -> KeyRead {
         let Some(bound) = self.read_bound else {
-            return self.read_key();
+            return self.ask_for_key();
         };
         let rx = self.spawn_read();
         match rx.recv_timeout(bound) {
@@ -757,9 +885,9 @@ impl Vault {
                 *self.loading.lock().unwrap() = Some(Pending { id: id.clone(), rx });
                 Err(waiting_for_keychain())
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CliError::Keychain(
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(key::not_read(CliError::Keychain(
                 "the keychain read of the vault's key ended without an answer".into(),
-            )),
+            ))),
         }
     }
 
@@ -823,6 +951,87 @@ impl Vault {
                 .ok_or_else(|| unreadable(path))?,
         };
         Ok(Secret::new(plain.value))
+    }
+
+    /// The entry `name` as nothing, held or lost ([`Held`]). `parse` gives
+    /// `None` for one that does not read, which is lost, and an error for one
+    /// that is not lost though this build cannot use it, as one a newer release
+    /// wrote: that error is returned, and nothing may be removed over it.
+    /// Otherwise an error is the keychain's, not having given the key, or the
+    /// file's that could not be opened.
+    ///
+    /// It reads the key only when the entry is there. A command that is to
+    /// store something asks [`before_signin`](Self::before_signin) as well:
+    /// another profile's entry needs the key too.
+    pub fn held<T>(
+        &self,
+        name: &str,
+        parse: impl FnOnce(&Secret) -> Result<Option<T>, CliError>,
+    ) -> Result<Held<T>, CliError> {
+        Ok(match self.get(name) {
+            Ok(None) => Held::Nothing,
+            Ok(Some(secret)) => match parse(&secret)? {
+                Some(held) => Held::Is(held),
+                None => Held::Lost(damaged()),
+            },
+            Err(e) if is_lost(&e) => Held::Lost(e),
+            Err(e) => return Err(e),
+        })
+    }
+
+    /// [`held`](Self::held) of an entry kept as JSON
+    /// ([`put_json`](Self::put_json)). JSON that is not a `T` is lost, so a CLI
+    /// whose entries have a format that can be newer than it is uses `held`.
+    pub fn held_json<T: DeserializeOwned>(&self, name: &str) -> Result<Held<T>, CliError> {
+        self.held(
+            name,
+            |secret| Ok(serde_json::from_str(secret.expose()).ok()),
+        )
+    }
+
+    /// Read the key into the cache when the vault has any entry, and say
+    /// whether it is lost. For a command that removes: it goes on with each
+    /// answer and stops on an error, which is the keychain's not having given
+    /// the key. Ask before anything is removed and outside the locks, since the
+    /// read can wait on a dialog. With no entry nothing is read: a locked
+    /// keychain is no error, and only one out of reach is (exit 5).
+    pub fn read_key(&self) -> Result<KeyState, CliError> {
+        if self.entry_files()?.is_empty() {
+            self.refuse_unreachable()?;
+            return Ok(KeyState::NoEntries);
+        }
+        match self.read_side_key() {
+            Ok(Some(_)) => Ok(KeyState::Read),
+            Ok(None) => match self.lost_key() {
+                e if is_lost(&e) => Ok(KeyState::Lost(e)),
+                e => Err(e),
+            },
+            Err(e) if is_lost(&e) => Ok(KeyState::Lost(e)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a sign-in could be stored, asked before it starts: before a
+    /// browser opens, a password is read or a code is sent. It reads the key
+    /// wherever there is one, also with no entry left, since a logout leaves the
+    /// key and the write would read it then; that write asks nothing more. With
+    /// no key yet nothing is made, and a first-ever sign-in raises no dialog,
+    /// except that a locked keychain may ask to be unlocked. A lost key is an
+    /// error: no entry is written while there are ones it cannot read.
+    pub fn before_signin(&self) -> Result<(), CliError> {
+        self.refuse_unreachable()?;
+        match self.read_side_key()? {
+            Some(_) => Ok(()),
+            None if self.entry_files()?.is_empty() => Ok(()),
+            None => Err(self.lost_key()),
+        }
+    }
+
+    /// Exit 5 when the keychain is out of reach: [`delete`](Self::delete) would
+    /// refuse then. It reads nothing and raises no dialog, for a removal that
+    /// needs no key.
+    pub fn reachable(&self) -> Result<(), CliError> {
+        self.refuse_unreachable()
     }
 
     /// Store `value` under `name`, replacing what was there.
@@ -1184,6 +1393,8 @@ impl Vault {
                     e.line(),
                     e.column()
                 ))
+                .because(Reason::CredentialUnreadable)
+                .with_remedy(REMEDY_DELETE_ENTRY)
             })
     }
 
@@ -1422,7 +1633,7 @@ impl Vault {
             .collect())
     }
 
-    fn read_key(&self) -> KeyRead {
+    fn ask_for_key(&self) -> KeyRead {
         read_key_from(&*self.keys)
     }
 
@@ -1538,12 +1749,14 @@ fn unreadable(path: &Path) -> CliError {
         "the vault entry {} does not decrypt with this vault's key",
         path.display()
     ))
+    .because(Reason::CredentialUnreadable)
     .with_remedy(REMEDY_DELETE_ENTRY)
 }
 
 /// The vault's key as `keys` holds it, or `None` when it holds none.
 fn read_key_from(keys: &dyn KeyStore) -> KeyRead {
-    keys.get(KEY_ACCOUNT)?
+    keys.get(KEY_ACCOUNT)
+        .map_err(key::not_read)?
         .map(|item| parse_key(&item))
         .transpose()
 }
@@ -1557,6 +1770,18 @@ fn parse_key(item: &Secret) -> Result<Key, CliError> {
     let mut key: Key = Zeroizing::new([0u8; 32]);
     unhex(&item.key, key.as_mut()).ok_or_else(bad_key)?;
     Ok(key)
+}
+
+/// The error of an entry that decrypts and is not what the CLI stores.
+pub(crate) fn damaged() -> CliError {
+    CliError::Other("what is stored does not read".into())
+        .because(Reason::CredentialUnreadable)
+        .with_remedy(REMEDY_DELETE_ENTRY)
+}
+
+/// Whether `e`, of a read here, says that what is stored can never be read.
+fn is_lost(e: &CliError) -> bool {
+    matches!(e.reason(), Some(r) if r == KEY_UNUSABLE || r == Reason::CredentialUnreadable)
 }
 
 fn waiting_for_keychain() -> CliError {

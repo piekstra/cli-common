@@ -15,11 +15,11 @@ use std::time::Duration;
 use clap::{Args, Subcommand, ValueEnum};
 use pk_cli_auth::oauth::{self, AuthorizationCodeFlow, OAuthClient, TokenSet};
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_auth::vault::{TakenEntry, Vault};
+use pk_cli_auth::sign_out::SignOut;
+use pk_cli_auth::vault::Vault;
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
 use pk_cli_config::profile::ProfileName;
 use pk_cli_core::{block_on, confirm, output, CliError, Reason};
-use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
 use super::account::{now, Account, FixedToken};
@@ -535,6 +535,13 @@ impl DriveCli {
             lock: RefreshLock::at(self.lock_path.clone()),
             endpoints: self.endpoints.clone(),
             profiles: self.store.path().to_path_buf(),
+            // A record that does not read is refused where it is needed.
+            account: self
+                .store
+                .get(profile)
+                .ok()
+                .flatten()
+                .and_then(|record| record.account),
         }
     }
 
@@ -710,6 +717,9 @@ impl DriveCli {
         };
         let lock = RefreshLock::at(self.lock_path.clone());
         lock.before_signin()?;
+        self.vault
+            .before_signin()
+            .map_err(|e| account.in_commands(e))?;
         let scope_text = scopes.iter().map(|s| s.url()).collect::<Vec<_>>().join(" ");
         let mut flow =
             AuthorizationCodeFlow::new(&self.bin, &self.endpoints.authorize, client.client_id())
@@ -1079,9 +1089,10 @@ impl DriveCli {
     /// when asked. Whether it was signed in, and whether the grant was
     /// revoked.
     ///
-    /// The entries are deleted whether or not the lock is free
-    /// ([`RefreshLock::forget`]), and before the revocation starts: reading
-    /// the key for that can wait on a dialog, and the request on the network.
+    /// The order is [`SignOut`]'s: a key that is not given stops a revocation
+    /// with nothing changed, the grant is revoked while the sign-in is still
+    /// stored, and the entries are deleted whether or not the lock is free and
+    /// whether or not Google could be told.
     /// What each combination of the two reports: [`grant_note`] on stderr and
     /// [`logout_result`].
     fn sign_out(
@@ -1100,56 +1111,61 @@ impl DriveCli {
             .flatten()
             .and_then(|record| record.account);
         let lock = RefreshLock::at(self.lock_path.clone());
-        let taken = RefCell::new(None);
-        let mut done = lock.forget(|| {
-            let signed_in = if revoke {
-                let token = self.vault.take(&token_entry(name))?;
-                let signed_in = token.is_some();
-                // A second pass that finds nothing keeps the first's.
-                if signed_in {
-                    taken.replace(token);
-                }
-                signed_in
-            } else {
-                self.vault.delete(&token_entry(name))?
-            };
-            if forget {
-                self.vault.delete(&client_entry(name))?;
-            }
-            Ok(signed_in)
+        let entry = token_entry(name);
+        let grant = RefCell::new(match revoke {
+            true => Grant::NothingStored,
+            false => Grant::NotAsked,
         });
-        // Opened before the key may go.
-        let token = match taken.take() {
-            Some(token) => self.refresh_token_of(&token),
-            None => Ok(None),
-        };
+        let done = SignOut {
+            lock: &lock,
+            // The key is read for a revocation alone: without one, what is
+            // stored goes whether or not it can be read.
+            read: &|| match revoke {
+                true => Ok(vec![self.vault.held_json::<TokenSet>(&entry)?]),
+                false => Ok(Vec::new()),
+            },
+            delete: &|| {
+                let signed_in = self.vault.delete(&entry)?;
+                if forget {
+                    self.vault.delete(&client_entry(name))?;
+                }
+                Ok(signed_in)
+            },
+            same: &|a, b| a.refresh_token == b.refresh_token,
+            end: &|tokens| {
+                let Some(token) = &tokens.refresh_token else {
+                    return true;
+                };
+                let (ended, confirmed) = match revoke_at(&self.endpoints.revoke, token) {
+                    Ok(true) => (Grant::Revoked, true),
+                    Ok(false) => (Grant::AlreadyEnded, true),
+                    Err(e) => (Grant::Failed(e), false),
+                };
+                // One that failed stays what is reported.
+                let mut grant = grant.borrow_mut();
+                if !matches!(*grant, Grant::Failed(_)) {
+                    *grant = ended;
+                }
+                confirmed
+            },
+        }
+        .logout(None);
+        let mut grant = grant.into_inner();
+        let mut done = done.map(|done| {
+            if let Some(e) = done.lost.into_iter().next() {
+                grant = Grant::Failed(self.account(name).in_commands(e));
+            }
+            done.removed
+        });
         if done.is_ok() && forget {
             if let Err(e) = self.drop_profile(&lock, name) {
                 done = Err(e);
             }
         }
-        // Whatever went wrong since, a token that was deleted here is revoked.
-        let grant = match token {
-            _ if !revoke => Grant::NotAsked,
-            Ok(Some(token)) => match revoke_at(&self.endpoints.revoke, token.expose()) {
-                Ok(true) => Grant::Revoked,
-                Ok(false) => Grant::AlreadyEnded,
-                Err(e) => Grant::Failed(e),
-            },
-            Ok(None) => Grant::NothingStored,
-            Err(e) => Grant::Failed(e),
-        };
         if let Some(note) = grant_note(name, &done, &grant) {
             eprintln!("{note}");
         }
         logout_result(name, google_account.as_deref(), forget, done, grant)
-    }
-
-    fn refresh_token_of(&self, taken: &TakenEntry) -> Result<Option<Secret>, CliError> {
-        let set = self.vault.open_taken(taken)?;
-        let set: TokenSet = serde_json::from_str(set.expose())
-            .map_err(|_| CliError::Other("the stored sign-in does not parse".into()))?;
-        Ok(set.refresh_token())
     }
 
     /// The last of a profile whose entries are deleted: the vault's key, once
@@ -1352,7 +1368,7 @@ impl DriveCli {
             .vault
             .get_json::<StoredClient>(&client_entry(&from))
             .map_err(|e| {
-                if e.reason() != Some(Reason::CredentialUnreadable) {
+                if e.reason() != Some(Reason::KeyNotRead) || !e.is_auth() {
                     return e;
                 }
                 // The vault's own remedy is Always Allow, for the CLI whose
@@ -1361,7 +1377,7 @@ impl DriveCli {
                     "{bin}'s vault key could not be read, which its OAuth client needs: {}",
                     e.message()
                 ))
-                .because(Reason::CredentialUnreadable)
+                .because(Reason::KeyNotRead)
                 .with_remedy(format!(
                     "run this again at the screen and answer Allow (not Always Allow) to the \
                      keychain dialog for {bin}'s key"
@@ -1413,6 +1429,10 @@ impl DriveCli {
     ) -> Result<(), CliError> {
         let name = self.new_name(given)?;
         let before = self.store.get(&name)?;
+        // Before the client is asked for or read.
+        self.vault
+            .before_signin()
+            .map_err(|e| self.account(&name).in_commands(e))?;
         let mut copied_from = None;
         let client = match (source.from_cli, source.from_profile) {
             (Some(bin), _) => {

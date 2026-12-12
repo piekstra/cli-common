@@ -220,8 +220,18 @@ impl From<CliError> for ToolError {
             // reason may still close on its remedy, so it goes the plain way.
             detailed @ CliError::Detailed(_) => {
                 let remedy_apart = detailed.remedy().is_some();
-                let unreachable =
-                    detailed.reason() == Some(pk_cli_core::Reason::KeychainUnreachable);
+                let reason = detailed.reason();
+                let unreachable = reason == Some(pk_cli_core::Reason::KeychainUnreachable);
+                // Both are exit 3, and neither is mended by the sign-in that
+                // the standard fix of an auth error asks for.
+                let fix = match reason {
+                    Some(pk_cli_core::Reason::KeyNotRead) => Some(KEY_NOT_READ_FIX),
+                    Some(pk_cli_core::Reason::AccountMismatch) => Some(ACCOUNT_MISMATCH_FIX),
+                    _ => None,
+                };
+                if let Some(fix) = fix {
+                    return Self::from(detailed.into_base()).with_fix(fix);
+                }
                 match detailed.into_base() {
                     CliError::Auth(m) if remedy_apart => Self::auth(m),
                     plain if unreachable => Self::from(plain).with_fix(KEYCHAIN_UNREACHABLE_FIX),
@@ -239,6 +249,17 @@ const KEYCHAIN_UNREACHABLE_FIX: &str = "Nothing stored is lost: this server's pr
      reach the keychain, as happens when it outlived the login session it started in or runs \
      with another HOME. Ask the user to restart the MCP server from their current session, then \
      call again. Do not ask them to sign out or sign in again";
+
+/// The fix for a key the keychain did not give: the dialog is the person's to
+/// answer, and what is stored is fine.
+const KEY_NOT_READ_FIX: &str = "Nothing stored is lost: ask the user to answer the keychain's \
+     dialog on this server's computer with Always Allow, then call again. Do not ask them to sign \
+     out or sign in again";
+
+/// The fix for a stored sign-in that is another account's by now.
+const ACCOUNT_MISMATCH_FIX: &str =
+    "Nothing was sent for the other account. Tell the user that the \
+     profile is signed in to another account now, and call again only if they want that one";
 
 /// A plain `CliError::Auth` from a message not yet moved to
 /// [`CliError::with_remedy`]: why a read was refused, without the remedy it closes
@@ -345,7 +366,7 @@ mod tests {
                 "no such",
             ),
             (
-                CliError::Keychain("denied".into()).because(Reason::CredentialUnreadable),
+                CliError::Keychain("denied".into()).because(Reason::KeyNotRead),
                 ErrorKind::Other,
                 "the OS keychain could not be used: denied",
             ),
@@ -358,6 +379,21 @@ mod tests {
             let tool = ToolError::from(error);
             assert_eq!(tool.kind(), kind);
             assert_eq!(tool.message(), message);
+        }
+    }
+
+    /// A dialog nobody answered, or another account's sign-in, is no reason to
+    /// send the user to sign in.
+    #[test]
+    fn a_key_not_read_and_another_account_ask_for_no_sign_in() {
+        use pk_cli_core::Reason;
+        for reason in [Reason::KeyNotRead, Reason::AccountMismatch] {
+            let e = CliError::Auth("no".into())
+                .because(reason)
+                .with_remedy("run `svc auth key`");
+            let text = ToolError::from(e).render(&server("svc"));
+            assert!(!text.contains("svc auth login"), "{text}");
+            assert!(text.contains("call again"), "{text}");
         }
     }
 

@@ -10,7 +10,7 @@ use pk_cli_auth::profile::{
     remove_vault_leftover, store_renewal, store_signin, vault_leftovers, Slot,
     ADOPTED_BY_ANOTHER_PROFILE,
 };
-use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::refresh_lock::{RefreshLock, Renewing};
 use pk_cli_auth::vault::{MemoryKeys, Vault};
 use pk_cli_config::profile::command::{
     run, update_in, Change, DropEntry, ProfileHost, ProfilesCommand,
@@ -864,6 +864,7 @@ fn a_profile_never_uses_the_sign_in_another_adopted() {
     let renew = |n: &str, who: &str| {
         let (slot, stored) = (slot(&cli, n), cli.stored(n));
         machine.lock().renew(
+            Renewing::KeyNamesTheAccount,
             || slot.get_json::<String>(&keychain, vault),
             |_| true,
             |_| {

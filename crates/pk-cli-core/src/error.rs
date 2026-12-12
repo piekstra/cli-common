@@ -65,8 +65,19 @@ pub enum Reason {
     /// The credential was fine and this request is not allowed: a 403. A new sign-in
     /// may not fix it.
     Forbidden,
-    /// A credential is stored and this build cannot read it.
+    /// A credential is stored and is damaged: it does not decrypt or parse, and
+    /// never will. A key that was not read is [`KeyNotRead`](Self::KeyNotRead).
     CredentialUnreadable,
+    /// The keychain did not give the key or item that was asked for: its dialog
+    /// was denied (exit 1), refused, or not answered (exit 3). Nothing is lost:
+    /// the same command works once it is allowed. A new sign-in does not help,
+    /// and removing what is stored loses it. See [`CliError::key_not_given`].
+    KeyNotRead,
+    /// The stored sign-in is for another account than the one this command runs
+    /// for: another command stored it meanwhile, or the CLI's record of the
+    /// account is older. Nothing was sent for it. Running the command again
+    /// starts with the account as it is now.
+    AccountMismatch,
     /// It has lapsed, and this CLI's own setting says not to renew it.
     RenewalOff,
     /// The provider refused the request's arguments: a 400.
@@ -95,6 +106,8 @@ impl Reason {
             Reason::CredentialRefused => "credential_refused",
             Reason::Forbidden => "forbidden",
             Reason::CredentialUnreadable => "credential_unreadable",
+            Reason::KeyNotRead => "key_not_read",
+            Reason::AccountMismatch => "account_mismatch",
             Reason::RenewalOff => "renewal_off",
             Reason::BadRequest => "bad_request",
             Reason::ClientBlocked => "client_blocked",
@@ -118,6 +131,18 @@ impl CliError {
         let mut detail = self.detail();
         detail.reason = Some(reason);
         Self::Detailed(Box::new(detail))
+    }
+
+    /// Whether the keychain did not give what is stored, denied, refused or
+    /// unanswered ([`Reason::KeyNotRead`]) or out of reach
+    /// ([`Reason::KeychainUnreachable`]). Then nothing is lost, and nothing may be
+    /// replaced or removed for want of it: stop, and let the same command be run
+    /// again.
+    pub fn key_not_given(&self) -> bool {
+        matches!(
+            self.reason(),
+            Some(Reason::KeyNotRead | Reason::KeychainUnreachable)
+        )
     }
 
     /// What to do next, apart from the message. `Display` and `--json` print it after
@@ -403,6 +428,8 @@ mod tests {
             (Reason::CredentialRefused, "credential_refused"),
             (Reason::Forbidden, "forbidden"),
             (Reason::CredentialUnreadable, "credential_unreadable"),
+            (Reason::KeyNotRead, "key_not_read"),
+            (Reason::AccountMismatch, "account_mismatch"),
             (Reason::RenewalOff, "renewal_off"),
             (Reason::BadRequest, "bad_request"),
             (Reason::ClientBlocked, "client_blocked"),

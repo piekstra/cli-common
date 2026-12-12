@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pk_cli_auth::oauth::{ClientAuth, OAuthClient, TokenRequest, TokenSet};
-use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::refresh_lock::{RefreshLock, Renewing};
 use pk_cli_auth::token::DEFAULT_SKEW_SECS;
 use pk_cli_auth::vault::{Vault, KEY_UNUSABLE};
 use pk_cli_config::profile::ProfileName;
@@ -32,6 +32,9 @@ pub struct Account {
     pub(crate) endpoints: Endpoints,
     /// The CLI's `drive.json`, for the commands a lost key's remedy names.
     pub(crate) profiles: PathBuf,
+    /// The Google account the profile was when this was made, if its record
+    /// says: the one every request is for.
+    pub(crate) account: Option<String>,
 }
 
 impl Account {
@@ -80,6 +83,19 @@ impl Account {
                     .because(Reason::NoCredential)
                     .with_remedy(format!("sign in with `{}`", self.login_command()))
             })
+    }
+
+    /// Whether the profile is still signed in as the account this was made
+    /// for, by its record, which a sign-in writes under the lock it stores the
+    /// tokens under.
+    fn same_account(&self) -> Result<bool, CliError> {
+        let now = ProfileStore::at(&self.profiles).get(&self.profile)?;
+        Ok(
+            match (&self.account, now.and_then(|record| record.account)) {
+                (Some(started), Some(now)) => started.eq_ignore_ascii_case(&now),
+                _ => true,
+            },
+        )
     }
 
     /// Spend the refresh token for a new access token and store the set.
@@ -171,10 +187,12 @@ impl Account {
 impl Tokens for Account {
     fn access(&self) -> Result<Secret, CliError> {
         let stored = self.stored()?;
+        Renewing::For(&|_| self.same_account()).check(&stored)?;
         if !stored.is_expired(now(), DEFAULT_SKEW_SECS) {
             return Ok(Secret::new(stored.access_token.as_str()));
         }
         let fresh = self.lock.renew(
+            Renewing::For(&|_| self.same_account()),
             || self.stored(),
             |latest| latest.is_expired(now(), DEFAULT_SKEW_SECS),
             |latest| self.refresh(latest),
@@ -184,6 +202,7 @@ impl Tokens for Account {
 
     fn renew(&self, refused: &Secret) -> Result<Secret, CliError> {
         let fresh = self.lock.renew(
+            Renewing::For(&|_| self.same_account()),
             || self.stored(),
             |latest| latest.access_token == refused.expose(),
             |latest| self.refresh(latest),

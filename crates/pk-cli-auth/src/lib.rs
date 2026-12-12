@@ -11,6 +11,7 @@ pub mod otp;
 pub mod profile;
 pub mod reauth;
 pub mod refresh_lock;
+pub mod sign_out;
 pub mod token;
 pub mod vault;
 

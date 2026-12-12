@@ -283,7 +283,7 @@ pub fn check_item(
                     .into(),
             )),
             Ok(_) => (ask(keys, account, args.wait), None),
-            Err(e) => (End::Failed(e), None),
+            Err(e) => (End::Failed(not_read(e)), None),
         };
     let elapsed = started.elapsed();
     let grant = match (&answer, dialog_needed) {
@@ -354,17 +354,26 @@ fn ask(keys: &Arc<dyn KeyStore>, account: &str, wait: Option<u64>) -> End {
         Ok(_) => End::Failed(CliError::Keychain(
             "the keychain's answer is not one this build knows".into(),
         )),
-        Err(e) => End::Failed(e),
+        Err(e) => End::Failed(not_read(e)),
     }
 }
 
 pub(crate) fn unread(message: String, remedy: &str) -> CliError {
     CliError::Auth(message)
-        .because(Reason::CredentialUnreadable)
+        .because(Reason::KeyNotRead)
         .with_remedy(remedy)
 }
 
-fn refused(status: i32) -> CliError {
+/// A keychain read that failed. One whose cause the store did not type was not
+/// given (on macOS, a dialog that was denied): [`Reason::KeyNotRead`].
+pub(crate) fn not_read(e: CliError) -> CliError {
+    match e.reason() {
+        Some(_) => e,
+        None => e.because(Reason::KeyNotRead),
+    }
+}
+
+pub(crate) fn refused(status: i32) -> CliError {
     unread(
         format!(
             "the keychain refused the read (status {status}): its dialog was denied, or it could \

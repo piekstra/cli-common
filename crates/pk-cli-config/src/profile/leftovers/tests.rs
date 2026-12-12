@@ -66,3 +66,13 @@ fn a_reserved_name_has_its_browser_profile_and_files_listed_and_no_entries() {
     assert_eq!(drive.storage_name, storage("drive"));
     assert_eq!((drive.entries, drive.browser_profile), (0, true));
 }
+
+/// Where the CLI ends sign-ins at the provider, another config's goes too.
+#[test]
+fn the_question_says_when_another_config_is_signed_out() {
+    let left = found().list().leftovers.remove(0);
+    let (quiet, ends) = (question(&left, false), question(&left, true));
+    assert!(quiet.contains(left.storage_name.as_str()) && quiet.contains("another --config"));
+    assert!(!quiet.contains("signed out"));
+    assert!(ends.ends_with("which would be signed out too."), "{ends}");
+}

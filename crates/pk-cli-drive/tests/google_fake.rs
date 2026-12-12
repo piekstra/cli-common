@@ -3573,7 +3573,7 @@ fn the_other_clis_key_is_waited_for_no_longer_than_this_ones() {
     let err = import_from_cli(cli, PROFILE, "othercli", Some("personal")).unwrap_err();
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
     assert_eq!(err.exit_code(), 3, "{err}");
-    assert_eq!(err.reason(), Some(Reason::CredentialUnreadable));
+    assert_eq!(err.reason(), Some(Reason::KeyNotRead));
     assert!(err.message().contains("othercli's vault key"), "{err}");
     let remedy = err.remedy().unwrap();
     assert!(remedy.contains("Allow (not Always Allow)"), "{remedy}");
@@ -3676,7 +3676,7 @@ fn a_held_lock_does_not_keep_the_sign_in_on_the_machine() {
     });
 }
 
-/// The revocation comes after the delete. Its failure is not one to retry,
+/// The sign-in is deleted whether or not Google could be told. That failure is not one to retry,
 /// and the second run, which has nothing to revoke, does what it can.
 #[test]
 fn a_revocation_that_fails_leaves_no_sign_in_here() {
@@ -3713,6 +3713,72 @@ fn a_revocation_that_fails_leaves_no_sign_in_here() {
     assert!(err.message().contains("was not revoked"), "{err}");
     assert_eq!(h.profiles().get(&name("home")).unwrap(), None);
     assert!(h.fake.revoked().is_empty());
+}
+
+/// A key that is not given stops a revocation and a new sign-in with nothing
+/// changed: denied, refused, not answered or out of reach. Without `--revoke` a
+/// logout reads no key, and only a keychain out of reach stops it.
+#[test]
+fn a_key_that_is_not_given_changes_nothing() {
+    use pk_cli_auth::vault::Refusal;
+    for how in Refusal::ALL.map(Some).into_iter().chain([None]) {
+        let h = Harness::new();
+        h.sign_in("home");
+        let stored = || h.vault().contains(&token_entry(&name("home"))).unwrap();
+        let record = h.profiles().get(&name("home")).unwrap();
+        match how {
+            Some(how) => h.keys.refuse(how),
+            None => h.keys.cut_off(),
+        }
+        h.fake.clear_requests();
+        for forget in [false, true] {
+            let e = run(&h, logout(true, forget), "home").unwrap_err();
+            assert!(e.key_not_given(), "{how:?}: {e}");
+        }
+        let e = h
+            .cli()
+            .with_browser(|_| panic!("the browser was opened"))
+            .run(
+                &DriveCommand::Login(LoginArgs {
+                    client_file: Some(fixture("desktop-client.json")),
+                    wait: 1,
+                    ..LoginArgs::default()
+                }),
+                Some("other"),
+                true,
+                false,
+            )
+            .unwrap_err();
+        assert!(e.key_not_given(), "{how:?}: {e}");
+        assert!(h.fake.requests().is_empty() && stored());
+        assert_eq!(h.profiles().get(&name("home")).unwrap(), record);
+        assert!(h.profiles().get(&name("other")).unwrap().is_none());
+
+        assert_eq!(run(&h, logout(false, false), "home").is_ok(), how.is_some());
+        assert_eq!(stored(), how.is_none());
+    }
+}
+
+/// A run that was started for one Google account sends nothing once its profile
+/// is signed in to another.
+#[test]
+fn a_store_goes_on_for_no_other_account() {
+    let h = Harness::new();
+    h.signed_in();
+    let drive = h.drive();
+    let mine = name(PROFILE);
+    let mut record = h.profiles().get(&mine).unwrap().unwrap();
+    drive.about().unwrap();
+    // Another command signs the profile in to another account.
+    record.account = Some("another@example.test".into());
+    h.profiles().put(&mine, &record).unwrap();
+    h.fake.clear_requests();
+    let e = drive.about().unwrap_err();
+    assert_eq!(
+        (e.exit_code(), e.reason()),
+        (3, Some(Reason::AccountMismatch))
+    );
+    assert!(h.fake.requests().is_empty());
 }
 
 /// Keys whose item does not delete.

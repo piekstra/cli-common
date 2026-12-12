@@ -10,9 +10,11 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
 
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::CredentialStore;
 use serde::{Deserialize, Serialize};
+
+use crate::vault::{Held, Vault};
 
 /// How long a parked login stays resumable by default.
 ///
@@ -167,6 +169,43 @@ impl ParkingSlot for KeychainSlot<'_> {
     }
     fn clear(&self) -> Result<(), CliError> {
         self.store.delete(self.account).map(|_| ())
+    }
+}
+
+/// A parked login in the CLI's [`Vault`], beside its profiles' sign-ins, so that
+/// parking one adds no keychain item. `entry` is its whole name: one that no
+/// profile's entry can have, such as `pending/<storage name>` with `pending`
+/// among the CLI's `ProfileHost::reserved_names`.
+///
+/// One that is damaged reads as nothing parked: it can only be asked for again,
+/// and the next code replaces it. A key that was not given is an error, and so is
+/// one that is lost: neither says that no login waits.
+pub struct VaultSlot<'a> {
+    vault: &'a Vault,
+    entry: String,
+}
+
+impl<'a> VaultSlot<'a> {
+    pub fn new(vault: &'a Vault, entry: impl Into<String>) -> Self {
+        VaultSlot {
+            vault,
+            entry: entry.into(),
+        }
+    }
+}
+
+impl ParkingSlot for VaultSlot<'_> {
+    fn load(&self) -> Result<Option<ParkedLogin>, CliError> {
+        match self.vault.held_json(&self.entry)? {
+            Held::Lost(e) if e.reason() == Some(Reason::CredentialUnreadable) => Ok(None),
+            held => held.into_result(),
+        }
+    }
+    fn save(&self, parked: &ParkedLogin) -> Result<(), CliError> {
+        self.vault.put_json(&self.entry, parked)
+    }
+    fn clear(&self) -> Result<(), CliError> {
+        self.vault.delete(&self.entry).map(|_| ())
     }
 }
 

@@ -59,7 +59,7 @@ use std::fmt;
 use std::io::Read;
 
 use keyring::Entry;
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use zeroize::Zeroize;
@@ -321,9 +321,9 @@ impl ItemStore for OsItems<'_> {
         match self.0.entry(account)?.get_password() {
             Ok(p) => Ok(Some(Secret::new(p))),
             Err(keyring::Error::NoEntry) => believed(None),
-            Err(e) => Err(reached_or(CliError::Keychain(format!(
-                "reading credential: {e}"
-            )))),
+            Err(e) => Err(reached_or(
+                CliError::Keychain(format!("reading credential: {e}")).because(Reason::KeyNotRead),
+            )),
         }
     }
     fn set(&self, account: &str, secret: &Secret) -> Result<(), CliError> {
@@ -407,6 +407,7 @@ fn decode<T: DeserializeOwned>(service: &str, account: &str, raw: &str) -> Resul
             "stored item `{account}` under `{service}` is not the shape this build expects ({e}); \
              clear it with `auth logout --forget` and log in again"
         ))
+        .because(Reason::CredentialUnreadable)
     })
 }
 
@@ -579,7 +580,8 @@ pub(crate) mod tests {
     #[test]
     fn decode_names_the_item_and_is_a_keychain_error() {
         let err = decode::<Session>("piekstra.tplc", "session", "{not json").unwrap_err();
-        assert!(matches!(err, CliError::Keychain(_)));
+        assert!(matches!(err.base(), CliError::Keychain(_)));
+        assert_eq!(err.reason(), Some(Reason::CredentialUnreadable));
         let msg = err.to_string();
         assert!(msg.contains("`session`"), "{msg}");
         assert!(msg.contains("`piekstra.tplc`"), "{msg}");
@@ -616,7 +618,8 @@ pub(crate) mod tests {
     fn get_json_refuses_to_call_an_unreadable_item_absent() {
         let store = MemStore::new("piekstra.x").with("session", "not-json");
         let err = get_json::<Session>(&store, "session").unwrap_err();
-        assert!(matches!(err, CliError::Keychain(_)));
+        assert!(matches!(err.base(), CliError::Keychain(_)));
+        assert_eq!(err.reason(), Some(Reason::CredentialUnreadable));
         // And it is still there for the user to deal with.
         assert_eq!(store.raw("session").as_deref(), Some("not-json"));
     }

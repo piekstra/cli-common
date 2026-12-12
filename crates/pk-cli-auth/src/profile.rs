@@ -30,7 +30,7 @@ use pk_cli_secrets::CredentialStore;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::refresh_lock::RefreshLock;
-use crate::vault::{spared, ProfileRemoval, QuietLoad, Vault};
+use crate::vault::{damaged, spared, Held, ProfileRemoval, QuietLoad, Vault};
 
 /// Why [`SlotEntry::own`], [`Slot::get_json`] and [`Slot::set_json`] refuse an
 /// entry that is the sign-in another profile adopted
@@ -187,6 +187,28 @@ impl Slot {
         }
     }
 
+    /// The credential as nothing, held or lost ([`Held`], [`Vault::held`]), for
+    /// a logout, a removal or a new sign-in. An error means the keychain did not
+    /// give it and nothing is lost, or that the entry is another profile's
+    /// ([`SlotEntry::own`]).
+    pub fn held_json<T: DeserializeOwned>(
+        &self,
+        keychain: &CredentialStore,
+        vault: &Vault,
+    ) -> Result<Held<T>, CliError> {
+        let account = match self {
+            Slot::Vault(entry) => return vault.held_json(entry.own()?),
+            Slot::Keychain(account) => account,
+        };
+        let Some(item) = keychain.get(account)? else {
+            return Ok(Held::Nothing);
+        };
+        Ok(match serde_json::from_str(item.expose()) {
+            Ok(held) => Held::Is(held),
+            Err(_) => Held::Lost(damaged()),
+        })
+    }
+
     pub fn set_json<T: Serialize>(
         &self,
         keychain: &CredentialStore,
@@ -241,7 +263,7 @@ pub fn store_signin<T>(
 /// ([`Profiles::stored`]).
 ///
 /// ```ignore
-/// lock.renew(read, due, |latest| {
+/// lock.renew(Renewing::For(&same_account), read, due, |latest| {
 ///     let fresh = post_grant(&latest)?;
 ///     store_renewal(load, &profile, |_| slot.set_json(&keychain, &vault, &fresh))?;
 ///     Ok(fresh)
@@ -263,7 +285,8 @@ pub fn store_renewal<T>(
 /// storage name no profile has. So this
 ///
 /// - waits for the lock ([`RefreshLock::before_signin`]), then checks that the
-///   profile is still there, before `capture`;
+///   profile is still there, before `capture`. Ask [`Vault::before_signin`]
+///   before this, so that nobody signs in for a session that cannot be stored;
 /// - runs `forget_browser` when the sign-in fails, or is refused, and the
 ///   profile is gone. One that fails with the profile still there keeps its
 ///   browser profile, and with it the remembered device.
@@ -312,12 +335,20 @@ pub fn browser_signin<S, T, E: Into<CliError>>(
 }
 
 /// [`ProfileHost::remove_data`](pk_cli_config::profile::command::ProfileHost::remove_data)
-/// for a CLI with `auth login --browser`: `forget_browser`, then
+/// for a CLI with `auth login --browser`: `check`, `forget_browser`, then
 /// [`RefreshLock::forget_then`] with `delete`, which removes everything else
 /// kept for `gone` (its vault entries with [`Vault::remove_owned`], which takes
 /// its own adopted sign-in too), and `drop_entry`.
 ///
-/// `forget_browser` comes first because it is the step that refuses (a
+/// `check` is what stops the removal while everything is in place: the keychain
+/// that would make `delete` fail once the browser profile is gone. Where
+/// `delete` reads the vault's key ([`Vault::remove_owned`]) that is
+/// `|| vault.read_key().map(drop)`; where it deletes by name
+/// ([`Vault::remove_entries`]) it is `|| vault.reachable()`, which raises no
+/// dialog. A CLI that ends the sign-in at its provider uses
+/// [`SignOut`](crate::sign_out::SignOut) instead.
+///
+/// `forget_browser` comes next because it is the step that refuses (a
 /// browser still open on the profile), with everything then left in place. It
 /// runs again with the lock held, just before `drop_entry`, for a sign-in
 /// that opened the browser in between; refused there, the profile stays
@@ -326,10 +357,12 @@ pub fn browser_signin<S, T, E: Into<CliError>>(
 pub fn remove_with_browser<T, E: Into<CliError>>(
     lock: &RefreshLock,
     gone: &StoredProfile,
+    check: impl FnOnce() -> Result<(), CliError>,
     forget_browser: impl Fn(&StorageName) -> Result<bool, E>,
     delete: impl Fn() -> Result<T, CliError>,
     drop_entry: DropEntry<'_>,
 ) -> Result<T, CliError> {
+    check()?;
     forget_browser(gone.storage()).map_err(Into::into)?;
     lock.forget_then(delete, || {
         forget_browser(gone.storage()).map_err(Into::into)?;
