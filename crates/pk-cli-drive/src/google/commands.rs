@@ -6,6 +6,7 @@
 //! means something else (medrec's records folders) mounts [`DriveCommand`]
 //! and passes the Drive profile it resolved to [`DriveCli::run`].
 
+use std::cell::RefCell;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,10 +15,11 @@ use std::time::Duration;
 use clap::{Args, Subcommand, ValueEnum};
 use pk_cli_auth::oauth::{self, AuthorizationCodeFlow, OAuthClient, TokenSet};
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_auth::vault::Vault;
+use pk_cli_auth::vault::{TakenEntry, Vault};
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
-use pk_cli_config::profile::{self, ProfileName};
+use pk_cli_config::profile::ProfileName;
 use pk_cli_core::{block_on, confirm, output, CliError, Reason};
+use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
 use super::account::{now, Account, FixedToken};
@@ -370,7 +372,9 @@ impl DriveCli {
 
     /// Open another family CLI's sign-ins with `open` instead of
     /// [`OtherCli::for_binary`]: a test's, or a CLI's test mode, which keeps
-    /// every vault it touches apart from the real ones.
+    /// every vault it touches apart from the real ones. Either way, reads of
+    /// that vault's key are bounded as this CLI's own vault bounds its
+    /// ([`Vault::bound_key_reads`]), unless it has a bound already.
     pub fn with_other_cli(
         mut self,
         open: impl Fn(&str) -> Result<OtherCli, CliError> + 'static,
@@ -428,20 +432,95 @@ impl DriveCli {
     }
 
     /// A configured Drive profile, named by `given` (`--profile`) alone.
-    /// Missing or unknown is exit 2 naming the configured ones and the
-    /// command that adds one; `<PREFIX>_DRIVE_PROFILE` is no longer read, and
-    /// a run that sets it without the flag is told so.
+    /// Missing, malformed or unknown is exit 2 naming the configured ones.
+    /// The remedy is to pass the flag, or, for a name that is not configured
+    /// or with none configured, the sign-in that adds one.
+    /// `<PREFIX>_DRIVE_PROFILE` is no longer read, and a run that sets it
+    /// without the flag is told so.
     pub fn profile(&self, given: Option<&str>) -> Result<ProfileName, CliError> {
-        let configured = self.store.load()?;
-        #[allow(deprecated)]
-        profile::resolve(given, &self.profile_env(), &configured, &self.bin).map_err(|e| {
-            let hint = match given.map(ProfileName::parse) {
-                Some(Ok(name)) => self.login_command(&name),
-                _ => format!("{} login {} <NAME>", self.command, self.profile_flag),
+        let flag = &self.profile_flag;
+        let names = self.configured_names()?;
+        let pass = format!("pass `{flag} <NAME>`");
+        let Some(raw) = given.filter(|g| !g.is_empty()) else {
+            let env = self.profile_env();
+            let why = if std::env::var_os(&env).is_some_and(|v| !v.is_empty()) {
+                format!("{env} is no longer read: a Drive profile is named by `{flag} <NAME>` only")
+            } else {
+                format!(
+                    "this command acts on an account and needs `{flag} <NAME>`; there is no \
+                     default profile"
+                )
             };
-            CliError::Usage(e.message().to_string())
-                .with_remedy(format!("sign a Drive profile in with `{hint}`"))
+            return Err(CliError::Usage(format!("{why}; {names}")).with_remedy(
+                if self.has_profiles()? {
+                    pass
+                } else {
+                    self.sign_in_one()
+                },
+            ));
+        };
+        let name = ProfileName::parse(raw).map_err(|e| {
+            let remedy = if self.has_profiles().unwrap_or(false) {
+                pass
+            } else {
+                self.sign_in_one()
+            };
+            CliError::Usage(format!("{}; {names}", e.message())).with_remedy(remedy)
+        })?;
+        // The name alone: a logout must work on a record that does not read.
+        if self.store.load()?.contains(&name) {
+            return Ok(name);
+        }
+        Err(
+            CliError::Usage(format!("no Drive profile `{name}`; {names}")).with_remedy(format!(
+                "name a configured profile with `{flag}`, or sign this one in with `{}`",
+                self.login_command(&name)
+            )),
+        )
+    }
+
+    fn sign_in_one(&self) -> String {
+        format!(
+            "sign a Drive profile in with `{} login {} <NAME>`",
+            self.command, self.profile_flag
+        )
+    }
+
+    fn has_profiles(&self) -> Result<bool, CliError> {
+        Ok(!self.store.load()?.is_empty())
+    }
+
+    /// The configured Drive profiles in words, for an error that must list
+    /// them: `configured: adult1, adult2`, or `no Drive profile is
+    /// configured`. Reads `drive.json` alone.
+    pub fn configured_names(&self) -> Result<String, CliError> {
+        let profiles = self.store.load()?;
+        let names: Vec<&str> = profiles.names().map(ProfileName::as_str).collect();
+        Ok(if names.is_empty() {
+            "no Drive profile is configured".into()
+        } else {
+            format!("configured: {}", names.join(", "))
         })
+    }
+
+    /// `name`, from an address or a setting, must be configured: otherwise
+    /// exit 2, reason `no_credential`, naming the configured ones and the
+    /// sign-in that adds it. [`DriveCli::drive`] asks first; a CLI that
+    /// confirms before it opens a store asks before that. Reads `drive.json`
+    /// alone.
+    pub fn require_configured(&self, name: &ProfileName) -> Result<(), CliError> {
+        if self.store.get(name)?.is_some() {
+            return Ok(());
+        }
+        Err(CliError::Usage(format!(
+            "Drive profile `{name}` is not configured on this machine; {}",
+            self.configured_names()?
+        ))
+        .because(Reason::NoCredential)
+        .with_remedy(format!(
+            "name a configured profile, or sign this one in with `{}`",
+            self.login_command(name)
+        )))
     }
 
     /// The token source for a profile.
@@ -470,20 +549,10 @@ impl DriveCli {
         Ok(api)
     }
 
-    /// The store at `spec`. Its profile must be configured: one that is not
-    /// is exit 2 naming the sign-in that adds it. Nothing is read yet.
+    /// The store at `spec`. Its profile must be configured
+    /// ([`DriveCli::require_configured`]). Nothing is read yet.
     pub fn drive(&self, spec: &DriveSpec) -> Result<Drive, CliError> {
-        if self.store.get(spec.profile())?.is_none() {
-            return Err(CliError::Usage(format!(
-                "Drive profile `{}` is not configured on this machine",
-                spec.profile()
-            ))
-            .because(Reason::NoCredential)
-            .with_remedy(format!(
-                "sign it in with `{}`",
-                self.login_command(spec.profile())
-            )));
-        }
+        self.require_configured(spec.profile())?;
         Ok(Drive::new(self.api(spec.profile())?, spec.clone()).temp_prefix(self.bin.clone()))
     }
 
@@ -523,19 +592,21 @@ impl DriveCli {
             ),
             DriveCommand::Profiles(ProfilesCommand::List) => self.list(json_mode),
             DriveCommand::Profiles(ProfilesCommand::Remove { name, force }) => {
-                let name = match (name.as_deref(), profile) {
+                let flag = profile.filter(|p| !p.is_empty());
+                let name = match (name.as_deref().filter(|n| !n.is_empty()), flag) {
                     (Some(a), Some(b)) if a != b => {
                         return Err(CliError::Usage(format!(
                             "two profiles named: `{a}` and {} `{b}`; name one",
                             self.profile_flag
                         )))
                     }
-                    (Some(a), _) | (None, Some(a)) => a,
+                    (Some(given), _) | (None, Some(given)) => given,
                     (None, None) => {
                         return Err(CliError::Usage(format!(
-                            "name the profile to remove: `{} profiles remove <NAME>`",
-                            self.command
-                        )))
+                            "name the Drive profile to remove; {}",
+                            self.configured_names()?
+                        ))
+                        .with_remedy(format!("run `{} profiles remove <NAME>`", self.command)))
                     }
                 };
                 self.remove(name, *force, interactive, json_mode)
@@ -550,9 +621,36 @@ impl DriveCli {
     /// A profile name for a command that may create the profile.
     fn new_name(&self, given: Option<&str>) -> Result<ProfileName, CliError> {
         match given.filter(|g| !g.is_empty()) {
-            Some(name) => ProfileName::parse(name),
+            Some(name) => self.parse_name(name),
             None => self.profile(None),
         }
+    }
+
+    /// A profile name as typed; a malformed one is exit 2 listing the
+    /// configured ones.
+    fn parse_name(&self, raw: &str) -> Result<ProfileName, CliError> {
+        ProfileName::parse(raw).map_err(|e| match self.configured_names() {
+            Ok(names) => CliError::Usage(format!("{}; {names}", e.message())),
+            Err(_) => e,
+        })
+    }
+
+    /// `name`'s record is as `before` had it when the command started: asked
+    /// under the refresh lock by a command that stores a sign-in or a client,
+    /// which can wait minutes for a person first.
+    fn as_before(&self, name: &ProfileName, before: &Option<DriveProfile>) -> Result<(), CliError> {
+        if self.store.get(name)? == *before {
+            return Ok(());
+        }
+        Err(CliError::Other(format!(
+            "another command changed Drive profile `{name}` while this one ran; nothing was \
+             stored; {}",
+            self.configured_names()?
+        ))
+        .with_remedy(format!(
+            "`{} profiles list` shows what is there now; run this again for the name you mean",
+            self.command
+        )))
     }
 
     fn read_client(
@@ -596,7 +694,8 @@ impl DriveCli {
                     .into(),
             ));
         }
-        let record = self.store.get(&name)?.unwrap_or_default();
+        let before = self.store.get(&name)?;
+        let record = before.clone().unwrap_or_default();
         let expected = args.account.clone().or_else(|| record.account.clone());
         let given_client = self.read_client(args.client_file.as_deref(), args.client_stdin)?;
         let account = self.account(&name);
@@ -739,6 +838,7 @@ impl DriveCli {
             signed_in_at: Some(pk_cli_core::dates::fmt_rfc3339(now() as i64)),
         };
         lock.store_signin(|| {
+            self.as_before(&name, &before)?;
             self.vault
                 .put_json(&client_entry(&name), &client.to_stored())?;
             self.vault.put_json(&token_entry(&name), &tokens)?;
@@ -944,20 +1044,7 @@ impl DriveCli {
         json_mode: bool,
     ) -> Result<(), CliError> {
         let name = self.profile(given)?;
-        let account = self.account(&name);
-        let mut revoked = false;
-        if args.revoke && self.vault.contains(&token_entry(&name))? {
-            let stored = account.stored()?;
-            if let Some(refresh) = stored.refresh_token() {
-                revoked = revoke(&self.endpoints.revoke, refresh.expose())?;
-            }
-        }
-        let lock = RefreshLock::at(self.lock_path.clone());
-        let signed_out = lock.forget(|| self.vault.delete(&token_entry(&name)))?;
-        if args.forget {
-            self.vault.delete(&client_entry(&name))?;
-            self.store.remove(&name)?;
-        }
+        let (signed_out, revoked) = self.sign_out(&name, args.revoke, args.forget)?;
         let payload = json!({
             "profile": name.as_str(),
             "signed_out": signed_out,
@@ -985,6 +1072,111 @@ impl DriveCli {
             );
         });
         Ok(())
+    }
+
+    /// Delete `name`'s tokens, with `forget` its client, its record and the
+    /// vault's key once nothing needs that, and revoke the grant at Google
+    /// when asked. Whether it was signed in, and whether the grant was
+    /// revoked.
+    ///
+    /// The entries are deleted whether or not the lock is free
+    /// ([`RefreshLock::forget`]), and before the revocation starts: reading
+    /// the key for that can wait on a dialog, and the request on the network.
+    /// What each combination of the two reports: [`grant_note`] on stderr and
+    /// [`logout_result`].
+    fn sign_out(
+        &self,
+        name: &ProfileName,
+        revoke: bool,
+        forget: bool,
+    ) -> Result<(bool, bool), CliError> {
+        // Named when the grant must be ended by hand, and gone by then with
+        // `forget`. A record that cannot be read names none: removing the
+        // profile is how it is cleared.
+        let google_account = self
+            .store
+            .get(name)
+            .ok()
+            .flatten()
+            .and_then(|record| record.account);
+        let lock = RefreshLock::at(self.lock_path.clone());
+        let taken = RefCell::new(None);
+        let mut done = lock.forget(|| {
+            let signed_in = if revoke {
+                let token = self.vault.take(&token_entry(name))?;
+                let signed_in = token.is_some();
+                // A second pass that finds nothing keeps the first's.
+                if signed_in {
+                    taken.replace(token);
+                }
+                signed_in
+            } else {
+                self.vault.delete(&token_entry(name))?
+            };
+            if forget {
+                self.vault.delete(&client_entry(name))?;
+            }
+            Ok(signed_in)
+        });
+        // Opened before the key may go.
+        let token = match taken.take() {
+            Some(token) => self.refresh_token_of(&token),
+            None => Ok(None),
+        };
+        if done.is_ok() && forget {
+            if let Err(e) = self.drop_profile(&lock, name) {
+                done = Err(e);
+            }
+        }
+        // Whatever went wrong since, a token that was deleted here is revoked.
+        let grant = match token {
+            _ if !revoke => Grant::NotAsked,
+            Ok(Some(token)) => match revoke_at(&self.endpoints.revoke, token.expose()) {
+                Ok(true) => Grant::Revoked,
+                Ok(false) => Grant::AlreadyEnded,
+                Err(e) => Grant::Failed(e),
+            },
+            Ok(None) => Grant::NothingStored,
+            Err(e) => Grant::Failed(e),
+        };
+        if let Some(note) = grant_note(name, &done, &grant) {
+            eprintln!("{note}");
+        }
+        logout_result(name, google_account.as_deref(), forget, done, grant)
+    }
+
+    fn refresh_token_of(&self, taken: &TakenEntry) -> Result<Option<Secret>, CliError> {
+        let set = self.vault.open_taken(taken)?;
+        let set: TokenSet = serde_json::from_str(set.expose())
+            .map_err(|_| CliError::Other("the stored sign-in does not parse".into()))?;
+        Ok(set.refresh_token())
+    }
+
+    /// The last of a profile whose entries are deleted: the vault's key, once
+    /// nothing in the vault needs it, then the record. In that order, a
+    /// failure leaves the profile configured, and running the command again
+    /// finishes it.
+    ///
+    /// Under the lock where it is free, deleting the entries once more: a
+    /// sign-in stored since would otherwise stay in the vault under a name no
+    /// profile has.
+    fn drop_profile(&self, lock: &RefreshLock, name: &ProfileName) -> Result<(), CliError> {
+        let ran = std::cell::Cell::new(false);
+        let drop = || {
+            ran.set(true);
+            for entry in [token_entry(name), client_entry(name)] {
+                self.vault.delete(&entry)?;
+            }
+            self.vault.clear_if_empty()?;
+            self.store.remove(name)?;
+            Ok(())
+        };
+        let dropped = lock.try_hold(drop);
+        if ran.get() {
+            dropped.map(|_| ())
+        } else {
+            drop()
+        }
     }
 
     fn about(&self, given: Option<&str>, json_mode: bool) -> Result<(), CliError> {
@@ -1112,7 +1304,12 @@ impl DriveCli {
                  `--from-profile <NAME>` instead"
             )));
         }
-        let other = (self.other_cli)(bin)?;
+        let mut other = (self.other_cli)(bin)?;
+        // Its key sits behind a dialog of its own: the wait this CLI puts on
+        // its own vault's reads holds for that one too.
+        if let (Some(wait), None) = (self.vault.key_read_bound(), other.vault.key_read_bound()) {
+            other.vault = other.vault.bound_key_reads(wait);
+        }
         let configured = other.profiles.load()?;
         let mut holding = Vec::new();
         for name in configured.names() {
@@ -1151,7 +1348,26 @@ impl DriveCli {
                 )))
             }
         };
-        match other.vault.get_json::<StoredClient>(&client_entry(&from))? {
+        let stored = other
+            .vault
+            .get_json::<StoredClient>(&client_entry(&from))
+            .map_err(|e| {
+                if e.reason() != Some(Reason::CredentialUnreadable) {
+                    return e;
+                }
+                // The vault's own remedy is Always Allow, for the CLI whose
+                // key it is. This read is one CLI's of another's, once.
+                CliError::Auth(format!(
+                    "{bin}'s vault key could not be read, which its OAuth client needs: {}",
+                    e.message()
+                ))
+                .because(Reason::CredentialUnreadable)
+                .with_remedy(format!(
+                    "run this again at the screen and answer Allow (not Always Allow) to the \
+                     keychain dialog for {bin}'s key"
+                ))
+            })?;
+        match stored {
             Some(stored) => Ok((DesktopClient::from_stored(&stored), from)),
             None => Err(CliError::Usage(format!(
                 "{bin}'s Drive profile `{from}` has no OAuth client to copy"
@@ -1162,7 +1378,7 @@ impl DriveCli {
 
     /// The client another configured profile holds, read from the vault.
     fn profile_client(&self, from: &str, into: &ProfileName) -> Result<DesktopClient, CliError> {
-        let from = ProfileName::parse(from)?;
+        let from = self.parse_name(from)?;
         if &from == into {
             return Err(CliError::Usage(format!(
                 "`--from-profile {from}` names the profile being imported into"
@@ -1170,14 +1386,9 @@ impl DriveCli {
         }
         let configured = self.store.load()?;
         if !configured.contains(&from) {
-            let names: Vec<&str> = configured.names().map(ProfileName::as_str).collect();
             return Err(CliError::Usage(format!(
-                "no Drive profile `{from}` to copy a client from; configured: {}",
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(", ")
-                }
+                "no Drive profile `{from}` to copy a client from; {}",
+                self.configured_names()?
             )));
         }
         let stored = self
@@ -1201,6 +1412,7 @@ impl DriveCli {
         json_mode: bool,
     ) -> Result<(), CliError> {
         let name = self.new_name(given)?;
+        let before = self.store.get(&name)?;
         let mut copied_from = None;
         let client = match (source.from_cli, source.from_profile) {
             (Some(bin), _) => {
@@ -1220,37 +1432,43 @@ impl DriveCli {
                 })?,
         };
         let file = source.file;
-        let mut record = self.store.get(&name)?.unwrap_or_default();
-        let changed = record
-            .client_id
-            .as_deref()
-            .is_some_and(|id| id != client.client_id());
-        if changed && !overwrite {
-            return Err(CliError::Usage(format!(
-                "Drive profile `{name}` already has another OAuth client ({}); nothing was changed",
-                record.client_id.as_deref().map(id_hint).unwrap_or_default()
-            ))
-            .with_remedy(
-                "pass --overwrite to replace it; the profile's sign-in is removed with it",
-            ));
-        }
-        if changed {
-            record.scopes.clear();
-            record.signed_in_at = None;
-        }
-        // The new client and its record first, the old sign-in last: a
-        // failure between leaves a token Google refuses for the new client
-        // (exit 3, naming the sign-in), never a profile that lost its
-        // sign-in while still naming the old client.
-        self.vault
-            .put_json(&client_entry(&name), &client.to_stored())
-            .map_err(|e| self.account(&name).in_commands(e))?;
-        record.client_id = Some(client.client_id().to_string());
-        self.store.put(&name, &record)?;
-        if changed {
-            let lock = RefreshLock::at(self.lock_path.clone());
-            lock.forget(|| self.vault.delete(&token_entry(&name)))?;
-        }
+        // Under the refresh lock, so no renewal or sign-in has the profile
+        // half changed meanwhile.
+        RefreshLock::at(self.lock_path.clone()).hold(|| {
+            self.as_before(&name, &before)?;
+            let mut record = before.clone().unwrap_or_default();
+            let changed = record
+                .client_id
+                .as_deref()
+                .is_some_and(|id| id != client.client_id());
+            if changed && !overwrite {
+                return Err(CliError::Usage(format!(
+                    "Drive profile `{name}` already has another OAuth client ({}); nothing was \
+                     changed",
+                    record.client_id.as_deref().map(id_hint).unwrap_or_default()
+                ))
+                .with_remedy(
+                    "pass --overwrite to replace it; the profile's sign-in is removed with it",
+                ));
+            }
+            if changed {
+                record.scopes.clear();
+                record.signed_in_at = None;
+            }
+            // The new client and its record first, the old sign-in last: a
+            // failure between leaves a token Google refuses for the new client
+            // (exit 3, naming the sign-in), never a profile that lost its
+            // sign-in while still naming the old client.
+            self.vault
+                .put_json(&client_entry(&name), &client.to_stored())
+                .map_err(|e| self.account(&name).in_commands(e))?;
+            record.client_id = Some(client.client_id().to_string());
+            self.store.put(&name, &record)?;
+            if changed {
+                self.vault.delete(&token_entry(&name))?;
+            }
+            Ok(())
+        })?;
         let mut payload = json!({
             "profile": name.as_str(),
             "client": client.id_hint(),
@@ -1326,17 +1544,12 @@ impl DriveCli {
         interactive: bool,
         json_mode: bool,
     ) -> Result<(), CliError> {
-        let name = ProfileName::parse(name)?;
+        let name = self.parse_name(name)?;
         let configured = self.store.load()?;
         if !configured.contains(&name) {
-            let names: Vec<&str> = configured.names().map(ProfileName::as_str).collect();
             return Err(CliError::Usage(format!(
-                "no Drive profile `{name}`; configured: {}",
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(", ")
-                }
+                "no Drive profile `{name}`; {}",
+                self.configured_names()?
             )));
         }
         confirm::require_confirmable(
@@ -1348,10 +1561,7 @@ impl DriveCli {
             force,
             &format!("Remove Drive profile `{name}`, its sign-in and its OAuth client, from this machine?"),
         )?;
-        let lock = RefreshLock::at(self.lock_path.clone());
-        lock.forget(|| self.vault.delete(&token_entry(&name)))?;
-        self.vault.delete(&client_entry(&name))?;
-        self.store.remove(&name)?;
+        self.sign_out(&name, false, true)?;
         output::emit(
             json_mode,
             "drive-profile-removed",
@@ -1362,9 +1572,90 @@ impl DriveCli {
     }
 }
 
+/// Where a person ends an app's access by hand.
+const PERMISSIONS_PAGE: &str = "https://myaccount.google.com/permissions";
+
+/// What became of the grant at Google in a logout.
+enum Grant {
+    NotAsked,
+    Revoked,
+    /// Google no longer knew the token: revoked or expired before.
+    AlreadyEnded,
+    /// No sign-in, or none with a refresh token, was there to revoke.
+    NothingStored,
+    Failed(CliError),
+}
+
+/// The line a logout writes to stderr about the grant, where its result does
+/// not say it. stderr is often kept in a log, so it does not name the Google
+/// account; the error does.
+fn grant_note(name: &ProfileName, done: &Result<bool, CliError>, grant: &Grant) -> Option<String> {
+    let by_hand = format!("remove this app's access at {PERMISSIONS_PAGE}");
+    match (done, grant) {
+        (_, Grant::NotAsked) | (Ok(_), Grant::Revoked | Grant::Failed(_)) => None,
+        (Err(_), Grant::Revoked) => Some(format!(
+            "note: the grant of Drive profile `{name}` was revoked at Google; what failed is on \
+             this machine"
+        )),
+        (Err(_), Grant::Failed(e)) => Some(format!(
+            "warning: the grant of Drive profile `{name}` was not revoked at Google ({}), and \
+             running this again cannot revoke it: {by_hand}",
+            e.message()
+        )),
+        (_, Grant::AlreadyEnded) => Some(format!(
+            "note: Google no longer had the grant of Drive profile `{name}`: it was revoked or \
+             had expired"
+        )),
+        (Ok(_), Grant::NothingStored) => Some(format!(
+            "warning: Drive profile `{name}` had no sign-in stored to revoke, so nothing was \
+             revoked. If this app may still have access, {by_hand}"
+        )),
+        // The error says why. A token still stored is revoked by the next run.
+        (Err(_), Grant::NothingStored) => None,
+    }
+}
+
+/// Whether the profile was signed in and whether the grant was revoked, or the
+/// error. `done` is the delete's result, with the record's when `forget`, and
+/// its error comes first.
+///
+/// The token is gone once its delete worked, so a second run cannot revoke
+/// anything. A failed revocation is therefore exit 1, whatever its cause: not 5
+/// ("retry later") nor 3 ("sign in"). It names the Google account, which
+/// `forget` has removed from the record by now. A run with nothing stored to
+/// revoke is exit 0, because what a logout promises of this machine is so, as
+/// it is without `--revoke`, and a clean-up script may run it twice; whether a
+/// grant is left it cannot know, which [`grant_note`] says.
+fn logout_result(
+    name: &ProfileName,
+    google_account: Option<&str>,
+    forget: bool,
+    done: Result<bool, CliError>,
+    grant: Grant,
+) -> Result<(bool, bool), CliError> {
+    let signed_in = done?;
+    let Grant::Failed(e) = grant else {
+        return Ok((signed_in, matches!(grant, Grant::Revoked)));
+    };
+    let here = if forget {
+        "is signed out and removed from this machine"
+    } else {
+        "is signed out on this machine"
+    };
+    let whose = google_account.unwrap_or("the Google account it signed in");
+    Err(CliError::Other(format!(
+        "Drive profile `{name}` {here}, but the grant of {whose} was not revoked at Google: {}. \
+         Running this again cannot revoke it",
+        e.message()
+    ))
+    .with_remedy(format!(
+        "open {PERMISSIONS_PAGE} as {whose} and remove this app's access"
+    )))
+}
+
 /// Revoke a token at Google: `true` when revoked, `false` when Google no
 /// longer knew it (already revoked or expired).
-fn revoke(endpoint: &str, token: &str) -> Result<bool, CliError> {
+fn revoke_at(endpoint: &str, token: &str) -> Result<bool, CliError> {
     pk_cli_core::transport::require_secure_url(endpoint)?;
     let http = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -1382,5 +1673,66 @@ fn revoke(endpoint: &str, token: &str) -> Result<bool, CliError> {
         200 => Ok(true),
         400 => Ok(false),
         s => Err(CliError::Upstream(format!("revoking at Google: HTTP {s}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_logout_reports_each_way_its_two_halves_can_end() {
+        let name = ProfileName::parse("home").unwrap();
+        let email = "person@example.test";
+        let held = || Err(CliError::Upstream("the lock is held".into()));
+        let offline = || Grant::Failed(CliError::Upstream("HTTP 503".into()));
+        let note = |done: Result<bool, CliError>, grant| grant_note(&name, &done, &grant);
+
+        for forget in [false, true] {
+            let result = |done, grant| logout_result(&name, Some(email), forget, done, grant);
+            assert_eq!(result(Ok(true), Grant::NotAsked), Ok((true, false)));
+            assert_eq!(result(Ok(true), Grant::Revoked), Ok((true, true)));
+            assert_eq!(result(Ok(true), Grant::AlreadyEnded), Ok((true, false)));
+            assert_eq!(result(Ok(false), Grant::NothingStored), Ok((false, false)));
+
+            let err = result(Ok(true), offline()).unwrap_err();
+            assert_eq!((err.exit_code(), err.reason()), (1, None));
+            let (message, remedy) = (err.message(), err.remedy().unwrap());
+            assert!(message.contains(email) && message.contains("HTTP 503"));
+            assert_eq!(message.contains("removed from this machine"), forget);
+            assert!(remedy.contains(email) && remedy.contains(PERMISSIONS_PAGE));
+
+            for grant in [
+                Grant::NotAsked,
+                Grant::Revoked,
+                Grant::AlreadyEnded,
+                Grant::NothingStored,
+                offline(),
+            ] {
+                assert_eq!(result(held(), grant).unwrap_err().exit_code(), 5);
+            }
+        }
+        // A profile whose record never had the account.
+        let err = logout_result(&name, None, false, Ok(true), offline()).unwrap_err();
+        assert!(err.remedy().unwrap().contains(PERMISSIONS_PAGE));
+
+        // Said by the result, or not asked.
+        assert_eq!(note(Ok(true), Grant::NotAsked), None);
+        assert_eq!(note(Ok(true), Grant::Revoked), None);
+        assert_eq!(note(Ok(true), offline()), None);
+        assert_eq!(note(held(), Grant::NotAsked), None);
+        assert_eq!(note(held(), Grant::NothingStored), None);
+        let revoked = note(held(), Grant::Revoked).unwrap();
+        assert!(revoked.contains("was revoked at Google"), "{revoked}");
+        let failed = note(held(), offline()).unwrap();
+        assert!(failed.contains("was not revoked"), "{failed}");
+        assert!(failed.contains(PERMISSIONS_PAGE), "{failed}");
+        let nothing = note(Ok(false), Grant::NothingStored).unwrap();
+        assert!(nothing.contains("nothing was revoked"), "{nothing}");
+        assert!(nothing.contains(PERMISSIONS_PAGE), "{nothing}");
+        for done in [Ok(true), held()] {
+            let ended = note(done, Grant::AlreadyEnded).unwrap();
+            assert!(ended.contains("no longer had the grant"), "{ended}");
+        }
     }
 }

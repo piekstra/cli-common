@@ -484,6 +484,14 @@ impl QuietLoad {
     /// A later answer gets its words here, so a CLI that calls this needs no
     /// arm for it.
     pub fn failure(self) -> Option<CliError> {
+        self.failure_in("auth key")
+    }
+
+    /// [`failure`](Self::failure), its remedy naming the CLI's own command
+    /// for `auth key` as the person types it. A CLI whose `auth key` takes a
+    /// profile gives `gdrv auth key --profile <NAME>`, with the name where it
+    /// knows it, since `auth key` alone would be refused.
+    pub fn failure_in(self, auth_key: &str) -> Option<CliError> {
         match self {
             Self::Loaded | Self::Empty => None,
             Self::EmptyLocked => Some(
@@ -499,7 +507,7 @@ impl QuietLoad {
             Self::NeedsPerson => Some(key::unread(
                 "the vault's key cannot be used until someone answers the keychain at the screen"
                     .into(),
-                "run `auth key` at the screen and choose Always Allow",
+                &format!("run `{auth_key}` at the screen and choose Always Allow"),
             )),
             Self::Unsupported => Some(
                 CliError::Keychain(
@@ -529,6 +537,12 @@ struct Pending {
 enum Settled {
     Idle,
     Waiting,
+}
+
+/// An entry [`Vault::take`] deleted, still sealed.
+pub struct TakenEntry {
+    name: String,
+    sealed: Vec<u8>,
 }
 
 /// Secrets in owner-only encrypted files, under one keychain key. See the
@@ -613,6 +627,12 @@ impl Vault {
     pub fn bound_key_reads(mut self, wait: Duration) -> Self {
         self.read_bound = Some(wait);
         self
+    }
+
+    /// The bound [`Vault::bound_key_reads`] set, if it did: for a caller that
+    /// opens a second vault and holds its reads to the same wait.
+    pub fn key_read_bound(&self) -> Option<Duration> {
+        self.read_bound
     }
 
     /// Read the key into this vault's cache now, waiting at most `wait` for
@@ -784,20 +804,24 @@ impl Vault {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(io_error("reading", &path, &e)),
         };
+        self.unseal(name, &path, &sealed).map(Some)
+    }
+
+    fn unseal(&self, name: &str, path: &Path, sealed: &[u8]) -> Result<Secret, CliError> {
         let Some(key) = self.read_side_key()? else {
             return Err(self.lost_key());
         };
-        let stem = file_stem(&path);
-        let read = |key: &Key| open(key, &stem, &sealed).filter(|plain| plain.name == name);
+        let stem = file_stem(path);
+        let read = |key: &Key| open(key, &stem, sealed).filter(|plain| plain.name == name);
         let plain = match read(&key) {
             Some(plain) => plain,
             // Another process may have cleared the vault and made a new key.
             None => self
                 .reload_if_replaced()?
                 .and_then(|newer| read(&newer))
-                .ok_or_else(|| unreadable(&path))?,
+                .ok_or_else(|| unreadable(path))?,
         };
-        Ok(Some(Secret::new(plain.value)))
+        Ok(Secret::new(plain.value))
     }
 
     /// Store `value` under `name`, replacing what was there.
@@ -847,6 +871,33 @@ impl Vault {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(io_error("deleting", &path, &e)),
         }
+    }
+
+    /// [`delete`](Self::delete) the entry `name`, keeping its sealed bytes in
+    /// memory for [`open_taken`](Self::open_taken): for a logout that also
+    /// revokes the credential at its provider. Opening it can wait on a
+    /// keychain dialog and the revocation on the network, and neither may
+    /// keep the credential on the machine meanwhile. `None` when there was no
+    /// entry.
+    pub fn take(&self, name: &str) -> Result<Option<TakenEntry>, CliError> {
+        let path = self.entry_path(name);
+        let sealed = match fs::read(&path) {
+            Ok(sealed) => sealed,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error("reading", &path, &e)),
+        };
+        self.delete(name)?;
+        Ok(Some(TakenEntry {
+            name: name.to_string(),
+            sealed,
+        }))
+    }
+
+    /// The value of an entry [`take`](Self::take) deleted. Reads the key, so
+    /// before anything that may delete that
+    /// ([`clear_if_empty`](Self::clear_if_empty)).
+    pub fn open_taken(&self, taken: &TakenEntry) -> Result<Secret, CliError> {
+        self.unseal(&taken.name, &self.entry_path(&taken.name), &taken.sealed)
     }
 
     /// Move every entry of profile `from` (`<from>/…`) to `<to>/…`, for

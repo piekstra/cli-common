@@ -687,7 +687,10 @@ fn auth(
             // A CLI that keeps a vault checks its key instead:
             // `Vault::for_binary(BIN)?.check_key(args)`.
             let keys: Arc<dyn KeyStore> = Arc::new(CredentialStore::for_binary(BIN));
-            let code = key::check_item(&keys, &user, args, |_| Ok(()))?.emit(cli.common.json);
+            // `auth key` takes a profile here, so its remedy names one.
+            let code = key::check_item(&keys, &user, args, |_| Ok(()))?
+                .in_command(&format!("{BIN} auth key --profile {profile}"))
+                .emit(cli.common.json);
             if code != 0 {
                 // The report is the one document; an error would be another.
                 std::process::exit(code);

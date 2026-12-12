@@ -13,7 +13,7 @@ status here.
 - [ ] `self-update [--check] [-y]` with self-update/v1 DTO
 - [ ] `completions <shell>`
 - [ ] `info` emitting cli-info/v1, with `build` (`with_build(pk_cli_core::build_info!())`), and `--version` saying the same (`long_version = pk_cli_core::version!()`); cli-common v0.39.0 or later (DESIGN.md §1.6)
-- [ ] A CLI with a keychain credential: `auth key` (auth-key/v1, `--no-dialog`, `--wait`) through `Vault::check_key`, or `key::check_item` without a vault, dispatched before anything that opens the vault; a `KeyStore` of its own forwards `get_quiet`, `get_asking` and `keychain_service`; cli-common v0.39.0 or later (DESIGN.md §1.4, §2.5)
+- [ ] A CLI with a keychain credential: `auth key` (auth-key/v1, `--no-dialog`, `--wait`) through `Vault::check_key`, or `key::check_item` without a vault, dispatched before anything that opens the vault; where it requires `--profile`, its remedy names one (`KeyCheck::in_command`, cli-common v0.52.0 or later); a `KeyStore` of its own forwards `get_quiet`, `get_asking` and `keychain_service`; cli-common v0.39.0 or later (DESIGN.md §1.4, §2.5)
 - [ ] Every command that touches an account or its credentials requires `--profile <NAME>` (`ProfileArg::require`, cli-common v0.48.0 or later) before any keychain or network work: no default profile, no current profile, no `<PREFIX>_PROFILE` or config fallback, a lone profile never picked; without it, exit 2 listing the profile names and how to pass one. `profiles list|add|rename|remove|adopt` through `profile::command::run`; a profile's credential through `pk_cli_auth::profile::Slot`, the pre-profiles sign-in adopted in place, not renamed (DESIGN.md §2.5). Credential-free CLIs are exempt
 - [ ] A command that writes config (a per-profile setting, a `profiles` change, any `config set`) does it in one `ConfigStore::update` (cli-common v0.50.0 or later), never `load`, then a network or keychain call, then `save`: a writer in between is silently undone. Slow work runs before the `update`, and its closure re-checks what that work relied on (DESIGN.md §2.5)
 - [ ] Every `ProfileHost` implements `update` (required from cli-common v0.50.0) with `update_in`, the config's lock; `update_unlocked` only in an in-memory test double
@@ -158,7 +158,7 @@ release that enforces `--profile` is installed and every caller passes it.
 | CLI | Status |
 |---|---|
 | example-cli | reference implementation (cli-common v0.48.0): `ProfileArg`, `profiles` subcommand, `adopt` of the username-keyed item |
-| gdrv (drive-cli), through `pk-cli-drive` | profiles from the start; `<PREFIX>_DRIVE_PROFILE` and the lone-profile pick in `client import --from-cli` removed in cli-common v0.48.0 |
+| gdrv (drive-cli), through `pk-cli-drive` | profiles from the start; `<PREFIX>_DRIVE_PROFILE` and the lone-profile pick in `client import --from-cli` removed in cli-common v0.48.0; from v0.52.0 every refusal lists the configured names and the key item goes with the vault's last entry |
 
 ## Browser sign-in (DESIGN.md §2.2)
 

@@ -7,7 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pk_cli_auth::vault::{MemoryKeys, Vault};
+use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::vault::{KeyStore, MemoryKeys, Vault};
 use pk_cli_config::profile::ProfileName;
 use pk_cli_core::{CliError, Reason};
 use pk_cli_drive::google::fake::{FakeDrive, When, ACCOUNT, MY_DRIVE, ROOT_ID};
@@ -90,6 +91,26 @@ impl Harness {
 
     fn profiles(&self) -> ProfileStore {
         ProfileStore::at(self.tmp.path().join("drive.json"))
+    }
+
+    fn sign_in(&self, profile: &str) {
+        self.cli()
+            .run(
+                &DriveCommand::Login(LoginArgs {
+                    client_file: Some(fixture("desktop-client.json")),
+                    wait: 1,
+                    ..LoginArgs::default()
+                }),
+                Some(profile),
+                true,
+                false,
+            )
+            .expect("sign-in against the fake");
+    }
+
+    /// Whether the keychain still holds the vault's key.
+    fn has_key(&self) -> bool {
+        self.keys.get("vault-key").unwrap().is_some()
     }
 
     fn vault(&self) -> Vault {
@@ -636,6 +657,7 @@ fn logout_revokes_only_when_asked_and_forget_removes_the_profile() {
         .unwrap();
     assert_eq!(h.fake.revoked().len(), 1);
     assert_eq!(h.profiles().get(&name).unwrap(), None);
+    assert!(!h.has_key(), "nothing is left that needs the key");
 }
 
 #[test]
@@ -655,6 +677,62 @@ fn removing_a_profile_needs_force_when_nobody_can_answer() {
     let name = ProfileName::parse(PROFILE).unwrap();
     assert_eq!(h.profiles().get(&name).unwrap(), None);
     assert!(!h.vault().contains(&token_entry(&name)).unwrap());
+}
+
+/// Make the test profile's record in `drive.json` one that does not deserialize.
+fn damage_record(h: &Harness) {
+    fn record<'a>(v: &'a mut serde_json::Value, name: &str) -> Option<&'a mut serde_json::Value> {
+        let map = v.as_object_mut()?;
+        if map.contains_key(name) {
+            return map.get_mut(name);
+        }
+        map.values_mut().find_map(|v| record(v, name))
+    }
+    let file = h.tmp.path().join("drive.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    record(&mut doc, PROFILE).unwrap()["scopes"] = serde_json::json!(7);
+    std::fs::write(&file, doc.to_string()).unwrap();
+    let name = ProfileName::parse(PROFILE).unwrap();
+    assert!(h.profiles().get(&name).is_err(), "the record is damaged");
+}
+
+#[test]
+fn a_profile_whose_record_cannot_be_read_can_still_be_removed() {
+    let h = Harness::new();
+    h.signed_in();
+    damage_record(&h);
+    run(
+        &h,
+        DriveCommand::Profiles(ProfilesCommand::Remove {
+            name: None,
+            force: true,
+        }),
+        PROFILE,
+    )
+    .unwrap();
+    let name = ProfileName::parse(PROFILE).unwrap();
+    assert_eq!(h.profiles().get(&name).unwrap(), None);
+    assert!(!h.vault().contains(&token_entry(&name)).unwrap());
+    assert!(!h.has_key());
+}
+
+#[test]
+fn a_profile_whose_record_cannot_be_read_can_still_be_signed_out() {
+    let name = ProfileName::parse(PROFILE).unwrap();
+    for (revoke, forget) in [(false, false), (true, false), (false, true), (true, true)] {
+        let h = Harness::new();
+        h.signed_in();
+        damage_record(&h);
+        run(
+            &h,
+            DriveCommand::Logout(LogoutArgs { revoke, forget }),
+            PROFILE,
+        )
+        .unwrap_or_else(|e| panic!("revoke {revoke}, forget {forget}: {e}"));
+        assert!(!h.vault().contains(&token_entry(&name)).unwrap());
+        assert_eq!(h.profiles().load().unwrap().contains(&name), !forget);
+    }
 }
 
 #[test]
@@ -3245,4 +3323,481 @@ fn a_file_named_by_its_own_id_is_read_and_trashed_when_its_name_is_shared() {
     let e = by_id(&doc).read_file("", &out).unwrap_err();
     assert_eq!(e.reason(), Some(reason::GOOGLE_DOCUMENT));
     assert!(by_id(&doc).trash_file("").unwrap());
+}
+
+fn name(profile: &str) -> ProfileName {
+    ProfileName::parse(profile).unwrap()
+}
+
+fn remove(h: &Harness, positional: Option<&str>, flag: Option<&str>) -> Result<(), CliError> {
+    h.cli().run(
+        &DriveCommand::Profiles(ProfilesCommand::Remove {
+            name: positional.map(str::to_string),
+            force: true,
+        }),
+        flag,
+        true,
+        false,
+    )
+}
+
+/// Exit 2, the configured names, and a remedy that does what the person
+/// needs next: the flag where a profile is there to name, a sign-in where
+/// none is or the one named is unknown.
+#[test]
+fn every_profile_refusal_lists_the_configured_names() {
+    let h = Harness::new();
+    let empty = h.cli().profile(None).unwrap_err();
+    assert_eq!(empty.exit_code(), 2, "{empty}");
+    assert!(
+        empty.message().contains("no Drive profile is configured"),
+        "{empty}"
+    );
+    let remedy = empty.remedy().unwrap();
+    assert!(
+        remedy.contains("drivetest drive login --profile <NAME>"),
+        "{remedy}"
+    );
+    for profile in ["home", "work"] {
+        h.profiles()
+            .put(&name(profile), &DriveProfile::default())
+            .unwrap();
+    }
+
+    for given in [None, Some(""), Some("Not A Name")] {
+        let err = h.cli().profile(given).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{given:?}: {err}");
+        assert!(err.message().contains("configured: home, work"), "{err}");
+        assert_eq!(err.remedy(), Some("pass `--profile <NAME>`"), "{given:?}");
+    }
+    let err = h.cli().profile(Some("nobody")).unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert!(err.message().contains("`nobody`"), "{err}");
+    assert!(err.message().contains("configured: home, work"), "{err}");
+    let remedy = err.remedy().unwrap();
+    assert!(
+        remedy.contains("drivetest drive login --profile nobody"),
+        "{remedy}"
+    );
+
+    // Another flag's CLI reads its own flag in all of them.
+    let cli = h.cli().profile_flag("--drive-profile");
+    let err = cli.profile(None).unwrap_err();
+    assert!(err.message().contains("`--drive-profile <NAME>`"), "{err}");
+    assert_eq!(err.remedy(), Some("pass `--drive-profile <NAME>`"));
+
+    let err = remove(&h, None, None).unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert!(err.message().contains("configured: home, work"), "{err}");
+    assert_eq!(
+        err.remedy(),
+        Some("run `drivetest drive profiles remove <NAME>`")
+    );
+    // Malformed, wherever a command reads a name.
+    for err in [
+        remove(&h, Some("Not A Name"), None).unwrap_err(),
+        run(&h, DriveCommand::Login(LoginArgs::default()), "Not A Name").unwrap_err(),
+        run(&h, import(true), "Not A Name").unwrap_err(),
+    ] {
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.message().contains("configured: home, work"), "{err}");
+    }
+    let err = remove(&h, Some("nobody"), None).unwrap_err();
+    assert!(err.message().contains("configured: home, work"), "{err}");
+
+    let spec = DriveSpec::new(name("nobody"), ROOT_ID).unwrap();
+    let Err(err) = h.cli().drive(&spec) else {
+        panic!("an unconfigured profile opened a store");
+    };
+    assert_eq!(err.reason(), Some(Reason::NoCredential));
+    assert!(err.message().contains("configured: home, work"), "{err}");
+    h.cli().require_configured(&name("home")).unwrap();
+}
+
+/// The variable older builds read: named, with the profiles to choose from.
+/// Its value is not offered as one.
+#[test]
+fn the_old_variable_is_refused_with_the_configured_names() {
+    let h = Harness::new();
+    h.profiles()
+        .put(&name("home"), &DriveProfile::default())
+        .unwrap();
+    // A binary name of this test's own, so no other test reads the variable.
+    let cli = DriveCli::new("drivetest-oldvar", "0.0.0", "drivetest drive")
+        .unwrap()
+        .with_vault(h.vault())
+        .with_profiles(h.profiles())
+        .with_lock(h.tmp.path().join("refresh.lock"));
+    let variable = cli.profile_env();
+    std::env::set_var(&variable, "home");
+    let err = cli.profile(None).unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert!(err.message().contains(&variable), "{err}");
+    assert!(err.message().contains("configured: home"), "{err}");
+    assert_eq!(err.remedy(), Some("pass `--profile <NAME>`"));
+    assert_eq!(cli.profile(Some("home")).unwrap(), name("home"));
+}
+
+#[test]
+fn the_vaults_key_goes_with_the_last_entry_and_not_before() {
+    for forget in [true, false] {
+        let h = Harness::new();
+        h.sign_in("home");
+        h.sign_in("work");
+        let drop = |profile: &str| {
+            if forget {
+                run(
+                    &h,
+                    DriveCommand::Logout(LogoutArgs {
+                        revoke: false,
+                        forget: true,
+                    }),
+                    profile,
+                )
+            } else {
+                remove(&h, Some(profile), None)
+            }
+        };
+        drop("home").unwrap();
+        assert!(h.has_key(), "`work` still needs it");
+        run(&h, DriveCommand::About, "work").expect("the other profile reads");
+        // An entry no profile names needs the key as much.
+        h.vault()
+            .put("other/entry", &pk_cli_secrets::Secret::new("x"))
+            .unwrap();
+        drop("work").unwrap();
+        assert!(h.has_key(), "an entry is left");
+        h.vault().delete("other/entry").unwrap();
+        h.sign_in("home");
+        drop("home").unwrap();
+        assert!(!h.has_key(), "forget: {forget}");
+        h.sign_in("home");
+    }
+}
+
+#[test]
+fn a_plain_logout_keeps_the_client_and_the_key() {
+    let h = Harness::new();
+    h.sign_in("home");
+    run(&h, DriveCommand::Logout(LogoutArgs::default()), "home").unwrap();
+    assert!(h.has_key());
+    assert!(h.vault().contains(&client_entry(&name("home"))).unwrap());
+}
+
+/// Keys whose reads wait for a dialog nobody answers.
+struct Unanswered(Arc<MemoryKeys>);
+
+impl KeyStore for Unanswered {
+    fn get(&self, _: &str) -> Result<Option<pk_cli_secrets::Secret>, CliError> {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        Ok(None)
+    }
+    fn set(&self, account: &str, value: &pk_cli_secrets::Secret) -> Result<(), CliError> {
+        self.0.set(account, value)
+    }
+    fn delete(&self, account: &str) -> Result<bool, CliError> {
+        self.0.delete(account)
+    }
+}
+
+/// The other CLI's key is behind its own dialog: the wait this CLI puts on
+/// its vault's reads ends that one too.
+#[test]
+fn the_other_clis_key_is_waited_for_no_longer_than_this_ones() {
+    let h = Harness::new();
+    let other = Elsewhere::signed_in(&h, &["personal"]);
+    let (keys, dir) = (Arc::clone(&other.keys), other.dir.clone());
+    let cli = h
+        .cli()
+        .with_vault(
+            h.vault()
+                .bound_key_reads(std::time::Duration::from_millis(50)),
+        )
+        .with_other_cli(move |_| {
+            Ok(OtherCli::new(
+                Vault::new(Arc::new(Unanswered(Arc::clone(&keys))), dir.join("vault")),
+                ProfileStore::at(dir.join("drive.json")),
+            ))
+        });
+    let started = std::time::Instant::now();
+    let err = import_from_cli(cli, PROFILE, "othercli", Some("personal")).unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(err.exit_code(), 3, "{err}");
+    assert_eq!(err.reason(), Some(Reason::CredentialUnreadable));
+    assert!(err.message().contains("othercli's vault key"), "{err}");
+    let remedy = err.remedy().unwrap();
+    assert!(remedy.contains("Allow (not Always Allow)"), "{remedy}");
+    assert!(remedy.contains("othercli"), "{remedy}");
+    assert_eq!(h.profiles().get(&name(PROFILE)).unwrap(), None);
+}
+
+fn import(overwrite: bool) -> DriveCommand {
+    DriveCommand::Client(ClientCommand::Import {
+        file: Some(fixture("desktop-client.json")),
+        stdin: false,
+        from_profile: None,
+        from_cli: None,
+        cli_profile: None,
+        overwrite,
+    })
+}
+
+fn login() -> DriveCommand {
+    DriveCommand::Login(LoginArgs {
+        client_file: Some(fixture("desktop-client.json")),
+        wait: 1,
+        ..LoginArgs::default()
+    })
+}
+
+fn logout(revoke: bool, forget: bool) -> DriveCommand {
+    DriveCommand::Logout(LogoutArgs { revoke, forget })
+}
+
+fn removals() -> Vec<DriveCommand> {
+    vec![
+        logout(false, false),
+        logout(true, false),
+        logout(false, true),
+        logout(true, true),
+        DriveCommand::Profiles(ProfilesCommand::Remove {
+            name: None,
+            force: true,
+        }),
+    ]
+}
+
+/// Run `command` as `home` while a renewal in another process holds the lock.
+/// Once the sign-in is gone from the vault, with the lock still held,
+/// `meanwhile` runs, then the lock is released.
+fn while_a_renewal_holds_the_lock(
+    h: &Harness,
+    command: &DriveCommand,
+    meanwhile: impl FnOnce() + Send + 'static,
+) -> Result<(), CliError> {
+    let lock = RefreshLock::at(h.tmp.path().join("refresh.lock"));
+    let vault = h.vault();
+    let (held, is_held) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        lock.hold(|| {
+            held.send(()).unwrap();
+            let token = token_entry(&name("home"));
+            let started = std::time::Instant::now();
+            while vault.contains(&token).unwrap() {
+                // Well short of the full wait for the lock.
+                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            meanwhile();
+            Ok(())
+        })
+        .unwrap();
+    });
+    is_held.recv().unwrap();
+    let result = run(h, command.clone(), "home");
+    holder
+        .join()
+        .expect("the sign-in was deleted while the lock was held");
+    result
+}
+
+#[test]
+fn a_held_lock_does_not_keep_the_sign_in_on_the_machine() {
+    std::thread::scope(|all| {
+        for command in removals() {
+            all.spawn(move || {
+                let h = Harness::new();
+                h.sign_in("home");
+                let token = h.vault().get(&token_entry(&name("home"))).unwrap().unwrap();
+                let vault = h.vault();
+                while_a_renewal_holds_the_lock(&h, &command, move || {
+                    // The renewal in flight stores the sign-in again.
+                    vault.put(&token_entry(&name("home")), &token).unwrap();
+                })
+                .unwrap();
+                assert!(!h.vault().contains(&token_entry(&name("home"))).unwrap());
+                let revokes = matches!(
+                    command,
+                    DriveCommand::Logout(LogoutArgs { revoke: true, .. })
+                );
+                assert_eq!(h.fake.revoked().len(), usize::from(revokes), "{command:?}");
+            });
+        }
+    });
+}
+
+/// The revocation comes after the delete. Its failure is not one to retry,
+/// and the second run, which has nothing to revoke, does what it can.
+#[test]
+fn a_revocation_that_fails_leaves_no_sign_in_here() {
+    for forget in [false, true] {
+        let h = Harness::new();
+        h.sign_in("home");
+        h.fake
+            .fail_next("POST /revoke", 503, "backendError", 10, When::Before);
+        let err = run(&h, logout(true, forget), "home").unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{err}");
+        assert!(err.message().contains("was not revoked"), "{err}");
+        // Read before `--forget` removed the record that has it.
+        assert!(err.message().contains(ACCOUNT), "{err}");
+        assert!(err.remedy().unwrap().contains("myaccount.google.com"));
+        assert!(!h.vault().contains(&token_entry(&name("home"))).unwrap());
+        assert_eq!(h.profiles().get(&name("home")).unwrap().is_none(), forget);
+        assert_eq!(h.has_key(), !forget);
+
+        h.fake.clear_requests();
+        let again = run(&h, logout(true, forget), "home");
+        if forget {
+            assert_eq!(again.unwrap_err().exit_code(), 2, "no such profile now");
+        } else {
+            again.expect("signed out is signed out");
+        }
+        assert!(h.fake.requests().is_empty());
+    }
+    // Nor does a lost key keep it: not exit 3, since no sign-in mends this.
+    let h = Harness::new();
+    h.sign_in("home");
+    h.keys.forget();
+    let err = run(&h, logout(true, true), "home").unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    assert!(err.message().contains("was not revoked"), "{err}");
+    assert_eq!(h.profiles().get(&name("home")).unwrap(), None);
+    assert!(h.fake.revoked().is_empty());
+}
+
+/// Keys whose item does not delete.
+struct Undeletable(Arc<MemoryKeys>);
+
+impl KeyStore for Undeletable {
+    fn get(&self, account: &str) -> Result<Option<pk_cli_secrets::Secret>, CliError> {
+        self.0.get(account)
+    }
+    fn set(&self, account: &str, value: &pk_cli_secrets::Secret) -> Result<(), CliError> {
+        self.0.set(account, value)
+    }
+    fn delete(&self, _: &str) -> Result<bool, CliError> {
+        Err(CliError::Keychain("the key item does not delete".into()))
+    }
+}
+
+/// The removal fails once the token is gone: the grant is revoked all the
+/// same, the removal's error is returned, and a second run finishes it.
+#[test]
+fn a_removal_that_fails_does_not_keep_the_grant() {
+    let h = Harness::new();
+    h.sign_in("home");
+    let err = h
+        .cli()
+        .with_vault(Vault::new(
+            Arc::new(Undeletable(Arc::clone(&h.keys))),
+            h.tmp.path().join("vault"),
+        ))
+        .run(&logout(true, true), Some("home"), true, false)
+        .unwrap_err();
+    assert!(err.message().contains("does not delete"), "{err}");
+    assert_eq!(h.fake.revoked().len(), 1);
+    assert!(h.profiles().get(&name("home")).unwrap().is_some());
+    run(&h, logout(true, true), "home").unwrap();
+    assert_eq!(h.profiles().get(&name("home")).unwrap(), None);
+    assert!(!h.has_key());
+    assert_eq!(h.fake.revoked().len(), 1);
+}
+
+/// A lock that cannot be made does not either.
+#[test]
+fn an_unusable_lock_does_not_keep_the_sign_in_on_the_machine() {
+    for command in removals() {
+        let h = Harness::new();
+        h.sign_in("home");
+        let file = h.tmp.path().join("a-file");
+        std::fs::write(&file, "").unwrap();
+        h.cli()
+            .with_lock(file.join("refresh.lock"))
+            .run(&command, Some("home"), true, false)
+            .unwrap();
+        assert!(!h.vault().contains(&token_entry(&name("home"))).unwrap());
+    }
+}
+
+/// What another terminal does to `home` while a command waits for a person.
+#[derive(Debug, Clone, Copy)]
+enum Meanwhile {
+    Removed,
+    SignedInAgain,
+    LoggedOut,
+}
+
+/// `command` as `home`, with `what` done while its browser is open or the
+/// other CLI's vault is being opened.
+fn changed_meanwhile(h: &Harness, command: &DriveCommand, what: Meanwhile) -> Result<(), CliError> {
+    let other = Elsewhere::signed_in(h, &["personal"]);
+    h.sign_in("home");
+    let change = |cli: DriveCli, profiles: ProfileStore| {
+        move || match what {
+            Meanwhile::Removed => cli
+                .run(&logout(false, true), Some("home"), true, false)
+                .unwrap(),
+            Meanwhile::LoggedOut => cli
+                .run(&logout(false, false), Some("home"), true, false)
+                .unwrap(),
+            Meanwhile::SignedInAgain => {
+                let mut record = profiles.get(&name("home")).unwrap().unwrap();
+                record.signed_in_at = Some("2030-01-02T03:04:05Z".into());
+                profiles.put(&name("home"), &record).unwrap();
+            }
+        }
+    };
+    let in_browser = change(h.cli(), h.profiles());
+    let in_other = change(h.cli(), h.profiles());
+    let (keys, dir) = (Arc::clone(&other.keys), other.dir.clone());
+    h.cli()
+        .with_browser(move |url| {
+            in_browser();
+            let url = url.to_string();
+            std::thread::spawn(move || {
+                let _ = reqwest::blocking::get(url);
+            });
+            true
+        })
+        .with_other_cli(move |_| {
+            in_other();
+            Ok(OtherCli::new(
+                Vault::new(Arc::clone(&keys), dir.join("vault")),
+                ProfileStore::at(dir.join("drive.json")),
+            ))
+        })
+        .run(command, Some("home"), true, false)
+}
+
+#[test]
+fn a_sign_in_or_import_stores_nothing_over_a_record_that_changed() {
+    let import = DriveCommand::Client(ClientCommand::Import {
+        file: None,
+        stdin: false,
+        from_profile: None,
+        from_cli: Some("othercli".into()),
+        cli_profile: Some("personal".into()),
+        overwrite: true,
+    });
+    for command in [login(), import] {
+        let h = Harness::new();
+        let err = changed_meanwhile(&h, &command, Meanwhile::Removed).unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{command:?}: {err}");
+        assert!(err.message().contains("nothing was stored"), "{err}");
+        assert_eq!(h.profiles().get(&name("home")).unwrap(), None);
+        for entry in [client_entry(&name("home")), token_entry(&name("home"))] {
+            assert!(!h.vault().contains(&entry).unwrap(), "{entry} was stored");
+        }
+        assert!(!h.has_key());
+
+        let h = Harness::new();
+        let err = changed_meanwhile(&h, &command, Meanwhile::SignedInAgain).unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{command:?}: {err}");
+        let record = h.profiles().get(&name("home")).unwrap().unwrap();
+        assert_eq!(record.signed_in_at.as_deref(), Some("2030-01-02T03:04:05Z"));
+
+        // A plain logout leaves the record, and so does not count.
+        let h = Harness::new();
+        changed_meanwhile(&h, &command, Meanwhile::LoggedOut).unwrap();
+    }
 }

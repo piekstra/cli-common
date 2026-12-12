@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.52.0 — 2026-12-12
+
+pk-cli-drive:
+
+- `login` stores nothing when another command removed its profile, or changed its record (account,
+  scopes, client or sign-in time), while the browser was open. It used to overwrite what the other
+  command stored. `client import` checks the same. A plain `logout` does not count: a `login` that
+  finishes after it signs the profile in again.
+- `logout --revoke` deletes the sign-in on this machine first and then revokes the grant. It used to
+  keep the sign-in when the revocation failed. Now that is exit 1, since a retry has nothing left to
+  revoke, and the error names the Google account and the page where the app's access is removed. With
+  no sign-in stored to revoke it is exit 0 as before, and stderr names that page.
+- `logout --forget` and `profiles remove` delete the vault's key item once the vault holds no entry
+  (`Vault::clear_if_empty`). It used to stay in the keychain. With any entry left, the key stays.
+- Every refusal over a profile lists the configured names: a missing, malformed or unknown
+  `--profile`, the no longer read `<PREFIX>_DRIVE_PROFILE`, a store on a profile that is not
+  configured, and `profiles remove` with no name. The remedy is to pass the flag; `login` is named
+  only for an unknown profile or when none is configured.
+- `client import --from-cli` waits for the other CLI's keychain dialog no longer than this CLI's
+  vault waits for its own (`Vault::bound_key_reads`), and its error names that CLI and says to
+  answer Allow. It used to wait without limit. A CLI that bounds only its first read, with
+  `load_key`, sets `bound_key_reads` too to be covered.
+- `client import` stores the client under the token-refresh lock, so it cannot interleave with a
+  renewal or a sign-in.
+- New `DriveCli::require_configured` (the check `DriveCli::drive` makes, for a CLI that confirms
+  before it opens a store) and `DriveCli::configured_names`.
+
+pk-cli-auth:
+
+- New `KeyCheck::in_command` and `QuietLoad::failure_in`: the remedy for a keychain dialog names the
+  CLI's own command, such as `gdrv auth key --profile home`. A CLI whose `auth key` requires
+  `--profile` should use them, since the remedy's bare `auth key` is refused there. The default text
+  is unchanged.
+- New `Vault::key_read_bound`.
+- New `Vault::take` and `Vault::open_taken`: delete an entry and open it afterwards, for a logout
+  that also revokes the credential.
+
 ## v0.51.0 — 2026-12-12
 
 - New `Vault::clear_if_empty`: deletes the vault's key item only when no entry is left, deciding and
