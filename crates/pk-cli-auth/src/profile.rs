@@ -46,12 +46,23 @@ pub enum Slot {
 /// `vault.get(entry)`. A test makes one with `"work/session".into()`.
 ///
 /// One that [`Slot::of`] or [`Slot::for_profile`] gives also knows whether
-/// the entry is not the profile's to delete ([`spared`](Self::spared)). Two
-/// are equal when the names are.
+/// the entry is another's, so not the profile's to read, write or delete. A
+/// CLI that calls the vault itself rather than `Slot` asks
+/// [`own`](Self::own) for the name before it reads or writes, and
+/// [`spared`](Self::spared) before it deletes. Two are equal when the names
+/// are.
 #[derive(Clone, Debug)]
 pub struct SlotEntry {
     name: String,
-    spared: bool,
+    not_own: Option<NotOwn>,
+}
+
+/// Why a [`SlotEntry`] is not its profile's.
+#[derive(Clone, Debug)]
+struct NotOwn {
+    profile: ProfileName,
+    /// Who adopted it; `None` for `pk-cli-drive`'s.
+    adopter: Option<ProfileName>,
 }
 
 impl SlotEntry {
@@ -60,7 +71,32 @@ impl SlotEntry {
     /// ([`is_library_entry`]). A CLI that deletes by the name itself, with
     /// `Vault::delete`, must look at this first.
     pub fn spared(&self) -> bool {
-        self.spared
+        self.not_own.is_some()
+    }
+
+    /// The name, to read or write the entry: `vault.get(entry.own()?)`. Exit
+    /// 1 for one that is another's ([`spared`](Self::spared)), naming both
+    /// profiles and the way out: never an answer that reads as signed out,
+    /// since signing in would then replace the other account's sign-in.
+    pub fn own(&self) -> Result<&str, CliError> {
+        let Some(NotOwn { profile, adopter }) = &self.not_own else {
+            return Ok(&self.name);
+        };
+        let name = &self.name;
+        let Some(adopter) = adopter else {
+            return Err(CliError::Other(format!(
+                "the vault entry `{name}` is a Drive sign-in, not profile `{profile}`'s"
+            )));
+        };
+        Err(CliError::Other(format!(
+            "profile `{profile}` has no sign-in of its own: the vault entry `{name}` is the one \
+             profile `{adopter}` adopted, and was not used"
+        ))
+        .with_remedy(format!(
+            "for that account use `--profile {adopter}`. For another, run `profiles remove \
+             {profile}`, which leaves `{adopter}`'s sign-in and deletes the rest kept for \
+             `{profile}`, then `profiles add {profile}`, and sign it in"
+        )))
     }
 }
 
@@ -82,7 +118,7 @@ impl From<String> for SlotEntry {
     fn from(name: String) -> Self {
         Self {
             name,
-            spared: false,
+            not_own: None,
         }
     }
 }
@@ -119,14 +155,18 @@ impl Slot {
             Some(account) => Slot::Keychain(account.to_string()),
             None => {
                 let name = stored.storage().entry(entry);
-                Slot::Vault(SlotEntry {
-                    spared: spared(stored.storage(), &name),
-                    name,
-                })
+                let not_own = spared(stored.storage(), &name).then(|| NotOwn {
+                    profile: stored.name().clone(),
+                    adopter: stored.adopter_of(&name).cloned(),
+                });
+                Slot::Vault(SlotEntry { name, not_own })
             }
         }
     }
 
+    /// The credential; `None` when signed out. A vault entry that is the
+    /// sign-in another profile adopted is exit 1, naming both
+    /// ([`SlotEntry::own`]), here and in [`set_json`](Self::set_json).
     pub fn get_json<T: DeserializeOwned>(
         &self,
         keychain: &CredentialStore,
@@ -134,7 +174,7 @@ impl Slot {
     ) -> Result<Option<T>, CliError> {
         match self {
             Slot::Keychain(account) => keychain.get_json(account),
-            Slot::Vault(entry) => vault.get_json(entry),
+            Slot::Vault(entry) => vault.get_json(entry.own()?),
         }
     }
 
@@ -146,7 +186,7 @@ impl Slot {
     ) -> Result<(), CliError> {
         match self {
             Slot::Keychain(account) => keychain.set_json(account, value),
-            Slot::Vault(entry) => vault.put_json(entry, value),
+            Slot::Vault(entry) => vault.put_json(entry.own()?, value),
         }
     }
 
@@ -157,7 +197,7 @@ impl Slot {
     pub fn delete(&self, keychain: &CredentialStore, vault: &Vault) -> Result<bool, CliError> {
         match self {
             Slot::Keychain(account) => keychain.delete(account),
-            Slot::Vault(entry) if entry.spared => Ok(false),
+            Slot::Vault(entry) if entry.spared() => Ok(false),
             Slot::Vault(entry) => vault.delete(entry),
         }
     }

@@ -8,7 +8,7 @@
 methods have defaults.
 
 **Breaking: `pk_cli_auth::profile::Slot::Vault` holds a `SlotEntry`**, not a `String`, so that
-`Slot::delete` leaves the sign-in another profile adopted.
+`Slot` neither reads, writes nor deletes the sign-in another profile adopted.
 
 | Code | Now |
 |---|---|
@@ -16,7 +16,22 @@ methods have defaults.
 | `Slot::Vault(format!("…"))` | `Slot::Vault(format!("…").into())` |
 | `Slot::Vault(entry) => entry` where a `String` is wanted | `entry.to_string()` |
 | `Slot::Vault(entry) \| Slot::Keychain(entry) => …` | two arms |
-| `Slot::Vault(entry) => vault.delete(entry)` | compiles, but deletes another profile's sign-in: call `Slot::delete`, or check `entry.spared()` |
+
+**Two patterns compile and are not protected.** A CLI that matches on `Slot` and calls the vault
+itself can still use another profile's sign-in:
+
+| Code | Change to |
+|---|---|
+| `Slot::Vault(entry) => vault.delete(entry)`, or `take` | `Slot::delete`, or check `entry.spared()` first |
+| `Slot::Vault(entry) => vault.get(entry)`, or `put`, `get_json`, `put_json` | `Slot::get_json` and `set_json`, or `vault.get(entry.own()?)` |
+
+**`profiles adopt` refuses a sign-in kept under another profile** (exit 2, nothing changed): a vault
+entry `work/…` while a profile is stored as `work`. `Profiles::adopt_legacy` checks it, so a CLI's
+own command that calls it does too. A profile being removed is listed until what it keeps is
+deleted, so nothing is adopted from under a removal. In a config that has such a pair from an
+earlier release, the profile that did not adopt the entry gets exit 1 from `Slot::get_json` and
+`Slot::set_json`, never "signed out": the error names both profiles and the way out
+(`profiles remove`, then `profiles add`). The one that adopted it works as before.
 
 - **Fixed: `profiles remove` could delete sign-ins that were not the profile's.** A profile from
   before v0.53.0 is stored under its own name. Named `drive`, its removal deleted every
@@ -48,7 +63,8 @@ methods have defaults.
 - New `KeyCheck::map_failure`: `auth key` on a lost or damaged key gives the remedy the CLI's other
   commands give. With `pk-cli-drive`:
   `.map_failure(|e| drive.account(&name).in_commands(e))`.
-- New `pk_cli_config::profile::is_library_entry`, `StorageName::sparing` and `StorageName::spared`.
+- New `pk_cli_config::profile::is_library_entry`, `StorageName::sparing`, `StorageName::spared` and
+  `StoredProfile::adopter_of`.
 
 ## v0.54.0 — 2026-12-12
 

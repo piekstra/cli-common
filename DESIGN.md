@@ -1321,7 +1321,7 @@ no command ever acts on "whatever is configured".
 | The check | `ProfileArg::require(&config.profiles, BIN)` (or `profile::require`) at the top of every command that touches an account, before any keychain or network work, so a missing flag never raises a keychain dialog |
 | The subcommand | `pk_cli_config::profile::command::{ProfilesCommand, run}`: `profiles list` (`profile-list/v1`), `add <NAME>`, `rename <FROM> <TO>`, `remove <NAME>` (asks; `--force`; exit 6 when it cannot ask), `adopt <NAME>`; `leftovers`, below; results are `profile-change/v1` (`action`, `name`, `from` on a rename, `kept_for` on a removal that left a sign-in another profile adopted: whose). A CLI that had profiles from its first release uses `ProfilesWithoutAdopt`, `run_without_adopt` and `require_without_adopt`, and no message names `adopt`. The CLI implements `ProfileHost`: load and save its config's `profiles`; `update`, which is required: a host over a `ConfigStore` file calls `update_in(store, \|cfg: &mut Config\| &mut cfg.profiles, change)`, the locked one, and only an in-memory test double calls `update_unlocked`; `type Help`, the `FlagHelp` its flag is declared with; and `remove_data`, which deletes what it keeps for a profile and then drops the config entry |
 | Storage name | What a CLI keeps for a profile is keyed by the profile's storage name (`StorageName`), never by its name. See below |
-| Where a credential lives | `pk_cli_auth::profile::Slot::of(&profiles, &name, "<entry>")`: the vault entry `<storage name>/<entry>` (one keychain item, the vault's key, for every profile), or, for the profile that adopted the pre-profiles sign-in, the keychain item it always used. It is an error for a profile that is not configured or whose storage name is damaged or another's, so neither reads as signed out and neither has a slot to write to |
+| Where a credential lives | `pk_cli_auth::profile::Slot::of(&profiles, &name, "<entry>")`: the vault entry `<storage name>/<entry>` (one keychain item, the vault's key, for every profile), or, for the profile that adopted the pre-profiles sign-in, the keychain item it always used. It is an error for a profile that is not configured or whose storage name is damaged or another's, so neither reads as signed out and neither has a slot to write to. Read, write and delete with `Slot`'s own methods, which refuse or leave an entry another profile adopted ("Reserved names", below) |
 | Writing config | A command that writes config, a per-profile setting included, calls `ConfigStore::update(\|cfg\| …)` and never `load` then `save` across a network or keychain call. `update` takes an OS advisory lock (`pk_cli_core::lock_file`, `File::lock`), loads the file under it, applies the closure, saves atomically only when the closure returns `Ok` and changed something, and releases the lock. The kernel drops the lock when its holder dies, so it cannot go stale. A contender retries every 25 ms for 10 s (`with_lock_wait`), then fails with exit 5 (retry), naming the lock file in the error and in its `lsof` remedy, having changed nothing. The slow work (a provider call, a keychain read) runs first, outside the lock; the closure re-checks what it relied on. A bare `save` takes no lock |
 | Where the config lock lives | Preferred: the app's own config directory, `~/.config/<bin>/` (`~` from `HOME`, then `USERPROFILE`, as `token-refresh.lock`), so a config file linked into a dotfiles checkout leaves no lock file in the checkout. Where `~/.config/<bin>` is itself a link into one, the checkout is the app's directory and the lock is in it: ignore `*.lock` there. Fallback, with no home directory or where the lock cannot be created there: the config file's own directory, after its links are followed. Created `0600` (a wider one tightened), holds nothing, never removed. Where neither can hold it, an `update` whose closure changes nothing succeeds read-only, and one that changes something writes nothing and fails (exit 1) naming both. A preferred lock file that exists and will not open (one a root run left), or may exist in a directory this user cannot search, is an error, never a reason to fall back |
 | Which lock a config gets | `<file>.lock` when the file is in the lock's directory (the usual `config.json.lock`), else `<file>.<hash>.lock`, FNV-1a of the file's canonical path: links followed in every component, a dangling one included, `..` resolved, and the part that does not exist yet appended. Every path to one file gets one lock, before and after its directory is created |
@@ -1419,11 +1419,22 @@ profiles when it is a vault entry with a `/`.
   name, and `remove_profile` does not know the CLI's, so it would delete
   `client/secret` too. A CLI whose entries have no fixed names uses
   `remove_profile_except`, with the check `remove_beside_reserved` uses.
-- A profile can be stored where the sign-in another profile adopted is kept
-  (`work`, and the entry `work/signin`). Its removal deletes the rest and leaves
-  that entry, even if it was the removed profile's own sign-in too, and says
-  so. The storage name `Profiles::stored` gives carries the entry
-  (`StorageName::spared`), and `remove_owned`, `remove_profile`,
+- **`adopt` refuses a sign-in kept under another profile's storage name**
+  (`work/signin`, and a profile stored as `work`): exit 2, nothing changed,
+  naming that profile. `Profiles::adopt_legacy` checks it, under the config's
+  lock, so a command of the CLI's own that calls it does too. A profile being
+  removed is configured until `drop_entry`, after its data is deleted, so
+  nothing is adopted from under a removal.
+- A config an earlier release wrote can have such a pair. The profile that did
+  not adopt the entry then neither reads nor writes it: `Slot::get_json` and
+  `Slot::set_json` are exit 1, naming both profiles and the way out
+  (`profiles remove work`, then `profiles add work`). It never reads as signed
+  out, since signing in would replace the other account's sign-in. The profile
+  that adopted it works as before. A CLI that calls the vault itself takes the
+  name from `SlotEntry::own()`, not from the entry as a `&str`, which is not
+  checked. The removal of the one that did not adopt the entry deletes the
+  rest, leaves that entry and says so. The storage name `Profiles::stored`
+  gives carries the entry (`StorageName::spared`), and `remove_owned`, `remove_profile`,
   `remove_profile_except`, `remove_entries` and `Slot::delete` leave it.
   `Vault::delete` and `Vault::take` do not: they take the entry named, whoever's
   it is.

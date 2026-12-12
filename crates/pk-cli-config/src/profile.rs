@@ -216,14 +216,15 @@ impl Profiles {
             ))
             .with_remedy("delete the entry that was added by hand from the config file"));
         }
-        let spared: Vec<String> = self
+        let adopted: Vec<(ProfileName, String)> = self
             .adopted_under(name, &storage)
-            .map(|(_, entry)| entry.to_string())
+            .map(|(other, entry)| (other.clone(), entry.to_string()))
             .collect();
         Ok(StoredProfile {
             name: name.clone(),
-            storage: storage.sparing(spared),
+            storage: storage.sparing(adopted.iter().map(|(_, entry)| entry.clone())),
             legacy: self.legacy_credential(name).map(str::to_string),
+            adopted,
         })
     }
 
@@ -295,7 +296,14 @@ impl Profiles {
     /// it has always used). The credential is not moved or renamed, so its
     /// keychain grant carries over with no new Always Allow; the CLI reads
     /// [`Profiles::legacy_credential`] to find it. Only one profile may own
-    /// it. `false` when `name` exists already.
+    /// it. `false` when `name` adopted it already.
+    ///
+    /// Exit 2, with nothing changed, for a vault entry under another
+    /// profile's storage name (`work/session`, and a profile stored as
+    /// `work`): the two would share one sign-in. Call it inside the config's
+    /// locked update, as `profiles adopt` does. That profile is configured
+    /// until `profiles remove` has deleted what it keeps, so nothing is
+    /// adopted from under a removal that is running.
     pub fn adopt_legacy(&mut self, name: ProfileName, legacy: &str) -> Result<bool, CliError> {
         if let Some(owner) = self.legacy_owner() {
             if owner != &name {
@@ -309,6 +317,21 @@ impl Profiles {
             return Err(CliError::Usage(format!(
                 "profile `{name}` exists already; adopt the earlier sign-in under a new name"
             )));
+        }
+        if let Some((first, _)) = legacy.split_once('/') {
+            for other in self.names() {
+                // One that does not read could be stored there: its error.
+                if self.stored(other)?.storage.as_str() == first {
+                    return Err(CliError::Usage(format!(
+                        "the earlier sign-in `{legacy}` is kept under profile `{other}`, so \
+                         profile `{name}` cannot adopt it; nothing was changed"
+                    ))
+                    .with_remedy(format!(
+                        "use profile `{other}` if the sign-in is its own; for another account, \
+                         `profiles add {name}` and sign that in"
+                    )));
+                }
+            }
         }
         let mut settings = Map::new();
         settings.insert(LEGACY_KEY.into(), Value::String(legacy.to_string()));
@@ -430,6 +453,8 @@ pub struct StoredProfile {
     name: ProfileName,
     storage: StorageName,
     legacy: Option<String>,
+    /// [`Profiles::adopted_under`] its storage name.
+    adopted: Vec<(ProfileName, String)>,
 }
 
 impl StoredProfile {
@@ -446,6 +471,18 @@ impl StoredProfile {
     /// Where the sign-in it adopted is kept; [`Profiles::legacy_credential`].
     pub fn legacy_credential(&self) -> Option<&str> {
         self.legacy.as_deref()
+    }
+
+    /// The other profile that adopted the vault entry `entry`, kept under
+    /// this one's storage name: this one must neither read, write nor delete
+    /// it. Only a config from before v0.55.0 has such a pair, since
+    /// [`Profiles::adopt_legacy`] refuses to make one. `pk_cli_auth`'s `Slot`
+    /// checks it.
+    pub fn adopter_of(&self, entry: &str) -> Option<&ProfileName> {
+        self.adopted
+            .iter()
+            .find(|(_, adopted)| adopted == entry)
+            .map(|(other, _)| other)
     }
 }
 

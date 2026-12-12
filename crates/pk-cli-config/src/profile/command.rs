@@ -447,8 +447,9 @@ fn run_as(
                 *force,
                 &format!("Remove profile `{name}` and its sign-in from this machine?"),
             )?;
-            // A person can take a while to answer, and another profile may
-            // have adopted what is kept under this one's storage name.
+            // A person can take a while to answer, and the config may have
+            // changed: renamed, or, by a release before v0.55.0, what is kept
+            // under this one's storage name adopted as another profile.
             let now = host.load()?;
             if let Ok(current) = now.holder(&gone) {
                 gone = now.stored(&current)?;

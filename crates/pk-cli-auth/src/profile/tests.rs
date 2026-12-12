@@ -687,6 +687,8 @@ fn a_slot_leaves_the_sign_in_another_profile_adopted() {
             matches!(&slot, Slot::Vault(e) if e.spared() == left),
             "{at}"
         );
+        assert_eq!(slot.get_json::<String>(&keychain, &vault).is_err(), left);
+        assert_eq!(slot.set_json(&keychain, &vault, &"x").is_err(), left);
         assert_eq!(slot.delete(&keychain, &vault).unwrap(), !left, "{at}");
         assert_eq!(vault.contains(&at).unwrap(), left, "{at}");
         assert!(!slot.delete(&keychain, &vault).unwrap());

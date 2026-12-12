@@ -705,19 +705,48 @@ fn a_removal_knows_the_sign_in_another_profile_adopted_beside_it() {
     assert_eq!(names(&host), ["owner1"]);
 }
 
-/// The question waits for a person, and an `adopt` can land meanwhile.
+/// The question waits for a person, and a release before v0.55.0 can adopt
+/// meanwhile what this one refuses.
 #[test]
 fn a_removal_knows_a_sign_in_adopted_while_its_question_waited() {
     let host = Host::default();
     *host.profiles.borrow_mut() = serde_json::from_str(r#"{"work":{}}"#).unwrap();
     assert!(stored(&host, "work").storage().spared().is_empty());
     *host.after_load.borrow_mut() = Some(Box::new(|profiles| {
-        profiles.adopt_legacy(n("owner1"), "work/signin").unwrap();
+        *profiles =
+            serde_json::from_str(r#"{"work":{},"owner1":{"legacy_credential":"work/signin"}}"#)
+                .unwrap();
     }));
     remove(&host, "work").unwrap();
     assert!(host.after_load.borrow().is_none());
     assert_eq!(host.removed.borrow()[0].storage().spared(), ["work/signin"]);
     assert_eq!(names(&host), ["owner1"]);
+}
+
+#[test]
+fn adopt_refuses_what_is_kept_under_another_profile() {
+    let host = Host {
+        legacy: Some("work/signin".into()),
+        ..Host::default()
+    };
+    *host.profiles.borrow_mut() = serde_json::from_str(r#"{"work":{}}"#).unwrap();
+    let before = host.profiles.borrow().clone();
+    let adopt = ProfilesCommand::Adopt {
+        name: "owner1".into(),
+    };
+    let err = run(&adopt, &host, &quiet_json()).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains("under profile `work`"), "{err}");
+    assert_eq!(*host.profiles.borrow(), before);
+    assert_eq!(host.saves.get(), 0);
+    // Nor while `work` is being removed: it is listed until that is done.
+    host.meanwhile(|profiles| {
+        let err = profiles.adopt_legacy(n("owner1"), "work/signin");
+        assert_eq!(err.unwrap_err().exit_code(), 2);
+    });
+    remove(&host, "work").unwrap();
+    assert!(host.during.borrow().is_none());
+    assert!(names(&host).is_empty());
 }
 
 /// `<bin> profiles migrate <NAME>`, a command of the CLI's own.
