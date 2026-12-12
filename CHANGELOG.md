@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.51.0 — 2026-12-12
+
+- New `Vault::clear_if_empty`: deletes the vault's key item only when no entry is left, deciding and
+  deleting under the key lock, with no keychain read. `auth logout --forget` in a CLI with profiles
+  deletes the profile's own entries and then calls it. Asking only whether a configured profile keeps
+  a key misses an entry nothing names (a rename that moved it and did not commit), and `clear` then
+  deletes it.
+- With no profile configured, the errors for a missing or unknown `--profile`, and `profiles list`,
+  name `profiles adopt <NAME>` beside `profiles add <NAME>`. After an upgrade they named only `add`,
+  which leaves the sign-in from before profiles, and any history kept with it, unused.
+
 ## v0.50.0 — 2026-12-12
 
 - **Breaking: `ProfileHost::update` is a required method.** Every host must implement it; a

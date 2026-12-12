@@ -351,8 +351,10 @@ pub struct ProfileMove {
     /// Entries moved (or removed).
     pub moved: usize,
     /// Files in the vault that do not decrypt, left as they are. A CLI says
-    /// so, naming `auth logout --forget` (which clears the vault) as the way
-    /// to remove them.
+    /// so, naming the vault's directory ([`Vault::dir`]) for its owner to
+    /// remove them from. `auth logout --forget` does not remove one it cannot
+    /// tell is its profile's, and such a file keeps the vault's key
+    /// ([`Vault::clear_if_empty`]); only [`Vault::clear`] removes every file.
     pub unreadable: usize,
 }
 
@@ -973,17 +975,58 @@ impl Vault {
     /// deleted one. A removed id could not tell such a process that its key
     /// is gone if it cached the key before any id existed.
     pub fn clear(&self) -> Result<usize, CliError> {
+        // A vault that never existed is left so: nothing is created.
+        let exists = self
+            .dir
+            .try_exists()
+            .map_err(|e| io_error("reading", &self.dir, &e))?;
+        self.clear_where(exists, |_| true)
+            .map(|removed| removed.unwrap_or(0))
+    }
+
+    /// [`clear`](Self::clear), only when no entry is left: the key item goes
+    /// and the answer is `true`. With any entry it removes nothing and
+    /// answers `false`.
+    ///
+    /// For `auth logout --forget` with profiles: delete the profile's own
+    /// entries, then call this. It looks at the entry files and not at a
+    /// list of profiles, so an entry no configured profile names (a rename
+    /// that moved it and did not commit, a profile an older version dropped
+    /// from the config, one that does not decrypt) keeps the key it needs.
+    /// The look and the removal are one step under the key lock, which
+    /// [`put`](Self::put) holds through its write, so a sign-in stored
+    /// meanwhile is never left without its key. The directory is created
+    /// where there is none, to hold that lock. Reads no keychain item.
+    pub fn clear_if_empty(&self) -> Result<bool, CliError> {
+        self.refuse_unreachable()?;
+        self.ensure_dir()?;
+        self.clear_where(true, <[PathBuf]>::is_empty)
+            .map(|removed| removed.is_some())
+    }
+
+    /// The removal behind both: `allowed` sees the entry files under the key
+    /// lock; `None` when it refuses. `exists`: the directory is there, to
+    /// lock and to list.
+    fn clear_where(
+        &self,
+        exists: bool,
+        allowed: impl FnOnce(&[PathBuf]) -> bool,
+    ) -> Result<Option<usize>, CliError> {
         self.refuse_unreachable()?;
         let mut removed = 0;
         // The lock before the cache, the order `put` takes them in.
-        let held = if self.dir.exists() {
-            Some(self.lock_key()?)
+        let held = if exists { Some(self.lock_key()?) } else { None };
+        let entries = if held.is_some() {
+            self.entry_files()?
         } else {
-            None
+            Vec::new()
         };
+        if !allowed(&entries) {
+            return Ok(None);
+        }
         let mut cached = self.key.lock().unwrap();
         if held.is_some() {
-            for path in self.entry_files()? {
+            for path in entries {
                 fs::remove_file(&path).map_err(|e| io_error("deleting", &path, &e))?;
                 removed += 1;
             }
@@ -998,7 +1041,7 @@ impl Vault {
         *cached = None;
         // A read still waiting would answer with the deleted key.
         *self.loading.lock().unwrap() = None;
-        Ok(removed)
+        Ok(Some(removed))
     }
 
     /// Move items from `from` (the keychain items a CLI kept before the

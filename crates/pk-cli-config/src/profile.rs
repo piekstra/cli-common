@@ -281,7 +281,7 @@ impl Profiles {
 /// environment variable, no config value, and a lone profile is never
 /// picked. Missing (or empty) is exit 2 saying the command needs
 /// `--profile <NAME>`, listing the configured names, or, with none, naming
-/// `<bin> profiles add <NAME>`; malformed or unknown is exit 2 too.
+/// `<bin> profiles add <NAME>` and `<bin> profiles adopt <NAME>`; malformed or unknown is exit 2 too.
 pub fn require(
     given: Option<&str>,
     configured: &Profiles,
@@ -292,18 +292,37 @@ pub fn require(
     };
     let name = ProfileName::parse(raw)?;
     if !configured.contains(&name) {
-        return Err(unknown(&name, configured)
-            .with_remedy(format!("add it with `{bin} profiles add {name}`")));
+        let mut remedy = format!("add it with `{bin} profiles add {name}`");
+        if configured.is_empty() {
+            remedy.push_str(&adopt_hint(bin, name.as_str()));
+        }
+        return Err(unknown(&name, configured).with_remedy(remedy));
     }
     Ok(name)
+}
+
+/// How to get a first profile. Right after an upgrade there is none, and the
+/// sign-in from before profiles is still there: `profiles add` alone would
+/// leave it, and whatever the CLI keeps with it, behind unused.
+fn first_profile(bin: &str) -> String {
+    format!(
+        "add one with `{bin} profiles add <NAME>`{}",
+        adopt_hint(bin, "<NAME>")
+    )
+}
+
+fn adopt_hint(bin: &str, name: &str) -> String {
+    format!(
+        ", or, if {bin} was signed in before it had profiles, keep that sign-in with \
+         `{bin} profiles adopt {name}`"
+    )
 }
 
 fn missing(configured: &Profiles, bin: &str) -> CliError {
     let base = "this command acts on an account and needs `--profile <NAME>`; \
                 there is no default profile";
     if configured.is_empty() {
-        CliError::Usage(format!("{base}; no profile is configured"))
-            .with_remedy(format!("add one with `{bin} profiles add <NAME>`"))
+        CliError::Usage(format!("{base}; no profile is configured")).with_remedy(first_profile(bin))
     } else {
         CliError::Usage(format!("{base}; profiles: {}", configured.joined()))
             .with_remedy(format!("pass one, e.g. `{bin} --profile <NAME> …`"))
@@ -449,7 +468,18 @@ mod tests {
     fn with_none_configured_the_remedy_is_profiles_add() {
         let err = require(None, &Profiles::new(), "ex").unwrap_err();
         assert_eq!(err.exit_code(), 2);
-        assert_eq!(err.remedy(), Some("add one with `ex profiles add <NAME>`"));
+        let remedy = err.remedy().unwrap();
+        assert!(remedy.contains("`ex profiles add <NAME>`"), "{remedy}");
+        assert!(remedy.contains("`ex profiles adopt <NAME>`"), "{remedy}");
+        // A named profile on a CLI that has none: the same choice. Once one
+        // exists, an unknown name is only added.
+        let err = require(Some("owner1"), &Profiles::new(), "ex").unwrap_err();
+        let remedy = err.remedy().unwrap();
+        assert!(remedy.contains("`ex profiles adopt owner1`"), "{remedy}");
+        let mut one = Profiles::new();
+        one.add(ProfileName::parse("owner1").unwrap());
+        let err = require(Some("owner2"), &one, "ex").unwrap_err();
+        assert_eq!(err.remedy(), Some("add it with `ex profiles add owner2`"));
     }
 
     #[test]
