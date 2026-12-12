@@ -18,7 +18,8 @@
 //! from a [`ProfileName`]. An entry [`Slot`] does not cover is
 //! `profiles.stored(&name)?.storage().entry("<entry>")`.
 
-use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile};
+use pk_cli_config::profile::command::DropEntry;
+use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_core::CliError;
 use pk_cli_secrets::CredentialStore;
 use serde::{de::DeserializeOwned, Serialize};
@@ -129,6 +130,85 @@ pub fn store_renewal<T>(
     store: impl FnOnce(&ProfileName) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     store(&load()?.holder(renewing)?)
+}
+
+/// `auth login --browser` for `signed_in`: `capture` opens the browser on the
+/// profile's browser profile and reads the session, and `store` stores it as
+/// [`store_signin`] does. `profiles remove` can run while this waits for the
+/// lock or for the person, and a browser profile made after the removal
+/// deleted its own would stay, with the provider's session in it, under a
+/// storage name no profile has. So this
+///
+/// - waits for the lock ([`RefreshLock::before_signin`]), then checks that the
+///   profile is still there, before `capture`;
+/// - runs `forget_browser` when the sign-in fails, or is refused, and the
+///   profile is gone. One that fails with the profile still there keeps its
+///   browser profile, and with it the remembered device.
+///
+/// The error is the sign-in's; a `forget_browser` that fails too is added to
+/// it. [`remove_with_browser`] is the removal's half. With `pk-cli-browser`:
+///
+/// ```ignore
+/// browser_signin(
+///     &lock,
+///     || Ok(config.load::<Config>()?.profiles),
+///     &profile,
+///     || read_session(Launch::new(BIN).profile_name(profile.storage())),
+///     |_name, session| vault.put_json(&profile.storage().entry("session"), &session),
+///     |storage| pk_cli_browser::forget_named_profile(BIN, storage),
+/// )?;
+/// ```
+pub fn browser_signin<S, T, E: Into<CliError>>(
+    lock: &RefreshLock,
+    load: impl Fn() -> Result<Profiles, CliError>,
+    signed_in: &StoredProfile,
+    capture: impl FnOnce() -> Result<S, CliError>,
+    store: impl FnOnce(&ProfileName, S) -> Result<T, CliError>,
+    forget_browser: impl FnOnce(&StorageName) -> Result<bool, E>,
+) -> Result<T, CliError> {
+    lock.before_signin()?;
+    load()?.holder(signed_in)?;
+    capture()
+        .and_then(|session| store_signin(lock, &load, signed_in, |name| store(name, session)))
+        .map_err(|failed| {
+            // A config that does not read does not say the profile is gone.
+            if !load().is_ok_and(|now| now.holder(signed_in).is_err()) {
+                return failed;
+            }
+            match forget_browser(signed_in.storage()) {
+                Ok(_) => failed,
+                Err(e) => failed.with_note(format_args!(
+                    "the browser profile of the removed profile is still on this machine and may \
+                     hold its session: {}",
+                    e.into()
+                )),
+            }
+        })
+}
+
+/// [`ProfileHost::remove_data`](pk_cli_config::profile::command::ProfileHost::remove_data)
+/// for a CLI with `auth login --browser`: `forget_browser`, then
+/// [`RefreshLock::forget_then`] with `delete`, which removes everything else
+/// kept for `gone` (an adopted sign-in too), and `drop_entry`.
+///
+/// `forget_browser` comes first because it is the step that refuses (a
+/// browser still open on the profile), with everything then left in place. It
+/// runs again with the lock held, just before `drop_entry`, for a sign-in
+/// that opened the browser in between; refused there, the profile stays
+/// listed and the same command finishes it. It must not wait for the browser:
+/// `pk_cli_browser::forget_named_profile` removes or refuses at once.
+pub fn remove_with_browser<T, E: Into<CliError>>(
+    lock: &RefreshLock,
+    gone: &StoredProfile,
+    forget_browser: impl Fn(&StorageName) -> Result<bool, E>,
+    delete: impl Fn() -> Result<T, CliError>,
+    drop_entry: DropEntry<'_>,
+) -> Result<T, CliError> {
+    forget_browser(gone.storage()).map_err(Into::into)?;
+    lock.forget_then(delete, || {
+        forget_browser(gone.storage()).map_err(Into::into)?;
+        drop_entry()
+    })
 }
 
 #[cfg(test)]

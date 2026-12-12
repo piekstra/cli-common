@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
+use pk_cli_auth::profile::{browser_signin, remove_with_browser, store_signin};
 use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::KeyStore;
 use pk_cli_auth::{key, AuthStatus, KeyArgs, LoginArgs, LogoutArgs, SetCredentialArgs};
@@ -350,42 +351,12 @@ fn store_credential(
     account: &str,
     secret: &pk_cli_secrets::Secret,
 ) -> Result<(), CliError> {
-    pk_cli_auth::profile::store_signin(
+    store_signin(
         lock,
         || Ok(store.load::<Config>()?.profiles),
         profile,
         |_name| creds.set(account, secret),
     )
-}
-
-/// `auth login --browser`: `capture` opens Chrome on `profile`'s browser
-/// profile and reads the session, which is stored. `profiles remove` can run
-/// while this waits for the lock or for the person, so the profile is checked
-/// before Chrome starts, and a browser profile made after the removal
-/// deleted its own is deleted here: nothing else would find it.
-fn sign_in_through_browser(
-    store: &ConfigStore,
-    creds: &dyn KeyStore,
-    lock: &RefreshLock,
-    profile: &StoredProfile,
-    account: &str,
-    capture: impl FnOnce() -> Result<pk_cli_secrets::Secret, CliError>,
-    forget_browser: impl FnOnce(&StorageName) -> Result<bool, BrowserError>,
-) -> Result<(), CliError> {
-    lock.before_signin()?;
-    store.load::<Config>()?.profiles.holder(profile)?;
-    let stored = capture()
-        .and_then(|session| store_credential(store, creds, lock, profile, account, &session));
-    if stored.is_err() {
-        // A config that does not read does not say that it is gone.
-        let now = store.load::<Config>();
-        if now.is_ok_and(|cfg| cfg.profiles.holder(profile).is_err()) {
-            if let Err(e) = forget_browser(profile.storage()) {
-                eprintln!("warning: the removed profile's browser profile is still here: {e}");
-            }
-        }
-    }
-    stored
 }
 
 /// `auth status`, from what was found.
@@ -433,19 +404,13 @@ impl ProfileHost for Host<'_> {
         update_in(self.store, |cfg: &mut Config| &mut cfg.profiles, change)
     }
     fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
-        // The browser profile first: it is the step that refuses (a Chrome
-        // still open on it), and refusing then leaves everything in place.
-        (self.forget_browser)(gone.storage())?;
         let account = credential_account(&self.store.load()?, gone);
-        (self.lock)()?.forget_then(
+        remove_with_browser(
+            &(self.lock)()?,
+            gone,
+            self.forget_browser,
             || self.creds.delete(&account),
-            || {
-                // Again for a sign-in that opened Chrome since. Quick with
-                // the lock held: it is gone already, or it is removed or
-                // refused at once, never waited for.
-                (self.forget_browser)(gone.storage())?;
-                drop_entry()
-            },
+            drop_entry,
         )?;
         Ok(())
     }
@@ -721,13 +686,12 @@ fn auth(
                 // `browser_session`'s confirm hook is where a real CLI
                 // verifies the session with one provider read; it stores
                 // it as one JSON item.
-                sign_in_through_browser(
-                    store,
-                    creds,
+                browser_signin(
                     &lock,
+                    || Ok(store.load::<Config>()?.profiles),
                     &profile,
-                    &user,
                     capture,
+                    |_name, session| creds.set(&user, &session),
                     |storage| pk_cli_browser::forget_named_profile(BIN, storage),
                 )?;
                 eprintln!("session captured from the browser and stored in the OS keychain");
@@ -1169,98 +1133,54 @@ mod tests {
             .join(format!("browser-profile-{storage}"))
     }
 
-    /// `profiles remove` while `auth login --browser` runs leaves no browser
-    /// profile, wherever the sign-in has got to.
+    /// `profiles remove` takes the kept browser profile, one a sign-in made
+    /// since its first delete included, and no other profile's.
     #[test]
-    fn a_removal_during_a_browser_sign_in_leaves_no_browser_profile() {
-        let tmp = Scratch::new("browser-race");
+    fn removing_a_profile_removes_its_browser_profile() {
+        let tmp = Scratch::new("browser-remove");
         let root = tmp.0.join("browser");
         let store = ConfigStore::new(BIN)
             .with_override(Some(tmp.0.join("config.json")))
             .with_lock_dir(&tmp.0);
-        let keys = pk_cli_auth::vault::MemoryKeys::new();
-        let lock = || RefreshLock::at(tmp.0.join("refresh.lock"));
-        let forget =
-            |storage: &StorageName| pk_cli_browser::forget_named_profile_in(&root, BIN, storage);
-        let run = |cmd: ProfilesCommand, forget_browser: &dyn Fn(&StorageName) -> _| {
-            let host = Host {
-                store: &store,
-                creds: &keys,
-                lock: &|| Ok(lock()),
-                forget_browser,
-            };
-            let common = CommonArgs {
-                json: true,
-                quiet: true,
-                ..CommonArgs::default()
-            };
-            pk_cli_config::profile::command::run(&cmd, &host, &common).unwrap()
+        let cfg = store
+            .update(|cfg: &mut Config| {
+                cfg.profiles.add(name("adult1"));
+                cfg.profiles.add(name("adult2"));
+                Ok(cfg.profiles.clone())
+            })
+            .unwrap();
+        let dir = |n: &str| browser_dir(&root, cfg.stored(&name(n)).unwrap().storage());
+        let (adult1, adult2) = (dir("adult1"), dir("adult2"));
+        for kept in [&adult1, &adult2] {
+            std::fs::create_dir_all(kept).unwrap();
+        }
+        let calls = std::cell::Cell::new(0);
+        let forget = |storage: &StorageName| {
+            let gone = pk_cli_browser::forget_named_profile_in(&root, BIN, storage);
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                std::fs::create_dir_all(&adult1).unwrap();
+            }
+            gone
         };
-        let remove = || ProfilesCommand::Remove {
+        let host = Host {
+            store: &store,
+            creds: &pk_cli_auth::vault::MemoryKeys::new(),
+            lock: &|| Ok(RefreshLock::at(tmp.0.join("refresh.lock"))),
+            forget_browser: &forget,
+        };
+        let common = CommonArgs {
+            json: true,
+            quiet: true,
+            ..CommonArgs::default()
+        };
+        let remove = ProfilesCommand::Remove {
             name: "adult1".into(),
             force: true,
         };
-        let add = || {
-            let cmd = ProfilesCommand::Add {
-                name: "adult1".into(),
-            };
-            run(cmd, &forget);
-            let cfg: Config = store.load().unwrap();
-            cfg.profiles.stored(&name("adult1")).unwrap()
-        };
-        // Chrome makes its profile when it opens.
-        let open = |p: &StoredProfile| {
-            std::fs::create_dir_all(browser_dir(&root, p.storage())).unwrap();
-        };
-        let session = || Ok(pk_cli_secrets::Secret::new("session"));
-        let sign_in = |p: &StoredProfile, capture: &dyn Fn() -> Result<_, CliError>| {
-            sign_in_through_browser(&store, &keys, &lock(), p, "acct", capture, forget)
-        };
-
-        // Removed before Chrome starts: it does not start.
-        let profile = add();
-        run(remove(), &forget);
-        let late = sign_in(&profile, &|| panic!("Chrome started for a removed profile"));
-        assert!(late.unwrap_err().to_string().contains("was removed"));
-
-        // Removed between that check and Chrome's start, so the removal
-        // found no browser profile to delete.
-        let profile = add();
-        let late = sign_in(&profile, &|| {
-            run(remove(), &forget);
-            open(&profile);
-            session()
-        });
-        assert!(late.unwrap_err().to_string().contains("was removed"));
-        assert!(keys.get("acct").unwrap().is_none());
-        assert!(!browser_dir(&root, profile.storage()).exists());
-
-        // Chrome opened after the removal's first delete: deleted again
-        // before the entry goes, with the lock held.
-        let profile = add();
-        let calls = std::cell::Cell::new(0);
-        run(remove(), &|storage| {
-            let gone = forget(storage);
-            calls.set(calls.get() + 1);
-            if calls.get() == 1 {
-                open(&profile);
-            } else {
-                assert!(lock().try_hold(|| Ok(())).unwrap().is_none());
-            }
-            gone
-        });
-        assert_eq!(calls.get(), 2);
-        assert!(!browser_dir(&root, profile.storage()).exists());
-
-        // A sign-in that fails for another reason keeps the browser profile,
-        // and with it the remembered device.
-        let profile = add();
-        let failed = sign_in(&profile, &|| {
-            open(&profile);
-            Err(CliError::Other("closed".into()))
-        });
-        assert!(failed.unwrap_err().to_string().contains("closed"));
-        assert!(browser_dir(&root, profile.storage()).exists());
+        pk_cli_config::profile::command::run(&remove, &host, &common).unwrap();
+        assert!(!adult1.exists());
+        assert!(adult2.exists());
     }
 
     /// `auth status` shows the configured username, never the key the

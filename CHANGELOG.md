@@ -46,6 +46,11 @@
   | A browser profile | the CLIs with `auth login --browser` | does not compile until it is a `StorageName` |
 
   Tests that add a profile and then look for `adult1/<entry>` fail now; take the key from `stored`.
+- **These compile too, and need the same change.** A CLI with no refresh lock yet (kin) makes
+  one with `RefreshLock::for_binary(BIN)`, since `store_signin` and `remove_data` need it. A check
+  after the sign-in that its profile is still there by name (`profiles.contains`) becomes
+  `store_signin`. A `profiles remove` that deletes and edits the config itself, outside
+  `ProfileHost`, does both in `forget_then` or `remove_with_browser`.
 - **`pk_cli_auth::profile::store_signin`** stores a sign-in under the refresh lock only if its
   profile is still there, so one removed meanwhile stores nothing even if the name was added again.
   **`store_renewal`** is the same check for a renewal's write-back, inside `RefreshLock::renew`,
@@ -56,10 +61,16 @@
   refused before; a profile removed and added again meanwhile is left alone.
 - `auth logout` must not remove the config file (`ConfigStore::clear`): it holds where every other
   profile's sign-in is kept. `example-cli` did, and no longer does. The `--forget` help says so.
-- `example-cli` to copy: `auth login --browser` checks its profile again before Chrome starts, and
-  deletes the browser profile when the sign-in is refused because the profile is gone; `profiles
-  remove` deletes it again under the lock; `auth status` shows the username, never the key it is
-  stored under.
+- **`pk_cli_auth::profile::browser_signin` and `remove_with_browser`**, for a CLI with
+  `auth login --browser`: a `profiles remove` that runs during the sign-in leaves no browser
+  profile behind. The sign-in checks its profile after the wait for the lock and before Chrome
+  opens, and forgets the browser profile when it fails and the profile is gone; the removal forgets
+  it first, and again under the lock just before the config entry goes. Both take closures, so
+  `pk-cli-auth` does not depend on `pk-cli-browser`. Use them in place of `before_signin`, the
+  capture and `store_signin`, and of `forget_then` in `remove_data`.
+- New `CliError::with_note` adds a second failure to an error's message and keeps its kind, reason
+  and remedy.
+- `example-cli auth status` shows the username, never the key it is stored under.
 - New for a CLI that had profiles from its first release: `ProfilesWithoutAdopt`,
   `run_without_adopt` and `require_without_adopt`. No message names `profiles adopt`.
 - New `ProfileFlag<H>` and `FlagHelp`: a CLI corrects `--profile`'s help and, in one place, the

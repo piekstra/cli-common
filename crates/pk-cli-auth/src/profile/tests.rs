@@ -297,3 +297,244 @@ fn a_sign_in_s_store_inside_the_lock_fails_and_stores_nothing() {
         .unwrap_err();
     assert_eq!(err.exit_code(), 5);
 }
+
+/// A CLI with a kept browser profile: its config, its one stored session and
+/// whether a browser profile is there.
+struct Browsing {
+    dir: tempfile::TempDir,
+    profiles: std::sync::Mutex<Profiles>,
+    started: StoredProfile,
+    stored: Cell<Option<&'static str>>,
+    browser: Cell<bool>,
+}
+
+impl Browsing {
+    fn new() -> Self {
+        let mut profiles = Profiles::new();
+        profiles.add(name("adult1"));
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            started: profiles.stored(&name("adult1")).unwrap(),
+            profiles: profiles.into(),
+            stored: Cell::new(None),
+            browser: Cell::new(false),
+        }
+    }
+    fn load(&self) -> Result<Profiles, CliError> {
+        Ok(self.profiles.lock().unwrap().clone())
+    }
+    fn forget(&self, storage: &StorageName) -> Result<bool, CliError> {
+        assert_eq!(storage, self.started.storage());
+        Ok(self.browser.replace(false))
+    }
+    fn drop_entry(&self) -> Result<(), CliError> {
+        self.profiles.lock().unwrap().remove(&name("adult1"));
+        Ok(())
+    }
+    fn remove(&self) {
+        remove_with_browser(
+            &lock(&self.dir),
+            &self.started,
+            |storage| self.forget(storage),
+            || Ok(self.stored.take()),
+            &|| self.drop_entry(),
+        )
+        .unwrap();
+    }
+    /// `capture` runs with the browser open, so its profile is there.
+    fn sign_in(
+        &self,
+        capture: impl FnOnce() -> Result<&'static str, CliError>,
+    ) -> Result<ProfileName, CliError> {
+        browser_signin(
+            &lock(&self.dir),
+            || self.load(),
+            &self.started,
+            || {
+                let read = capture();
+                self.browser.set(true);
+                read
+            },
+            |now, session| {
+                self.stored.set(Some(session));
+                Ok(now.clone())
+            },
+            |storage| self.forget(storage),
+        )
+    }
+}
+
+#[test]
+fn a_browser_sign_in_is_stored_and_keeps_its_browser_profile() {
+    let cli = Browsing::new();
+    assert_eq!(cli.sign_in(|| Ok("one")).unwrap(), name("adult1"));
+    assert_eq!((cli.stored.get(), cli.browser.get()), (Some("one"), true));
+
+    let renamed = cli.sign_in(|| {
+        let mut profiles = cli.profiles.lock().unwrap();
+        profiles.rename(&name("adult1"), &name("parent"))?;
+        Ok("two")
+    });
+    assert_eq!(renamed.unwrap(), name("parent"));
+    assert_eq!((cli.stored.get(), cli.browser.get()), (Some("two"), true));
+
+    // One that fails keeps the browser profile, and so the remembered device.
+    let failed = cli.sign_in(|| Err(CliError::Auth("closed".into())));
+    assert_eq!(failed.unwrap_err(), CliError::Auth("closed".into()));
+    assert!(cli.browser.get());
+}
+
+/// `profiles remove` while this sign-in waits for the lock: the browser does
+/// not open for it.
+#[test]
+fn a_browser_never_opens_for_a_profile_removed_during_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut with = Profiles::new();
+    with.add(name("adult1"));
+    let started = with.stored(&name("adult1")).unwrap();
+    let profiles = std::sync::Mutex::new(with);
+    let (held, wait_for_hold) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let (dir, profiles) = (&dir, &profiles);
+        scope.spawn(move || {
+            lock(dir)
+                .hold(|| {
+                    held.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                    profiles.lock().unwrap().remove(&name("adult1"));
+                    Ok(())
+                })
+                .unwrap();
+        });
+        wait_for_hold.recv_timeout(Duration::from_secs(20)).unwrap();
+        let late = browser_signin(
+            &lock(dir),
+            || Ok(profiles.lock().unwrap().clone()),
+            &started,
+            || -> Result<(), CliError> { panic!("the browser opened") },
+            |_, ()| Ok(()),
+            |_| -> Result<bool, CliError> { panic!("nothing was made to forget") },
+        );
+        assert!(late.unwrap_err().to_string().contains("was removed"));
+    });
+}
+
+#[test]
+fn a_removal_during_a_browser_sign_in_leaves_no_browser_profile() {
+    // The session was read: it is refused, and the browser profile goes.
+    let cli = Browsing::new();
+    let late = cli.sign_in(|| {
+        cli.remove();
+        Ok("late")
+    });
+    assert!(late.unwrap_err().to_string().contains("was removed"));
+    assert_eq!((cli.stored.get(), cli.browser.get()), (None, false));
+
+    // The sign-in failed by itself: its own error, and it goes too.
+    let cli = Browsing::new();
+    let failed = cli.sign_in(|| {
+        cli.remove();
+        Err(CliError::Auth("closed".into()))
+    });
+    assert_eq!(failed.unwrap_err(), CliError::Auth("closed".into()));
+    assert!(!cli.browser.get());
+
+    // The browser opened after the removal's first delete: deleted again
+    // before the entry goes, with the lock held.
+    let cli = Browsing::new();
+    let forgets = Cell::new(0);
+    remove_with_browser(
+        &lock(&cli.dir),
+        &cli.started,
+        |storage| {
+            let gone = cli.forget(storage);
+            forgets.set(forgets.get() + 1);
+            assert_eq!(held_by_another(&cli.dir), forgets.get() == 2);
+            cli.browser.set(forgets.get() == 1);
+            gone
+        },
+        || Ok(()),
+        &|| {
+            assert!(!cli.browser.get(), "before the entry");
+            cli.drop_entry()
+        },
+    )
+    .unwrap();
+    assert_eq!((forgets.get(), cli.browser.get()), (2, false));
+    assert!(cli.load().unwrap().is_empty());
+}
+
+#[test]
+fn a_browser_profile_that_cannot_be_forgotten_is_said_after_the_first_error() {
+    let cli = Browsing::new();
+    let both = browser_signin(
+        &lock(&cli.dir),
+        || cli.load(),
+        &cli.started,
+        || -> Result<(), CliError> {
+            cli.drop_entry()?;
+            Err(CliError::Auth("the sign-in timed out".into()).with_remedy("try again"))
+        },
+        |_, ()| Ok(()),
+        |_| Err::<bool, _>(CliError::Other("a window is open on x".into())),
+    )
+    .unwrap_err();
+    assert_eq!((both.exit_code(), both.remedy()), (3, Some("try again")));
+    let text = both.message();
+    assert!(text.starts_with("the sign-in timed out; "), "{text}");
+    assert!(
+        text.ends_with("its session: a window is open on x"),
+        "{text}"
+    );
+
+    // A config that stops reading does not say the profile is gone.
+    let cli = Browsing::new();
+    let reads = Cell::new(0);
+    let kept = browser_signin(
+        &lock(&cli.dir),
+        || {
+            reads.set(reads.get() + 1);
+            match reads.get() {
+                1 => cli.load(),
+                _ => Err(CliError::Other("parsing config.json".into())),
+            }
+        },
+        &cli.started,
+        || Err::<(), _>(CliError::Auth("closed".into())),
+        |_, ()| Ok(()),
+        |_| -> Result<bool, CliError> { panic!("forgotten on a guess") },
+    );
+    assert_eq!(kept.unwrap_err(), CliError::Auth("closed".into()));
+}
+
+/// Refused at the first delete everything is left; at the second the profile
+/// stays listed, for the same command to finish.
+#[test]
+fn a_removal_refused_by_an_open_browser_keeps_the_profile_listed() {
+    let cli = Browsing::new();
+    for refuse_at in [1, 2] {
+        let (forgets, deletes) = (Cell::new(0), Cell::new(0));
+        let err = remove_with_browser(
+            &lock(&cli.dir),
+            &cli.started,
+            |_| {
+                forgets.set(forgets.get() + 1);
+                if forgets.get() == refuse_at {
+                    Err(CliError::Other("a window is open".into()))
+                } else {
+                    Ok(false)
+                }
+            },
+            || {
+                deletes.set(deletes.get() + 1);
+                Ok(())
+            },
+            &|| panic!("the entry is dropped"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("a window is open"));
+        assert_eq!(deletes.get(), refuse_at - 1);
+    }
+    cli.remove();
+    assert!(cli.load().unwrap().is_empty());
+}
