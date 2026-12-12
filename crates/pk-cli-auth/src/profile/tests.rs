@@ -538,3 +538,123 @@ fn a_removal_refused_by_an_open_browser_keeps_the_profile_listed() {
     cli.remove();
     assert!(cli.load().unwrap().is_empty());
 }
+
+#[test]
+fn a_vault_s_leftovers_are_listed_under_auth_key_s_rules() {
+    use crate::vault::MemoryKeys;
+    use pk_cli_secrets::Secret;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let keys = Arc::new(MemoryKeys::new());
+    let open = || Vault::new(Arc::clone(&keys), dir.path().join("vault"));
+    let mut profiles: Profiles = serde_json::from_str(r#"{"home":{}}"#).unwrap();
+    profiles
+        .rename(&name("home"), &name("adult1"))
+        .expect("stored as home still");
+    let list = |args: &LeftoversArgs| {
+        let mut found = Leftovers::new("ex", &profiles).unwrap();
+        vault_leftovers(&open(), args, &["upload"], &mut found).map(|()| found.list())
+    };
+    let bounded = LeftoversArgs {
+        wait: Some(5),
+        ..LeftoversArgs::default()
+    };
+    // Nothing stored: nothing left.
+    for args in [&bounded, &LeftoversArgs::default()] {
+        assert!(list(args).unwrap().leftovers.is_empty());
+    }
+
+    for entry in [
+        "home/session",
+        "adult1.0/session",
+        "adult1.0/org/patient",
+        "drive/work/token",
+        "upload/1",
+        "_shared/client",
+        "session",
+    ] {
+        open().put(entry, &Secret::new("x")).unwrap();
+    }
+    for args in [&bounded, &LeftoversArgs::default()] {
+        let reads = keys.reads();
+        let found = list(args).unwrap();
+        assert_eq!(keys.reads(), reads + 1, "one read");
+        assert_eq!(found.leftovers.len(), 1, "{found:?}");
+        assert_eq!(found.leftovers[0].storage_name.as_str(), "adult1.0");
+        assert_eq!(found.leftovers[0].entries, 2);
+    }
+}
+
+/// A keychain that has the key and would have to ask for it.
+struct Asking;
+
+impl crate::vault::KeyStore for Asking {
+    fn get(&self, _: &str) -> Result<Option<pk_cli_secrets::Secret>, CliError> {
+        panic!("a read that may ask, with --no-dialog")
+    }
+    fn set(&self, _: &str, _: &pk_cli_secrets::Secret) -> Result<(), CliError> {
+        unreachable!()
+    }
+    fn delete(&self, _: &str) -> Result<bool, CliError> {
+        unreachable!()
+    }
+    fn get_quiet(&self, _: &str) -> Result<pk_cli_secrets::QuietRead, CliError> {
+        Ok(pk_cli_secrets::QuietRead::NeedsPerson)
+    }
+}
+
+#[test]
+fn leftovers_with_no_dialog_fail_rather_than_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::new(crate::vault::MemoryKeys::new(), dir.path());
+    vault
+        .put("old/session", &pk_cli_secrets::Secret::new("x"))
+        .unwrap();
+    let quiet = LeftoversArgs {
+        no_dialog: true,
+        ..LeftoversArgs::default()
+    };
+    let mut found = Leftovers::new("ex", &Profiles::new()).unwrap();
+    let vault = Vault::new(Asking, dir.path());
+    let err = vault_leftovers(&vault, &quiet, &[], &mut found).unwrap_err();
+    assert_eq!(err.exit_code(), 3);
+    let said = err.remedy().unwrap();
+    assert!(said.contains("`ex profiles leftovers`"), "{said}");
+    assert!(!said.contains("auth key"), "{said}");
+    assert!(found.list().leftovers.is_empty());
+}
+
+/// A keychain whose dialog is answered after three seconds.
+struct Slow(crate::vault::MemoryKeys);
+
+impl crate::vault::KeyStore for Slow {
+    fn get(&self, account: &str) -> Result<Option<pk_cli_secrets::Secret>, CliError> {
+        std::thread::sleep(Duration::from_secs(3));
+        self.0.get(account)
+    }
+    fn set(&self, account: &str, value: &pk_cli_secrets::Secret) -> Result<(), CliError> {
+        self.0.set(account, value)
+    }
+    fn delete(&self, account: &str) -> Result<bool, CliError> {
+        self.0.delete(account)
+    }
+}
+
+#[test]
+fn leftovers_wait_no_longer_than_they_are_told_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = std::sync::Arc::new(Slow(crate::vault::MemoryKeys::new()));
+    Vault::new(std::sync::Arc::clone(&keys), dir.path())
+        .put("old/session", &pk_cli_secrets::Secret::new("x"))
+        .unwrap();
+    let bounded = LeftoversArgs {
+        wait: Some(1),
+        ..LeftoversArgs::default()
+    };
+    let mut found = Leftovers::new("ex", &Profiles::new()).unwrap();
+    let vault = Vault::new(keys, dir.path());
+    let err = vault_leftovers(&vault, &bounded, &[], &mut found).unwrap_err();
+    assert_eq!(err.exit_code(), 3);
+    assert!(found.list().leftovers.is_empty());
+}

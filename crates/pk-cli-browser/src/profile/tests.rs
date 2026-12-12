@@ -971,3 +971,22 @@ fn the_profile_is_private_exclusive_and_removed_on_drop() {
     drop(other);
     std::fs::remove_dir(&parent).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn the_kept_named_profiles_are_listed_by_the_name_they_were_kept_under() {
+    let root = temp_root("list");
+    assert_eq!(named_profiles_in(&root, "t").unwrap(), []);
+    let names = ["adult1.0f", "Alice", "alice"].map(storage);
+    for name in names.iter().map(Some).chain([None]) {
+        drop(ProfileDir::open_kept(&root, "t", name, Path::new(NO_CHROME)).unwrap());
+    }
+    let dir = root.join("piekstra.t");
+    std::fs::write(dir.join("browser-profile-file"), "").unwrap();
+    std::os::unix::fs::symlink(&root, dir.join("browser-profile-link")).unwrap();
+    assert_eq!(
+        named_profiles_in(&root, "t").unwrap(),
+        [storage("Alice"), storage("adult1.0f"), storage("alice")]
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}

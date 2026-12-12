@@ -456,6 +456,62 @@ pub fn named_profile_exists(bin: &str, name: &StorageName) -> Result<bool, Brows
     exists_in(&default_root()?, bin, Some(name))
 }
 
+/// The storage names `bin` keeps a browser profile under, sorted, for a
+/// CLI's `profiles leftovers`. Empty when it keeps none. Takes no lock,
+/// follows no link and creates nothing.
+pub fn named_profiles(bin: &str) -> Result<Vec<StorageName>, BrowserError> {
+    named_in(&default_root()?, bin)
+}
+
+/// [`named_profiles`] under `root` instead of the per-user data dir. For a
+/// CLI's tests only (the `test-util` feature).
+#[cfg(any(test, feature = "test-util"))]
+pub fn named_profiles_in(root: &Path, bin: &str) -> Result<Vec<StorageName>, BrowserError> {
+    named_in(root, bin)
+}
+
+fn named_in(root: &Path, bin: &str) -> Result<Vec<StorageName>, BrowserError> {
+    let dir = root.join(format!("piekstra.{}", fs_safe(bin)));
+    let failed =
+        |e: std::io::Error| BrowserError::Profile(format!("reading {}: {e}", dir.display()));
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(failed(e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name();
+        let kept = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(KEPT_PROFILE)?.strip_prefix('-'))
+            .and_then(|n| StorageName::parse(&dir_name(n)).ok());
+        if let Some(kept) = kept {
+            if entry.file_type().map_err(failed)?.is_dir() {
+                names.push(kept);
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The name [`name_dir`] made `dir` from.
+fn dir_name(dir: &str) -> String {
+    let mut out = String::with_capacity(dir.len());
+    let mut upper = false;
+    for c in dir.chars() {
+        if c == '+' && !upper {
+            upper = true;
+            continue;
+        }
+        out.push(if upper { c.to_ascii_uppercase() } else { c });
+        upper = false;
+    }
+    out
+}
+
 /// [`profile_exists`] under `root` instead of the per-user data dir: the
 /// profile at `<root>/piekstra.<bin>/browser-profile`. For a CLI's tests only
 /// (the `test-util` feature).

@@ -29,6 +29,7 @@
 pub mod command;
 mod file;
 mod flag;
+pub mod leftovers;
 
 pub(crate) use file::for_file;
 pub use file::NEWER_KEY;
