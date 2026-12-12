@@ -111,10 +111,7 @@ impl ProfileHost for Cli<'_> {
     fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
         self.machine
             .lock()
-            .forget_then(
-                || self.machine.vault.remove_profile(gone.storage()),
-                drop_entry,
-            )
+            .forget_then(|| self.machine.vault.remove_owned(gone), drop_entry)
             .map(drop)
     }
     /// `client/secret` is the OAuth client every profile uses, and
@@ -224,10 +221,10 @@ impl Cli<'_> {
     }
     /// Whose sign-in `--profile <n>` finds.
     fn whose(&self, n: &str) -> Option<String> {
+        let vault = &self.machine.vault;
         match Slot::of(&self.load().unwrap(), &name(n), "session").unwrap() {
-            Slot::Vault(entry) | Slot::Keychain(entry) => {
-                self.machine.vault.get_json(&entry).unwrap()
-            }
+            Slot::Vault(entry) => vault.get_json(&entry).unwrap(),
+            Slot::Keychain(entry) => vault.get_json(&entry).unwrap(),
         }
     }
     fn file(&self) -> String {
@@ -756,6 +753,8 @@ fn a_removal_keeps_the_sign_in_another_profile_adopted_and_takes_the_rest() {
         // Its own removal is not held back by its own sign-in.
         let owner1 = cli.stored("owner1");
         assert!(owner1.storage().spared().is_empty());
+        cli.remove("owner1");
+        assert!(machine.vault.names().unwrap().is_empty());
     }
 }
 

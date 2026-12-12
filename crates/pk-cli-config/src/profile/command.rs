@@ -186,12 +186,17 @@ pub trait ProfileHost {
 
     /// Remove what the CLI keeps for `gone` ([`StoredProfile::storage`]): its
     /// sign-in, its browser profile, its cache; and an adopted earlier
-    /// sign-in ([`StoredProfile::legacy_credential`]). A vault entry goes
-    /// through `pk_cli_auth`'s `Vault::remove_profile` or
-    /// `Vault::remove_entries`, given `gone.storage()` itself: they leave the
-    /// sign-in another profile adopted ([`StorageName::spared`]), which
-    /// `Vault::delete` does not. Then run
-    /// `drop_entry`, which removes the profile from the config.
+    /// sign-in ([`StoredProfile::legacy_credential`]). Then run `drop_entry`,
+    /// which removes the profile from the config.
+    ///
+    /// In a vault, `pk_cli_auth`'s `Vault::remove_owned(gone)` is all of it.
+    /// In parts: entries under `gone.storage()` go through
+    /// `Vault::remove_profile` or `Vault::remove_entries`, which leave a
+    /// sign-in another profile adopted ([`StorageName::spared`]). The
+    /// profile's own adopted sign-in (`gone.legacy_credential()`), when it is
+    /// kept outside `gone.storage()`, is still deleted by its full name
+    /// (`Vault::delete` for a vault entry, the CLI's `CredentialStore` for a
+    /// keychain item).
     ///
     /// Where a sign-in is stored under a lock, run `drop_entry` while this
     /// holds it: a sign-in that gets the lock next finds the profile gone

@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use super::*;
+use crate::vault::MemoryKeys;
 
 fn name(s: &str) -> ProfileName {
     ProfileName::parse(s).unwrap()
@@ -263,7 +264,7 @@ fn a_renewal_stores_under_the_lock_it_holds_while_its_profile_is_there() {
     renew(&|p| p.rename(&name("adult1"), &name("parent")).unwrap()).unwrap();
     assert_eq!(kept(), Some(2));
     let renamed = Slot::of(&profiles.borrow(), &name("parent"), "session").unwrap();
-    assert_eq!(renamed, Slot::Vault(session.clone()));
+    assert_eq!(renamed, Slot::Vault(session.clone().into()));
 
     // Removed meanwhile, even with the name added again: refused.
     let err = renew(&|p| {
@@ -657,4 +658,37 @@ fn leftovers_wait_no_longer_than_they_are_told_to() {
     let err = vault_leftovers(&vault, &bounded, &[], &mut found).unwrap_err();
     assert_eq!(err.exit_code(), 3);
     assert!(found.list().leftovers.is_empty());
+}
+
+#[test]
+fn a_slot_leaves_the_sign_in_another_profile_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::new(
+        std::sync::Arc::new(MemoryKeys::new()),
+        dir.path().join("vault"),
+    );
+    let keychain = CredentialStore::new("pk-cli-auth-test.slot-delete");
+    let profiles: Profiles = serde_json::from_str(
+        r#"{"work":{},"drive":{},"owner1":{"legacy_credential":"work/session"}}"#,
+    )
+    .unwrap();
+    let of = |n: &str, entry: &str| Slot::of(&profiles, &name(n), entry).unwrap();
+    for (n, entry, left) in [
+        ("work", "session", true),
+        ("work", "credential", false),
+        ("drive", "work/token", true),
+        ("drive", "session", false),
+    ] {
+        let at = format!("{n}/{entry}");
+        vault.put_json(&at, &"x").unwrap();
+        let slot = of(n, entry);
+        assert_eq!(slot, Slot::Vault(at.as_str().into()));
+        assert!(
+            matches!(&slot, Slot::Vault(e) if e.spared() == left),
+            "{at}"
+        );
+        assert_eq!(slot.delete(&keychain, &vault).unwrap(), !left, "{at}");
+        assert_eq!(vault.contains(&at).unwrap(), left, "{at}");
+        assert!(!slot.delete(&keychain, &vault).unwrap());
+    }
 }

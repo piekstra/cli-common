@@ -4,8 +4,19 @@
 
 **Breaking in behaviour: a prefix given to `vault_leftovers` must also be in the new
 `ProfileHost::reserved_names`.** One that is not panics in a debug build, tests included, on every
-`profiles leftovers`; a release build works as before. `drive` needs no mention. No signature
-changed, and the new trait methods have defaults.
+`profiles leftovers`; a release build works as before. `drive` needs no mention. The new trait
+methods have defaults.
+
+**Breaking: `pk_cli_auth::profile::Slot::Vault` holds a `SlotEntry`**, not a `String`, so that
+`Slot::delete` leaves the sign-in another profile adopted.
+
+| Code | Now |
+|---|---|
+| `Slot::Vault("work/session".into())`, `Slot::Vault(entry) => vault.get(entry)`, `format!("{entry}")` | unchanged |
+| `Slot::Vault(format!("…"))` | `Slot::Vault(format!("…").into())` |
+| `Slot::Vault(entry) => entry` where a `String` is wanted | `entry.to_string()` |
+| `Slot::Vault(entry) \| Slot::Keychain(entry) => …` | two arms |
+| `Slot::Vault(entry) => vault.delete(entry)` | compiles, but deletes another profile's sign-in: call `Slot::delete`, or check `entry.spared()` |
 
 - **Fixed: `profiles remove` could delete sign-ins that were not the profile's.** A profile from
   before v0.53.0 is stored under its own name. Named `drive`, its removal deleted every
@@ -21,8 +32,12 @@ changed, and the new trait methods have defaults.
   `ProfileHost::remove_beside_reserved` with the new `Vault::remove_profile_except`.
 - **Check `auth logout --forget`**: with reserved names it must not call `Vault::remove_profile`,
   which would delete them for a profile stored there. The new `Vault::remove_entries(storage,
-  &["session", …])` deletes the entries named and needs no key. Use it in `remove_data` too, in
-  place of `Vault::delete` by name, so that a sign-in another profile adopted stays.
+  &["session", …])` deletes the entries named and needs no key.
+- **`remove_data` calls the new `Vault::remove_owned(gone)`**, which deletes everything the profile
+  owns in the vault. In parts: entries under `gone.storage()` go through `Vault::remove_profile` or
+  `Vault::remove_entries`, which leave a sign-in another profile adopted. The profile's own adopted
+  sign-in (`gone.legacy_credential()`), when it is kept outside `gone.storage()`, is still deleted
+  by its full name (`Vault::delete` for a vault entry).
 - `profiles add`, `adopt` and `rename` refuse `drive` and the names in `reserved_names` for a
   profile (exit 2), and their help says so. A profile that has one keeps working and can be renamed
   away. DESIGN.md §2.5 has the steps to put such a name back for an older release. A CLI's own

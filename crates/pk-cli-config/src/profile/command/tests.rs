@@ -22,6 +22,8 @@ struct Host {
     /// `leftovers` reserves a name `reserved_names` leaves out.
     undeclared: Option<&'static str>,
     during: RefCell<Option<Concurrent>>,
+    /// Another command's write, landing between two reads of the profiles.
+    after_load: RefCell<Option<Concurrent>>,
 }
 
 impl Host {
@@ -46,7 +48,11 @@ impl ProfileHost for Host {
         "ex"
     }
     fn load(&self) -> Result<Profiles, CliError> {
-        Ok(self.profiles.borrow().clone())
+        let read = self.profiles.borrow().clone();
+        if let Some(write) = self.after_load.borrow_mut().take() {
+            write(&mut self.profiles.borrow_mut());
+        }
+        Ok(read)
     }
     fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
         self.saves.set(self.saves.get() + 1);
@@ -696,6 +702,21 @@ fn a_removal_knows_the_sign_in_another_profile_adopted_beside_it() {
     let (json, text) = removed(&n("work"), &gone, &[]);
     assert_eq!(json, json!({"action": "removed", "name": "work"}));
     assert_eq!(text, "removed profile `work`");
+    assert_eq!(names(&host), ["owner1"]);
+}
+
+/// The question waits for a person, and an `adopt` can land meanwhile.
+#[test]
+fn a_removal_knows_a_sign_in_adopted_while_its_question_waited() {
+    let host = Host::default();
+    *host.profiles.borrow_mut() = serde_json::from_str(r#"{"work":{}}"#).unwrap();
+    assert!(stored(&host, "work").storage().spared().is_empty());
+    *host.after_load.borrow_mut() = Some(Box::new(|profiles| {
+        profiles.adopt_legacy(n("owner1"), "work/signin").unwrap();
+    }));
+    remove(&host, "work").unwrap();
+    assert!(host.after_load.borrow().is_none());
+    assert_eq!(host.removed.borrow()[0].storage().spared(), ["work/signin"]);
     assert_eq!(names(&host), ["owner1"]);
 }
 

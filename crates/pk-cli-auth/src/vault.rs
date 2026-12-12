@@ -85,7 +85,7 @@ use std::time::{Duration, Instant};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use pk_cli_config::profile::is_library_entry;
+use pk_cli_config::profile::{is_library_entry, StoredProfile};
 use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::{CliError, Reason, StorageName};
 use pk_cli_secrets::{AskedRead, CredentialStore, QuietRead, Reach, Secret};
@@ -858,7 +858,10 @@ impl Vault {
         }
     }
 
-    /// Delete the entry `name`. `true` when one was there. Needs no key, but
+    /// Delete the entry `name`, whoever's it is. `true` when one was there.
+    /// For a profile's entries use [`remove_owned`](Self::remove_owned) or
+    /// [`remove_entries`](Self::remove_entries), which leave the sign-in
+    /// another profile adopted. Needs no key, but
     /// removes nothing while the keychain is unreachable (exit 5): the entry
     /// is intact, and a process in the current login session reads it.
     pub fn delete(&self, name: &str) -> Result<bool, CliError> {
@@ -879,7 +882,8 @@ impl Vault {
     /// revokes the credential at its provider. Opening it can wait on a
     /// keychain dialog and the revocation on the network, and neither may
     /// keep the credential on the machine meanwhile. `None` when there was no
-    /// entry.
+    /// entry. Like `delete` it takes the entry whoever's it is: for a
+    /// profile's, look in `StoredProfile::storage().spared()` first.
     pub fn take(&self, name: &str) -> Result<Option<TakenEntry>, CliError> {
         let path = self.entry_path(name);
         let sealed = match fs::read(&path) {
@@ -901,11 +905,38 @@ impl Vault {
         self.unseal(&taken.name, &self.entry_path(&taken.name), &taken.sealed)
     }
 
+    /// Delete everything `gone` owns in this vault, for
+    /// `ProfileHost::remove_data`: its entries `<storage name>/…`, as
+    /// [`remove_profile`](Self::remove_profile) does, and the sign-in it
+    /// adopted itself (`StoredProfile::legacy_credential`), by its full name,
+    /// which is normally under no storage name of its own. The sign-in
+    /// another profile adopted stays.
+    ///
+    /// When the CLI's earlier sign-in is a keychain item, only the vault's
+    /// part goes here: delete the item too, through its `CredentialStore`. No
+    /// vault entry may then have that item's name and be something else's.
+    /// Like `remove_profile`, not under a name the CLI reserved:
+    /// `ProfileHost::remove_beside_reserved` calls
+    /// [`remove_profile_except`](Self::remove_profile_except) and deletes the
+    /// adopted entry with [`delete`](Self::delete).
+    pub fn remove_owned(&self, gone: &StoredProfile) -> Result<ProfileRemoval, CliError> {
+        // First, so one that does not decrypt is not counted as left.
+        let adopted = match gone.legacy_credential() {
+            Some(entry) => self.delete(entry)?,
+            None => false,
+        };
+        let mut removal = self.remove_profile(gone.storage())?;
+        removal.removed += usize::from(adopted);
+        Ok(removal)
+    }
+
     /// Delete every entry of the profile stored as `storage`
-    /// (`<storage name>/…`), for `profiles remove`. How many went, and how
-    /// many files in the vault do not decrypt: those may hold this profile's
-    /// entries and are left, since a file that does not decrypt names no
-    /// profile.
+    /// (`<storage name>/…`), and only those. `profiles remove` uses
+    /// [`remove_owned`](Self::remove_owned), which also deletes the sign-in
+    /// the profile adopted: that is kept under another name, so this leaves it.
+    /// How many went, and how many files in the vault do not decrypt: those may
+    /// hold this profile's entries and are left, since a file that does not
+    /// decrypt names no profile.
     ///
     /// A profile from before v0.53.0 can be stored as `drive`, where
     /// `pk-cli-drive` keeps its sign-ins: those stay ([`is_library_entry`]).
@@ -930,7 +961,10 @@ impl Vault {
     /// safe for a profile stored under a name the CLI also uses for something
     /// else (`ProfileHost::reserved_names`), as long as `entries` does not
     /// name that. The sign-in another profile adopted stays
-    /// ([`StorageName::spared`]), as do `pk-cli-drive`'s entries. A CLI whose
+    /// ([`StorageName::spared`]), as do `pk-cli-drive`'s entries. The sign-in
+    /// the profile adopted itself is not under `storage`, so it stays as well:
+    /// delete it by its full name (`StoredProfile::legacy_credential`), with
+    /// [`delete`](Self::delete) for a vault entry. A CLI whose
     /// entries have no fixed names uses
     /// [`remove_profile_except`](Self::remove_profile_except).
     pub fn remove_entries(
@@ -952,7 +986,9 @@ impl Vault {
     /// answers `true` for, given what follows `<storage name>/`: for
     /// `ProfileHost::remove_beside_reserved`, when the CLI keeps something
     /// that is no profile's under the same first part
-    /// (`client/secret`: `|entry| entry == "secret"`).
+    /// (`client/secret`: `|entry| entry == "secret"`). The profile's own
+    /// adopted sign-in is deleted apart, by its full name, as after
+    /// [`remove_entries`](Self::remove_entries).
     pub fn remove_profile_except(
         &self,
         storage: &StorageName,
@@ -1559,7 +1595,7 @@ fn lost(vault: &str) -> CliError {
 
 /// Whether the entry `name`, under `storage`, is known not to be the
 /// profile's: `pk-cli-drive`'s, or a sign-in another profile adopted.
-fn spared(storage: &StorageName, name: &str) -> bool {
+pub(crate) fn spared(storage: &StorageName, name: &str) -> bool {
     is_library_entry(name) || storage.spared().iter().any(|s| s == name)
 }
 

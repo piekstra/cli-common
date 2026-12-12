@@ -18,6 +18,8 @@
 //! from a [`ProfileName`]. An entry [`Slot`] does not cover is
 //! `profiles.stored(&name)?.storage().entry("<entry>")`.
 
+use std::fmt;
+use std::ops::Deref;
 use std::time::Duration;
 
 use pk_cli_config::profile::command::DropEntry;
@@ -28,7 +30,7 @@ use pk_cli_secrets::CredentialStore;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::refresh_lock::RefreshLock;
-use crate::vault::{ProfileRemoval, QuietLoad, Vault};
+use crate::vault::{spared, ProfileRemoval, QuietLoad, Vault};
 
 /// Where one profile's credential lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,8 +39,67 @@ pub enum Slot {
     /// CLI's own service (`piekstra.<bin>`).
     Keychain(String),
     /// The vault entry `<storage name>/<entry>`.
-    Vault(String),
+    Vault(SlotEntry),
 }
+
+/// The name of a [`Slot`]'s vault entry, which reads as a `&str`:
+/// `vault.get(entry)`. A test makes one with `"work/session".into()`.
+///
+/// One that [`Slot::of`] or [`Slot::for_profile`] gives also knows whether
+/// the entry is not the profile's to delete ([`spared`](Self::spared)). Two
+/// are equal when the names are.
+#[derive(Clone, Debug)]
+pub struct SlotEntry {
+    name: String,
+    spared: bool,
+}
+
+impl SlotEntry {
+    /// Whether [`Slot::delete`] leaves the entry: it is the sign-in another
+    /// profile adopted ([`StorageName::spared`]), or `pk-cli-drive`'s
+    /// ([`is_library_entry`]). A CLI that deletes by the name itself, with
+    /// `Vault::delete`, must look at this first.
+    pub fn spared(&self) -> bool {
+        self.spared
+    }
+}
+
+impl Deref for SlotEntry {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Display for SlotEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl From<String> for SlotEntry {
+    fn from(name: String) -> Self {
+        Self {
+            name,
+            spared: false,
+        }
+    }
+}
+
+impl From<&str> for SlotEntry {
+    fn from(name: &str) -> Self {
+        name.to_string().into()
+    }
+}
+
+impl PartialEq for SlotEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for SlotEntry {}
 
 impl Slot {
     /// The slot of `name`'s credential: the adopted keychain item when it
@@ -56,7 +117,13 @@ impl Slot {
     pub fn for_profile(stored: &StoredProfile, entry: &str) -> Self {
         match stored.legacy_credential() {
             Some(account) => Slot::Keychain(account.to_string()),
-            None => Slot::Vault(stored.storage().entry(entry)),
+            None => {
+                let name = stored.storage().entry(entry);
+                Slot::Vault(SlotEntry {
+                    spared: spared(stored.storage(), &name),
+                    name,
+                })
+            }
         }
     }
 
@@ -84,9 +151,13 @@ impl Slot {
     }
 
     /// Remove the credential. `true` when one was there.
+    ///
+    /// A vault entry that is another profile's adopted sign-in is left, and
+    /// the answer is `false` ([`SlotEntry::spared`]).
     pub fn delete(&self, keychain: &CredentialStore, vault: &Vault) -> Result<bool, CliError> {
         match self {
             Slot::Keychain(account) => keychain.delete(account),
+            Slot::Vault(entry) if entry.spared => Ok(false),
             Slot::Vault(entry) => vault.delete(entry),
         }
     }
@@ -194,7 +265,8 @@ pub fn browser_signin<S, T, E: Into<CliError>>(
 /// [`ProfileHost::remove_data`](pk_cli_config::profile::command::ProfileHost::remove_data)
 /// for a CLI with `auth login --browser`: `forget_browser`, then
 /// [`RefreshLock::forget_then`] with `delete`, which removes everything else
-/// kept for `gone` (an adopted sign-in too), and `drop_entry`.
+/// kept for `gone` (its vault entries with [`Vault::remove_owned`], which takes
+/// its own adopted sign-in too), and `drop_entry`.
 ///
 /// `forget_browser` comes first because it is the step that refuses (a
 /// browser still open on the profile), with everything then left in place. It
