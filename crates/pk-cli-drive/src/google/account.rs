@@ -16,7 +16,7 @@ use pk_cli_secrets::Secret;
 use super::api::Tokens;
 use super::client::{DesktopClient, StoredClient};
 use super::endpoints::Endpoints;
-use super::profiles::{client_entry, token_entry, ProfileStore};
+use super::profiles::{client_entry, holder, token_entry, ProfileStore};
 
 /// One Drive profile's sign-in, as the Drive API's token source.
 pub struct Account {
@@ -47,13 +47,36 @@ impl Account {
         )
     }
 
+    /// The vault entry holding this profile's client or token
+    /// ([`holder`]).
+    fn entry(&self, entry: fn(&ProfileName) -> String) -> Result<String, CliError> {
+        let profiles = ProfileStore::at(&self.profiles).load()?;
+        holder(&profiles, &self.vault, &self.profile, entry)
+    }
+
+    /// What [`Account::entry`] holds. Looked for once more when it is gone
+    /// and the entry is another now: a rename finished in between.
+    fn read<T: serde::de::DeserializeOwned>(
+        &self,
+        entry: fn(&ProfileName) -> String,
+    ) -> Result<Option<T>, CliError> {
+        let at = self.entry(entry)?;
+        let found = self.vault.get_json(&at).map_err(|e| self.in_commands(e))?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        let now_at = self.entry(entry)?;
+        if now_at == at {
+            return Ok(None);
+        }
+        self.vault
+            .get_json(&now_at)
+            .map_err(|e| self.in_commands(e))
+    }
+
     /// The profile's OAuth client; exit 2 (`no_client`) when none is stored.
     pub fn client(&self) -> Result<DesktopClient, CliError> {
-        match self
-            .vault
-            .get_json::<StoredClient>(&client_entry(&self.profile))
-            .map_err(|e| self.in_commands(e))?
-        {
+        match self.read::<StoredClient>(client_entry)? {
             Some(stored) => Ok(DesktopClient::from_stored(&stored)),
             None => Err(CliError::Usage(format!(
                 "Drive profile `{}` has no OAuth client",
@@ -72,14 +95,11 @@ impl Account {
 
     /// The stored token set; exit 3 when the profile is not signed in.
     pub fn stored(&self) -> Result<TokenSet, CliError> {
-        self.vault
-            .get_json::<TokenSet>(&token_entry(&self.profile))
-            .map_err(|e| self.in_commands(e))?
-            .ok_or_else(|| {
-                CliError::Auth(format!("Drive profile `{}` is not signed in", self.profile))
-                    .because(Reason::NoCredential)
-                    .with_remedy(format!("sign in with `{}`", self.login_command()))
-            })
+        self.read::<TokenSet>(token_entry)?.ok_or_else(|| {
+            CliError::Auth(format!("Drive profile `{}` is not signed in", self.profile))
+                .because(Reason::NoCredential)
+                .with_remedy(format!("sign in with `{}`", self.login_command()))
+        })
     }
 
     /// Spend the refresh token for a new access token and store the set.
@@ -116,7 +136,7 @@ impl Account {
         })?;
         let fresh = TokenSet::from_response(answer, now(), Some(&latest));
         self.vault
-            .put_json(&token_entry(&self.profile), &fresh)
+            .put_json(&self.entry(token_entry)?, &fresh)
             .map_err(|e| self.in_commands(e))?;
         Ok(fresh)
     }

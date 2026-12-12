@@ -54,7 +54,7 @@ covers what a CLI on this crate reads from Google and where it keeps it.
    the clear. Reading the other CLI's vault raises one keychain dialog for its
    key, since its item does not list this binary: answer Allow. A CLI whose own
    vault bounds its keychain reads (`Vault::bound_key_reads`) waits for that
-   dialog no longer than for its own, then fails with exit 3.
+   dialog no longer than for its own, then fails with exit 3 naming that CLI.
 
 The client JSON's `auth_uri` and `token_uri` are ignored: the endpoints are
 Google's, compiled in, so a planted file cannot send the client secret
@@ -161,16 +161,30 @@ exist or none does.
 | `client import --file <PATH> \| --stdin \| --from-profile <NAME> \| --from-cli <CLI> [--cli-profile <NAME>] [--overwrite]` | Stores a Desktop client's JSON (`--client-file`, `--client-stdin` as on `login` work too), or copies the client another profile of this CLI holds, without its sign-in (`from_profile` in the output), or the one another family CLI's profile holds (`from_cli`, and the profile it came from as `cli_profile`; `--cli-profile` is required, never inferred). Replacing a different client needs `--overwrite` and drops the profile's sign-in | `drive-client/v1` |
 | `folder create <NAME>` | Makes a folder at the top of My Drive for a store and prints its id and spec; one of that name already there (that this sign-in can see) is reused, two are an error. Under `drive.file` a store must be a folder the app's client made | `drive-folder/v1` |
 | `folder list` | The folders at the top of My Drive this sign-in can see | `drive-folder-list/v1` |
-| `profiles list` | The profiles, with account, scopes and whether signed in. Reads no keychain | `profile-list/v1` |
+| `profiles list` | The profiles, with account, scopes and whether signed in; `renaming_from` on the new name of a rename that was not finished. Reads no keychain | `profile-list/v1` |
 | `profiles rename <FROM> <TO>` | Moves the sign-in, the client and the record to the new name, with no new sign-in. Refused (exit 2) when `TO` exists or the vault holds entries under it. Addresses (`gdrive:<FROM>/…`), settings and scripts that name the old profile must be changed, and a command still running under it fails at its next token renewal | `profile-change/v1` (`action` `renamed`, `name`, `from`) |
 | `profiles remove <NAME> [--force]` | Removes the sign-in, the client and the record, and the vault's key item once the vault holds no entry at all; asks first, exit 6 when nobody can answer. The profile flag names it too | `drive-profile-removed/v1` |
 
-A rename that stops partway (a keychain dialog nobody answered, a power cut)
-loses nothing: both names are then configured, `profiles list` warns, and the
-same `profiles rename <FROM> <TO>` finishes it. `<FROM>` works until its
-entries are deleted, the last step but one. Neither name can be renamed
-otherwise before that. Renewals, sign-ins and imports wait for a rename, and
-it for them, on the token-refresh lock.
+A rename that cannot read or copy something (a keychain dialog nobody
+answered, a full disk) changes nothing: `<FROM>` is as it was and `<TO>` is
+not configured. One that was killed partway leaves both names configured,
+with one sign-in between them, and `profiles list` says so (`renaming_from`
+on `<TO>`, and a warning). Until it is finished:
+
+- `profiles rename <FROM> <TO>` again finishes it, or undoes it when an entry
+  of `<FROM>` no longer reads, and says which.
+- Everything else that changes either profile is refused with exit 2 naming
+  that command: `login`, `logout`, `client import`, `profiles remove` and any
+  other rename.
+- Both names read Drive. They use and renew one token, the one that is kept.
+
+Renewals, sign-ins, imports, logouts and renames take turns on the
+token-refresh lock. A `login` or `client import` stores nothing (exit 1) when
+another command changed its profile while it waited for a person, and a
+`logout` or `profiles remove` deletes nothing (exit 1) when its profile was
+renamed while it waited for the lock. When the lock stays held past the wait,
+or cannot be made, a logout deletes without it, since a lock must not keep a
+credential on the machine.
 
 A store opened on a profile that is not configured is exit 2 listing the
 configured ones and naming `<cli> drive login --profile <NAME>`. A CLI that

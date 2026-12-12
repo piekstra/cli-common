@@ -6,9 +6,16 @@ pk-cli-drive:
 
 - **Breaking for an exhaustive match: `ProfilesCommand` has a `Rename` variant.**
 - New `profiles rename <FROM> <TO>`: the sign-in, the OAuth client and the record move to the new
-  name with no new sign-in. Refused when `TO` exists or the vault holds entries under it. A rename
-  that stopped partway loses nothing, and running it again finishes it. Addresses, settings and
-  scripts that name the old profile must be changed by hand.
+  name with no new sign-in. Refused when `TO` exists or the vault holds entries under it. One that
+  cannot read or copy an entry is undone. One that was killed partway is finished by running it
+  again; until then both names read Drive with one token, every other command that changes either is
+  refused with exit 2, and `profiles list --json` has `renaming_from` on the new name. Addresses,
+  settings and scripts that name the old profile must be changed by hand.
+- `login` stores nothing when another command changed its profile while the browser was open. It
+  used to overwrite what the other command stored. `client import` checks the same.
+- `logout` and `profiles remove` wait for the token-refresh lock before they delete, and revoke
+  under it. They used to delete at once and again after the wait. When the lock cannot be had they
+  still delete without it.
 - `logout --forget` and `profiles remove` delete the vault's key item once the vault holds no entry
   (`Vault::clear_if_empty`). It used to stay in the keychain. With any entry left, the key stays.
 - Every refusal over a profile lists the configured names: a missing, malformed or unknown
@@ -16,8 +23,9 @@ pk-cli-drive:
   configured, and `profiles remove` with no name. The remedy is to pass the flag; `login` is named
   only for an unknown profile or when none is configured.
 - `client import --from-cli` waits for the other CLI's keychain dialog no longer than this CLI's
-  vault waits for its own (`Vault::bound_key_reads`). It used to wait without limit. A CLI that
-  bounds only its first read, with `load_key`, sets `bound_key_reads` too to be covered.
+  vault waits for its own (`Vault::bound_key_reads`), and its error names that CLI and says to
+  answer Allow. It used to wait without limit. A CLI that bounds only its first read, with
+  `load_key`, sets `bound_key_reads` too to be covered.
 - `client import` stores the client under the token-refresh lock, so it cannot interleave with a
   renewal or a rename.
 - New `DriveCli::require_configured` (the check `DriveCli::drive` makes, for a CLI that confirms
