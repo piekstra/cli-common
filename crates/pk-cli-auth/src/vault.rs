@@ -347,9 +347,9 @@ pub struct Listing {
 
 /// What [`Vault::remove_profile`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ProfileMove {
+pub struct ProfileRemoval {
     /// Entries removed.
-    pub moved: usize,
+    pub removed: usize,
     /// Files in the vault that do not decrypt, left as they are. A CLI says
     /// so, naming the vault's directory ([`Vault::dir`]) for its owner to
     /// remove them from. `auth logout --forget` does not remove one it cannot
@@ -905,7 +905,7 @@ impl Vault {
     /// many files in the vault do not decrypt: those may hold this profile's
     /// entries and are left, since a file that does not decrypt names no
     /// profile.
-    pub fn remove_profile(&self, storage: &StorageName) -> Result<ProfileMove, CliError> {
+    pub fn remove_profile(&self, storage: &StorageName) -> Result<ProfileRemoval, CliError> {
         let prefix = storage.entry("");
         let listing = self.list()?;
         let mut removed = 0;
@@ -914,8 +914,8 @@ impl Vault {
                 removed += 1;
             }
         }
-        Ok(ProfileMove {
-            moved: removed,
+        Ok(ProfileRemoval {
+            removed,
             unreadable: listing.unreadable.len(),
         })
     }

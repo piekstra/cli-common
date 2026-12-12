@@ -28,7 +28,13 @@ impl Host {
     }
 }
 
+struct Help;
+impl FlagHelp for Help {
+    const SIGN_IN: &'static str = "auth login --browser --profile <NAME>";
+}
+
 impl ProfileHost for Host {
+    type Help = Help;
     fn bin(&self) -> &str {
         "ex"
     }
@@ -87,6 +93,14 @@ fn add(host: &Host, name: &str) {
 
 fn stored(host: &Host, name: &str) -> StoredProfile {
     host.profiles.borrow().stored(&n(name)).unwrap()
+}
+
+#[test]
+fn add_names_the_sign_in_command_the_flag_s_help_names() {
+    assert_eq!(
+        sign_in(&Host::default(), &n("adult1")),
+        "auth login --browser --profile adult1"
+    );
 }
 
 #[test]

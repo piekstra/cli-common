@@ -204,7 +204,8 @@ pub struct SetCredentialArgs {
 /// The standard `auth logout` flags.
 #[derive(clap::Args, Debug, Default, Clone)]
 pub struct LogoutArgs {
-    /// Also clear the stored credential and saved identity (username/account).
+    /// Also clear the stored credential: with profiles, this profile's only.
+    /// The config file is kept.
     #[arg(long)]
     pub forget: bool,
 }

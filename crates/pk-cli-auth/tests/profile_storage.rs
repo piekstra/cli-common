@@ -11,7 +11,9 @@ use pk_cli_auth::vault::{MemoryKeys, Vault};
 use pk_cli_config::profile::command::{
     run, update_in, Change, DropEntry, ProfileHost, ProfilesCommand,
 };
-use pk_cli_config::profile::{require, ProfileName, Profiles, StoredProfile, NEWER_KEY};
+use pk_cli_config::profile::{
+    require, DefaultHelp, ProfileName, Profiles, StoredProfile, NEWER_KEY,
+};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, CommonArgs};
 use serde::{Deserialize, Serialize};
@@ -81,6 +83,7 @@ impl Machine {
 }
 
 impl ProfileHost for Cli<'_> {
+    type Help = DefaultHelp;
     fn bin(&self) -> &str {
         "ex"
     }
@@ -156,7 +159,7 @@ impl Cli<'_> {
     }
     /// Whose sign-in `--profile <n>` finds.
     fn whose(&self, n: &str) -> Option<String> {
-        match Slot::of(&self.load().unwrap(), &name(n), "session") {
+        match Slot::of(&self.load().unwrap(), &name(n), "session").unwrap() {
             Slot::Vault(entry) | Slot::Keychain(entry) => {
                 self.machine.vault.get_json(&entry).unwrap()
             }
@@ -169,6 +172,23 @@ impl Cli<'_> {
 
 fn write(path: &Path, json: &str) {
     std::fs::write(path, json).unwrap();
+}
+
+/// A sign-in that looks up where to store after the fact, with no check
+/// under the lock, has nowhere to once its profile is gone.
+#[test]
+fn a_write_for_a_profile_that_is_gone_is_refused() {
+    let machine = Machine::new();
+    let cli = machine.cli("config.json");
+    cli.add("adult1");
+    cli.login("adult1", "one");
+    cli.remove("adult1");
+    let keychain = pk_cli_secrets::CredentialStore::for_binary("never-reached");
+    let err = Slot::of(&cli.load().unwrap(), &name("adult1"), "session")
+        .and_then(|slot| slot.set_json(&keychain, &machine.vault, &"late"))
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(machine.vault.names().unwrap().is_empty());
 }
 
 /// A config and vault as a 0.51 release left them: two profiles, signed in.
@@ -464,7 +484,8 @@ fn a_profile_whose_settings_do_not_read_is_still_signed_out_renamed_and_removed(
     assert!(settings("adult3").is_err(), "kept as they were");
     assert_eq!(cli.whose("adult3").as_deref(), Some("one"));
 
-    let Slot::Vault(entry) = Slot::of(&cli.load().unwrap(), &given("adult3"), "session") else {
+    let Slot::Vault(entry) = Slot::of(&cli.load().unwrap(), &given("adult3"), "session").unwrap()
+    else {
         panic!("no adopted item");
     };
     assert!(machine

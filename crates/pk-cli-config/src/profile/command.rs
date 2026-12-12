@@ -14,7 +14,7 @@
 //! - `add <NAME>` records the name with a new storage name
 //!   ([`super::StorageName`]), so it starts signed out even where an earlier
 //!   profile of that name left something. Signing it in is the CLI's own
-//!   command ([`ProfileHost::sign_in`]).
+//!   command ([`ProfileHost::Help`]).
 //! - `rename <FROM> <TO>` is one config write: the entry moves to the new
 //!   name and keeps its storage name, so nothing the CLI keeps for it moves
 //!   and there is no half-done rename.
@@ -39,7 +39,7 @@ use pk_cli_core::{confirm, output, CliError, CommonArgs};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
-use super::{ProfileName, Profiles, StoredProfile};
+use super::{FlagHelp, ProfileName, Profiles, StoredProfile};
 use crate::ConfigStore;
 
 /// `<bin> profiles …`.
@@ -129,6 +129,12 @@ pub type DropEntry<'a> = &'a dyn Fn() -> Result<(), CliError>;
 /// What a CLI provides to [`run`]: where its profiles are kept, and how what
 /// it keeps for one is removed.
 pub trait ProfileHost {
+    /// The help the CLI's `--profile` flag is declared with, whose
+    /// [`SIGN_IN`](FlagHelp::SIGN_IN) is also what `add`'s answer names:
+    /// [`DefaultHelp`](super::DefaultHelp) for a `ProfileArg`, `H` for a
+    /// `ProfileFlag<H>`.
+    type Help: FlagHelp;
+
     /// The binary's name, for messages (`gdrv`).
     fn bin(&self) -> &str;
 
@@ -155,12 +161,6 @@ pub trait ProfileHost {
     /// A host whose profiles nothing else can write at the same time (an
     /// in-memory test double) says so with [`update_unlocked`].
     fn update(&self, change: Change<'_>) -> Result<(), CliError>;
-
-    /// The command that signs `name` in, without the binary's name, for
-    /// `add`'s answer.
-    fn sign_in(&self, name: &ProfileName) -> String {
-        format!("auth login --profile {name}")
-    }
 
     /// Remove what the CLI keeps for `gone` ([`StoredProfile::storage`]): its
     /// sign-in, its browser profile, its cache; and an adopted earlier
@@ -251,6 +251,10 @@ pub fn run_without_adopt(
     run_as(&cmd.into(), host, common, false)
 }
 
+fn sign_in<H: ProfileHost>(_: &H, name: &ProfileName) -> String {
+    <H::Help as FlagHelp>::sign_in(name)
+}
+
 fn run_as(
     cmd: &ProfilesCommand,
     host: &impl ProfileHost,
@@ -287,7 +291,7 @@ fn run_as(
                 json!({"action": "added", "name": name.as_str()}),
                 &format!(
                     "added profile `{name}`, signed out; sign it in with `{bin} {}`",
-                    host.sign_in(&name)
+                    sign_in(host, &name)
                 ),
             );
             Ok(())

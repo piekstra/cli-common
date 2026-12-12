@@ -20,14 +20,25 @@ use super::{require, require_without_adopt, ProfileName, Profiles};
 ///     const SIGN_IN: &'static str = "auth login --browser --profile <NAME>";
 /// }
 /// // #[command(flatten)] profile: ProfileFlag<Help>,
+/// // impl ProfileHost for Host { type Help = Help; … }
 /// ```
+///
+/// [`ProfileHost::Help`](super::command::ProfileHost::Help) names the same
+/// type, so `--help` and `profiles add` name one sign-in command.
 pub trait FlagHelp {
     /// What the flag names, and which commands need it.
     const ABOUT: &'static str = "The profile (one account) this command acts on. Required by \
                                  every command that touches an account or its credentials; there \
                                  is no default.";
-    /// The command that signs a profile in, without the binary's name.
+    /// The command that signs a profile in, without the binary's name, with
+    /// `<NAME>` where the profile's name goes.
     const SIGN_IN: &'static str = "auth login --profile <NAME>";
+
+    /// [`SIGN_IN`](FlagHelp::SIGN_IN) for `name`, for an answer or an error
+    /// that has one.
+    fn sign_in(name: &ProfileName) -> String {
+        Self::SIGN_IN.replace("<NAME>", name.as_str())
+    }
 }
 
 /// [`FlagHelp`]'s defaults.

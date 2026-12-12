@@ -206,7 +206,8 @@
 //!   a sign-in launched it, or one named like the Chromium family). A lock
 //!   left by a Chrome that is gone, or whose pid now runs another program,
 //!   is cleared, with the rest of what that Chrome left;
-//! - [`forget_profile`] removes it, so a CLI's `auth logout` signs the
+//! - [`forget_profile`] ([`forget_named_profile`] in a CLI with profiles) removes
+//!   it, so a CLI's `auth logout` signs the
 //!   browser out too, and [`Launch::fresh_profile`] (the `--fresh-profile`
 //!   flag of [`BrowserArgs`]) runs one sign-in in a scratch profile instead:
 //!   created `0700`, exclusively, under an unpredictable name in the temp
@@ -346,17 +347,18 @@
 //! session, on known values.
 //!
 //! The feature also moves the kept profile for a test. A CLI's
-//! `auth logout` calls [`forget_profile`], which removes the owner's real
-//! profile, so **a logout test must never reach it**: the CLI's logout
-//! takes the call through a seam its tests fill, such as a closure the
-//! binary binds to `|| forget_profile(BIN)` and a test to
-//! `|| forget_profile_in(&temp_dir, BIN)`. `forget_profile_in(root, bin)`
-//! and `forget_named_profile_in(root, bin, name)` look under `root` instead
-//! of the per-user data dir, and `Launch::profile_root(root)` does the same
+//! `auth logout` calls [`forget_named_profile`] ([`forget_profile`] with no
+//! profiles), which removes the owner's real profile, so **a logout test must
+//! never reach it**: the CLI's logout takes the call through a seam its tests
+//! fill, such as a closure the binary binds to
+//! `|| forget_named_profile(BIN, storage)` and a test to
+//! `|| forget_named_profile_in(&temp_dir, BIN, storage)`. That and
+//! `forget_profile_in(root, bin)` look under `root` instead of the per-user
+//! data dir, and `Launch::profile_root(root)` does the same
 //! for a launch (the profile is `<root>/piekstra.<bin>/browser-profile`).
-//! `auth status` takes [`profile_exists`] through a seam of the same kind,
-//! which tests fill with `profile_exists_in(root, bin)` or
-//! `named_profile_exists_in(root, bin, name)`. `example-cli`'s logout and
+//! `auth status` takes [`named_profile_exists`] through a seam of the same kind,
+//! which tests fill with `named_profile_exists_in(root, bin, storage)`
+//! (`profile_exists_in(root, bin)` for [`profile_exists`]). `example-cli`'s logout and
 //! status are the worked examples.
 //!
 //! The feature is for a CLI's `[dev-dependencies]` only, at the same tag as

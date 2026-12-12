@@ -39,7 +39,9 @@
 //!   lock, having sent nothing.
 //! - **It is not reentrant.** Each [`hold`](RefreshLock::hold) opens the file
 //!   afresh, so a nested one waits on its own holder until it times out. Keep
-//!   reads that can renew outside the closure.
+//!   reads that can renew outside the closure, and store a renewed session with
+//!   [`profile::store_renewal`](crate::profile::store_renewal), which checks the
+//!   profile without the lock, never with a `store_signin`.
 //!
 //! ```no_run
 //! # use pk_cli_core::CliError;
@@ -276,7 +278,9 @@ impl RefreshLock {
     /// a token compares the stored refresh token with the one behind the
     /// refused token, and one that renews on a clock asks whether the stored
     /// session has expired. `grant` must store before it returns; that is what
-    /// the next process reads.
+    /// the next process reads. It runs with the lock held, so a CLI with
+    /// profiles stores with [`store_renewal`](crate::profile::store_renewal)
+    /// there, not `store_signin`.
     pub fn renew<S>(
         &self,
         read: impl FnOnce() -> Result<S, CliError>,

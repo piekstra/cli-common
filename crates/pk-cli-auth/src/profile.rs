@@ -9,7 +9,7 @@
 //!
 //! ```ignore
 //! let name = cli.profile.require(&config.profiles, BIN)?;
-//! let slot = Slot::of(&config.profiles, &name, "session");
+//! let slot = Slot::of(&config.profiles, &name, "session")?;
 //! let session: Option<Session> = slot.get_json(&keychain, &vault)?;
 //! ```
 //!
@@ -38,19 +38,17 @@ pub enum Slot {
 
 impl Slot {
     /// The slot of `name`'s credential: the adopted keychain item when it
-    /// owns one, else the vault entry `<storage name>/<entry>`. `name` comes
-    /// from `require` on the same `profiles`. For one that is not configured
-    /// there, the slot is one no profile ever has: a read finds nothing,
-    /// never another profile's sign-in.
-    pub fn of(profiles: &Profiles, name: &ProfileName, entry: &str) -> Self {
-        match profiles.stored(name) {
-            Ok(stored) => Self::for_profile(&stored, entry),
-            // No storage name starts with `_`.
-            Err(_) => Slot::Vault(format!("_not-configured/{name}/{entry}")),
-        }
+    /// owns one, else the vault entry `<storage name>/<entry>`. Its errors are
+    /// [`Profiles::stored`]'s: exit 2 for a `name` that is not configured in
+    /// `profiles`, as after a removal, and exit 1 for a recorded storage name
+    /// that is damaged or another profile's. Neither reads as signed out, and
+    /// neither gives a slot to write to.
+    pub fn of(profiles: &Profiles, name: &ProfileName, entry: &str) -> Result<Self, CliError> {
+        Ok(Self::for_profile(&profiles.stored(name)?, entry))
     }
 
-    /// [`Slot::of`] for a profile already read.
+    /// [`Slot::of`] for a profile already read. What a sign-in or a renewal
+    /// got is written to it through [`store_signin`] or [`store_renewal`].
     pub fn for_profile(stored: &StoredProfile, entry: &str) -> Self {
         match stored.legacy_credential() {
             Some(account) => Slot::Keychain(account.to_string()),
@@ -90,8 +88,8 @@ impl Slot {
     }
 }
 
-/// Store what `signed_in`'s sign-in or renewal got, under `lock`, only while
-/// the profile it started for is still there: `load` reads the profiles as
+/// Store what `signed_in`'s sign-in got, under `lock`, only while the
+/// profile it started for is still there: `load` reads the profiles as
 /// they are once the lock is held, and one removed meanwhile, even if added
 /// again, is an error (exit 1) with nothing stored. `store` is given the name
 /// the profile has now, for its messages and its settings; a rename
@@ -99,6 +97,11 @@ impl Slot {
 ///
 /// Read `signed_in` ([`Profiles::stored`]) before the sign-in starts. The
 /// lock and its messages are [`RefreshLock::store_signin`]'s.
+///
+/// For a sign-in only. A renewal holds the lock already
+/// ([`RefreshLock::renew`]), and the lock is not reentrant: called in there,
+/// this waits on its own holder and loses the renewed session. A renewal
+/// stores with [`store_renewal`].
 pub fn store_signin<T>(
     lock: &RefreshLock,
     load: impl FnOnce() -> Result<Profiles, CliError>,
@@ -106,6 +109,26 @@ pub fn store_signin<T>(
     store: impl FnOnce(&ProfileName) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     lock.store_signin(|| store(&load()?.holder(signed_in)?))
+}
+
+/// [`store_signin`] for a renewal's write-back, inside the `grant` of
+/// [`RefreshLock::renew`], which holds the lock: the same check, and the lock
+/// not taken again. `renewing` is the profile as the command read it
+/// ([`Profiles::stored`]).
+///
+/// ```ignore
+/// lock.renew(read, due, |latest| {
+///     let fresh = post_grant(&latest)?;
+///     store_renewal(load, &profile, |_| slot.set_json(&keychain, &vault, &fresh))?;
+///     Ok(fresh)
+/// })
+/// ```
+pub fn store_renewal<T>(
+    load: impl FnOnce() -> Result<Profiles, CliError>,
+    renewing: &StoredProfile,
+    store: impl FnOnce(&ProfileName) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    store(&load()?.holder(renewing)?)
 }
 
 #[cfg(test)]

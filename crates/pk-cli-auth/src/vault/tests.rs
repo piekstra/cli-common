@@ -892,14 +892,14 @@ fn a_profile_is_removed_with_its_entries_only() {
     vault
         .put("adult1.00f3a1b2c4d5e6f7/token", &secret("later"))
         .unwrap();
-    assert_eq!(vault.remove_profile(&storage("adult1")).unwrap().moved, 2);
+    assert_eq!(vault.remove_profile(&storage("adult1")).unwrap().removed, 2);
     let left = [
         "adult1.00f3a1b2c4d5e6f7/token",
         "adult10/token",
         "adult2/token",
     ];
     assert_eq!(vault.names().unwrap(), left);
-    assert_eq!(vault.remove_profile(&storage("nobody")).unwrap().moved, 0);
+    assert_eq!(vault.remove_profile(&storage("nobody")).unwrap().removed, 0);
     assert_eq!(vault.names().unwrap(), left);
 }
 
@@ -917,8 +917,8 @@ fn a_damaged_entry_is_counted_and_left_while_the_rest_go() {
     let removed = vault.remove_profile(&storage("work")).unwrap();
     assert_eq!(
         removed,
-        ProfileMove {
-            moved: 1,
+        ProfileRemoval {
+            removed: 1,
             unreadable: 1
         }
     );

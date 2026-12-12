@@ -426,6 +426,10 @@ fn a_cli_says_what_the_flag_needs_and_how_to_sign_in() {
         "The login. A command that reads takes this or --files. `profiles list` names them; \
          `auth login --browser --profile <NAME>` signs one in."
     );
+    assert_eq!(
+        Files::sign_in(&name("adult1")),
+        "auth login --browser --profile adult1"
+    );
     let default = help::<DefaultHelp>();
     assert!(default.contains("there is no default"), "{default}");
     assert!(
