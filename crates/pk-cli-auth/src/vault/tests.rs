@@ -963,3 +963,85 @@ fn a_damaged_entry_is_counted_and_left_while_the_rest_move_or_go() {
     assert_eq!(vault.names().unwrap(), ["home/token"]);
     assert!(damaged.exists());
 }
+
+#[test]
+fn clear_if_empty_keeps_the_key_while_any_entry_is_left() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let writer = tmp.vault_with(&keys);
+    writer.put("home/token", &secret("one")).unwrap();
+    writer.put("stranded/token", &secret("two")).unwrap();
+
+    // A new process, so no cached key answers for the keychain.
+    let vault = tmp.vault_with(&keys);
+    let reads = keys.reads();
+    assert!(vault.delete("home/token").unwrap());
+    assert!(!vault.clear_if_empty().unwrap());
+    assert_eq!(
+        tmp.vault_with(&keys)
+            .get("stranded/token")
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "two"
+    );
+    let after_get = keys.reads();
+    assert_eq!(after_get, reads + 1, "only the get read the keychain");
+
+    // An entry that does not decrypt still counts.
+    let damaged = vault.entry_path("stranded/token");
+    fs::write(&damaged, b"not a vault entry").unwrap();
+    assert!(!vault.clear_if_empty().unwrap());
+
+    assert!(vault.delete("stranded/token").unwrap());
+    assert!(vault.clear_if_empty().unwrap());
+    assert_eq!(keys.reads(), after_get, "clearing read nothing");
+    assert!(keys.get(KEY_ACCOUNT).unwrap().is_none());
+
+    // The writer cached the deleted key: its next write makes a new one.
+    writer.put("home/token", &secret("three")).unwrap();
+    assert_eq!(
+        tmp.vault_with(&keys)
+            .get("home/token")
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "three"
+    );
+}
+
+#[test]
+fn clear_if_empty_on_a_vault_never_written_is_done() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    assert!(tmp.vault_with(&keys).clear_if_empty().unwrap());
+    keys.cut_off();
+    let err = tmp.vault_with(&keys).clear_if_empty().unwrap_err();
+    assert_eq!(err.exit_code(), 5);
+}
+
+/// A directory that cannot be looked at is not an empty vault: the key stays.
+#[cfg(unix)]
+#[test]
+fn a_vault_that_cannot_be_read_keeps_its_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let parent = tmp.vault_with(&keys).dir().join("locked");
+    let vault = Vault::new(Arc::clone(&keys), parent.join("vault"));
+    vault.put("home/token", &secret("one")).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads any directory; the refusal is then not testable.
+    let hidden = fs::metadata(parent.join("vault")).is_err();
+    let results = hidden.then(|| (vault.clear(), vault.clear_if_empty()));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    if let Some((clear, if_empty)) = results {
+        assert!(clear.is_err());
+        assert!(if_empty.is_err());
+    }
+    assert_eq!(
+        vault.get("home/token").unwrap().unwrap().expose(),
+        "one",
+        "the key is still there"
+    );
+}
