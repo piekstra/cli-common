@@ -1019,3 +1019,29 @@ fn clear_if_empty_on_a_vault_never_written_is_done() {
     let err = tmp.vault_with(&keys).clear_if_empty().unwrap_err();
     assert_eq!(err.exit_code(), 5);
 }
+
+/// A directory that cannot be looked at is not an empty vault: the key stays.
+#[cfg(unix)]
+#[test]
+fn a_vault_that_cannot_be_read_keeps_its_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let parent = tmp.vault_with(&keys).dir().join("locked");
+    let vault = Vault::new(Arc::clone(&keys), parent.join("vault"));
+    vault.put("home/token", &secret("one")).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads any directory; the refusal is then not testable.
+    let hidden = fs::metadata(parent.join("vault")).is_err();
+    let results = hidden.then(|| (vault.clear(), vault.clear_if_empty()));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    if let Some((clear, if_empty)) = results {
+        assert!(clear.is_err());
+        assert!(if_empty.is_err());
+    }
+    assert_eq!(
+        vault.get("home/token").unwrap().unwrap().expose(),
+        "one",
+        "the key is still there"
+    );
+}

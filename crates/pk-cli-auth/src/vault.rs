@@ -351,8 +351,10 @@ pub struct ProfileMove {
     /// Entries moved (or removed).
     pub moved: usize,
     /// Files in the vault that do not decrypt, left as they are. A CLI says
-    /// so, naming `auth logout --forget` (which clears the vault) as the way
-    /// to remove them.
+    /// so, naming the vault's directory ([`Vault::dir`]) for its owner to
+    /// remove them from. `auth logout --forget` does not remove one it cannot
+    /// tell is its profile's, and such a file keeps the vault's key
+    /// ([`Vault::clear_if_empty`]); only [`Vault::clear`] removes every file.
     pub unreadable: usize,
 }
 
@@ -973,7 +975,12 @@ impl Vault {
     /// deleted one. A removed id could not tell such a process that its key
     /// is gone if it cached the key before any id existed.
     pub fn clear(&self) -> Result<usize, CliError> {
-        self.clear_where(|_| true)
+        // A vault that never existed is left so: nothing is created.
+        let exists = self
+            .dir
+            .try_exists()
+            .map_err(|e| io_error("reading", &self.dir, &e))?;
+        self.clear_where(exists, |_| true)
             .map(|removed| removed.unwrap_or(0))
     }
 
@@ -988,26 +995,27 @@ impl Vault {
     /// from the config, one that does not decrypt) keeps the key it needs.
     /// The look and the removal are one step under the key lock, which
     /// [`put`](Self::put) holds through its write, so a sign-in stored
-    /// meanwhile is never left without its key. Reads no keychain item.
+    /// meanwhile is never left without its key. The directory is created
+    /// where there is none, to hold that lock. Reads no keychain item.
     pub fn clear_if_empty(&self) -> Result<bool, CliError> {
-        self.clear_where(<[PathBuf]>::is_empty)
+        self.refuse_unreachable()?;
+        self.ensure_dir()?;
+        self.clear_where(true, <[PathBuf]>::is_empty)
             .map(|removed| removed.is_some())
     }
 
     /// The removal behind both: `allowed` sees the entry files under the key
-    /// lock; `None` when it refuses.
+    /// lock; `None` when it refuses. `exists`: the directory is there, to
+    /// lock and to list.
     fn clear_where(
         &self,
+        exists: bool,
         allowed: impl FnOnce(&[PathBuf]) -> bool,
     ) -> Result<Option<usize>, CliError> {
         self.refuse_unreachable()?;
         let mut removed = 0;
         // The lock before the cache, the order `put` takes them in.
-        let held = if self.dir.exists() {
-            Some(self.lock_key()?)
-        } else {
-            None
-        };
+        let held = if exists { Some(self.lock_key()?) } else { None };
         let entries = if held.is_some() {
             self.entry_files()?
         } else {
