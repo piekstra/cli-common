@@ -1081,7 +1081,8 @@ impl DriveCli {
     /// The entries are deleted whether or not the lock is free
     /// ([`RefreshLock::forget`]), and before the revocation starts: reading
     /// the key for that can wait on a dialog, and the request on the network.
-    /// What each combination of the two reports is [`signed_out`]'s.
+    /// What each combination of the two reports: [`grant_note`] on stderr and
+    /// [`logout_result`].
     fn sign_out(
         &self,
         name: &ProfileName,
@@ -1131,11 +1132,10 @@ impl DriveCli {
             Ok(None) => Grant::NothingStored,
             Err(e) => Grant::Failed(e),
         };
-        let (result, note) = signed_out(name, google_account.as_deref(), forget, done, grant);
-        if let Some(note) = note {
+        if let Some(note) = grant_note(name, &done, &grant) {
             eprintln!("{note}");
         }
-        result
+        logout_result(name, google_account.as_deref(), forget, done, grant)
     }
 
     fn refresh_token_of(&self, taken: &TakenEntry) -> Result<Option<Secret>, CliError> {
@@ -1565,6 +1565,9 @@ impl DriveCli {
     }
 }
 
+/// Where a person ends an app's access by hand.
+const PERMISSIONS_PAGE: &str = "https://myaccount.google.com/permissions";
+
 /// What became of the grant at Google in a logout.
 enum Grant {
     NotAsked,
@@ -1576,69 +1579,71 @@ enum Grant {
     Failed(CliError),
 }
 
-/// What a logout reports, once, for each way its two halves can end: the
-/// result (whether it was signed in, whether the grant was revoked) and a line
-/// for stderr. `done` is the delete's, with the record's when `forget`.
+/// The line a logout writes to stderr about the grant, where its result does
+/// not say it. stderr is often kept in a log, so it does not name the Google
+/// account; the error does.
+fn grant_note(name: &ProfileName, done: &Result<bool, CliError>, grant: &Grant) -> Option<String> {
+    let by_hand = format!("remove this app's access at {PERMISSIONS_PAGE}");
+    match (done, grant) {
+        (_, Grant::NotAsked) | (Ok(_), Grant::Revoked | Grant::Failed(_)) => None,
+        (Err(_), Grant::Revoked) => Some(format!(
+            "note: the grant of Drive profile `{name}` was revoked at Google; what failed is on \
+             this machine"
+        )),
+        (Err(_), Grant::Failed(e)) => Some(format!(
+            "warning: the grant of Drive profile `{name}` was not revoked at Google ({}), and \
+             running this again cannot revoke it: {by_hand}",
+            e.message()
+        )),
+        (_, Grant::AlreadyEnded) => Some(format!(
+            "note: Google no longer had the grant of Drive profile `{name}`: it was revoked or \
+             had expired"
+        )),
+        (Ok(_), Grant::NothingStored) => Some(format!(
+            "warning: Drive profile `{name}` had no sign-in stored to revoke, so nothing was \
+             revoked. If this app may still have access, {by_hand}"
+        )),
+        // The error says why. A token still stored is revoked by the next run.
+        (Err(_), Grant::NothingStored) => None,
+    }
+}
+
+/// Whether the profile was signed in and whether the grant was revoked, or the
+/// error. `done` is the delete's result, with the record's when `forget`, and
+/// its error comes first.
 ///
 /// The token is gone once its delete worked, so a second run cannot revoke
 /// anything. A failed revocation is therefore exit 1, whatever its cause: not 5
-/// ("retry later") nor 3 ("sign in"). A run with nothing stored to revoke is
-/// exit 0, because what a logout promises of this machine is so, as it is
-/// without `--revoke`, and a clean-up script may run it twice; but it cannot
-/// know whether a grant is still there, so it says where to look.
-fn signed_out(
+/// ("retry later") nor 3 ("sign in"). It names the Google account, which
+/// `forget` has removed from the record by now. A run with nothing stored to
+/// revoke is exit 0, because what a logout promises of this machine is so, as
+/// it is without `--revoke`, and a clean-up script may run it twice; whether a
+/// grant is left it cannot know, which [`grant_note`] says.
+fn logout_result(
     name: &ProfileName,
     google_account: Option<&str>,
     forget: bool,
     done: Result<bool, CliError>,
     grant: Grant,
-) -> (Result<(bool, bool), CliError>, Option<String>) {
-    const PAGE: &str = "https://myaccount.google.com/permissions";
-    let of = google_account.map_or(String::new(), |a| format!(" of {a}"));
-    let by_hand = match google_account {
-        Some(account) => format!("open {PAGE} as {account} and remove this app's access"),
-        None => {
-            format!("open {PAGE} as the Google account it signed in and remove this app's access")
-        }
+) -> Result<(bool, bool), CliError> {
+    let signed_in = done?;
+    let Grant::Failed(e) = grant else {
+        return Ok((signed_in, matches!(grant, Grant::Revoked)));
     };
-    let not_revoked = |e: &CliError| {
-        let here = match (&done, forget) {
-            (Ok(_), true) => "is signed out and removed from this machine",
-            _ => "is signed out on this machine",
-        };
-        format!(
-            "Drive profile `{name}` {here}, but the grant{of} at Google was not revoked: {}. \
-             Running this again cannot revoke it",
-            e.message()
-        )
+    let here = if forget {
+        "is signed out and removed from this machine"
+    } else {
+        "is signed out on this machine"
     };
-    let note = match (&done, &grant) {
-        (_, Grant::NotAsked) => None,
-        (Ok(_), Grant::Revoked) => None,
-        (Err(_), Grant::Revoked) => Some(format!(
-            "note: the grant{of} at Google was revoked; what failed is on this machine"
-        )),
-        (_, Grant::AlreadyEnded) => Some(format!(
-            "note: Google no longer had the grant{of}: it was revoked or had expired"
-        )),
-        (Ok(_), Grant::NothingStored) => Some(format!(
-            "warning: Drive profile `{name}` had no sign-in stored to revoke, so nothing was \
-             revoked. If this app may still have access: {by_hand}"
-        )),
-        // The error says why; what is stored is still there to revoke.
-        (Err(_), Grant::NothingStored) => None,
-        (Ok(_), Grant::Failed(_)) => None,
-        (Err(_), Grant::Failed(e)) => Some(format!("warning: {}: {by_hand}", not_revoked(e))),
-    };
-    let failed = match &grant {
-        Grant::Failed(e) => Some(CliError::Other(not_revoked(e)).with_remedy(by_hand)),
-        _ => None,
-    };
-    let result = match (done, failed) {
-        (Err(e), _) | (Ok(_), Some(e)) => Err(e),
-        (Ok(signed_in), None) => Ok((signed_in, matches!(grant, Grant::Revoked))),
-    };
-    (result, note)
+    let whose = google_account.unwrap_or("the Google account it signed in");
+    Err(CliError::Other(format!(
+        "Drive profile `{name}` {here}, but the grant of {whose} was not revoked at Google: {}. \
+         Running this again cannot revoke it",
+        e.message()
+    ))
+    .with_remedy(format!(
+        "open {PERMISSIONS_PAGE} as {whose} and remove this app's access"
+    )))
 }
 
 /// Revoke a token at Google: `true` when revoked, `false` when Google no
@@ -1670,67 +1675,57 @@ mod tests {
 
     #[test]
     fn a_logout_reports_each_way_its_two_halves_can_end() {
-        const PAGE: &str = "https://myaccount.google.com/permissions";
         let name = ProfileName::parse("home").unwrap();
         let email = "person@example.test";
-        let report = |forget, done, grant| signed_out(&name, Some(email), forget, done, grant);
         let held = || Err(CliError::Upstream("the lock is held".into()));
         let offline = || Grant::Failed(CliError::Upstream("HTTP 503".into()));
+        let note = |done: Result<bool, CliError>, grant| grant_note(&name, &done, &grant);
 
         for forget in [false, true] {
-            // Both as asked: nothing more to say.
-            assert_eq!(
-                report(forget, Ok(true), Grant::NotAsked),
-                (Ok((true, false)), None)
-            );
-            assert_eq!(
-                report(forget, Ok(true), Grant::Revoked),
-                (Ok((true, true)), None)
-            );
-            let (result, note) = report(forget, Ok(true), Grant::AlreadyEnded);
-            assert_eq!(result, Ok((true, false)));
-            assert!(note.unwrap().contains("no longer had the grant"));
+            let result = |done, grant| logout_result(&name, Some(email), forget, done, grant);
+            assert_eq!(result(Ok(true), Grant::NotAsked), Ok((true, false)));
+            assert_eq!(result(Ok(true), Grant::Revoked), Ok((true, true)));
+            assert_eq!(result(Ok(true), Grant::AlreadyEnded), Ok((true, false)));
+            assert_eq!(result(Ok(false), Grant::NothingStored), Ok((false, false)));
 
-            // Nothing to revoke, as on a second run.
-            let (result, note) = report(forget, Ok(false), Grant::NothingStored);
-            assert_eq!(result, Ok((false, false)));
-            let note = note.unwrap();
-            assert!(note.contains("nothing was revoked"), "{note}");
-            assert!(note.contains(PAGE) && note.contains(email), "{note}");
-
-            let (result, note) = report(forget, Ok(true), offline());
-            let err = result.unwrap_err();
+            let err = result(Ok(true), offline()).unwrap_err();
             assert_eq!((err.exit_code(), err.reason()), (1, None));
-            assert!(err.message().contains(email), "{err}");
-            assert!(err.message().contains("HTTP 503"), "{err}");
-            assert_eq!(
-                err.message().contains("removed from this machine"),
-                forget,
-                "{err}"
-            );
-            let remedy = err.remedy().unwrap();
-            assert!(remedy.contains(PAGE) && remedy.contains(email), "{remedy}");
-            assert_eq!(note, None);
+            let (message, remedy) = (err.message(), err.remedy().unwrap());
+            assert!(message.contains(email) && message.contains("HTTP 503"));
+            assert_eq!(message.contains("removed from this machine"), forget);
+            assert!(remedy.contains(email) && remedy.contains(PERMISSIONS_PAGE));
 
-            // The delete's error stands, and stderr has the grant's end.
-            let (result, note) = report(forget, held(), Grant::Revoked);
-            assert_eq!(result.unwrap_err().exit_code(), 5);
-            assert!(note.unwrap().contains("was revoked"));
-            let (result, note) = report(forget, held(), offline());
-            assert_eq!(result.unwrap_err().exit_code(), 5);
-            let note = note.unwrap();
-            assert!(note.contains("was not revoked"), "{note}");
-            assert!(!note.contains("removed from this machine"), "{note}");
-            assert!(note.contains(PAGE) && note.contains(email), "{note}");
-            for grant in [Grant::NotAsked, Grant::NothingStored] {
-                let (result, note) = report(forget, held(), grant);
-                assert_eq!(result.unwrap_err().exit_code(), 5);
-                assert_eq!(note, None);
+            for grant in [
+                Grant::NotAsked,
+                Grant::Revoked,
+                Grant::AlreadyEnded,
+                Grant::NothingStored,
+                offline(),
+            ] {
+                assert_eq!(result(held(), grant).unwrap_err().exit_code(), 5);
             }
         }
+        // A profile whose record never had the account.
+        let err = logout_result(&name, None, false, Ok(true), offline()).unwrap_err();
+        assert!(err.remedy().unwrap().contains(PERMISSIONS_PAGE));
 
-        // A record from before accounts were kept, or an import alone.
-        let (result, _) = signed_out(&name, None, false, Ok(true), offline());
-        assert!(result.unwrap_err().remedy().unwrap().contains(PAGE));
+        // Said by the result, or not asked.
+        assert_eq!(note(Ok(true), Grant::NotAsked), None);
+        assert_eq!(note(Ok(true), Grant::Revoked), None);
+        assert_eq!(note(Ok(true), offline()), None);
+        assert_eq!(note(held(), Grant::NotAsked), None);
+        assert_eq!(note(held(), Grant::NothingStored), None);
+        let revoked = note(held(), Grant::Revoked).unwrap();
+        assert!(revoked.contains("was revoked at Google"), "{revoked}");
+        let failed = note(held(), offline()).unwrap();
+        assert!(failed.contains("was not revoked"), "{failed}");
+        assert!(failed.contains(PERMISSIONS_PAGE), "{failed}");
+        let nothing = note(Ok(false), Grant::NothingStored).unwrap();
+        assert!(nothing.contains("nothing was revoked"), "{nothing}");
+        assert!(nothing.contains(PERMISSIONS_PAGE), "{nothing}");
+        for done in [Ok(true), held()] {
+            let ended = note(done, Grant::AlreadyEnded).unwrap();
+            assert!(ended.contains("no longer had the grant"), "{ended}");
+        }
     }
 }
