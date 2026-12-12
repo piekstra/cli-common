@@ -1090,8 +1090,14 @@ impl DriveCli {
         forget: bool,
     ) -> Result<(bool, bool), CliError> {
         // Named when the grant must be ended by hand, and gone by then with
-        // `forget`.
-        let google_account = self.store.get(name)?.and_then(|record| record.account);
+        // `forget`. A record that cannot be read names none: removing the
+        // profile is how it is cleared.
+        let google_account = self
+            .store
+            .get(name)
+            .ok()
+            .flatten()
+            .and_then(|record| record.account);
         let lock = RefreshLock::at(self.lock_path.clone());
         let taken = RefCell::new(None);
         let mut done = lock.forget(|| {

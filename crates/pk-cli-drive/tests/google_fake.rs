@@ -680,6 +680,40 @@ fn removing_a_profile_needs_force_when_nobody_can_answer() {
 }
 
 #[test]
+fn a_profile_whose_record_cannot_be_read_can_still_be_removed() {
+    let h = Harness::new();
+    h.signed_in();
+    let file = h.tmp.path().join("drive.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    // Wherever the store keeps it: the profile's settings, by its name.
+    fn record<'a>(v: &'a mut serde_json::Value, name: &str) -> Option<&'a mut serde_json::Value> {
+        let map = v.as_object_mut()?;
+        if map.contains_key(name) {
+            return map.get_mut(name);
+        }
+        map.values_mut().find_map(|v| record(v, name))
+    }
+    record(&mut doc, PROFILE).unwrap()["scopes"] = serde_json::json!(7);
+    std::fs::write(&file, doc.to_string()).unwrap();
+    let name = ProfileName::parse(PROFILE).unwrap();
+    assert!(h.profiles().get(&name).is_err(), "the record is damaged");
+
+    run(
+        &h,
+        DriveCommand::Profiles(ProfilesCommand::Remove {
+            name: None,
+            force: true,
+        }),
+        PROFILE,
+    )
+    .unwrap();
+    assert_eq!(h.profiles().get(&name).unwrap(), None);
+    assert!(!h.vault().contains(&token_entry(&name)).unwrap());
+    assert!(!h.has_key());
+}
+
+#[test]
 fn importing_another_client_needs_overwrite_and_drops_the_sign_in() {
     let h = Harness::new();
     h.signed_in();
