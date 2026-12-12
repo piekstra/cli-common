@@ -154,7 +154,9 @@ pub fn store_renewal<T>(
 ///     || Ok(config.load::<Config>()?.profiles),
 ///     &profile,
 ///     || read_session(Launch::new(BIN).profile_name(profile.storage())),
-///     |_name, session| vault.put_json(&profile.storage().entry("session"), &session),
+///     |_name, session| {
+///         Slot::for_profile(&profile, "session").set_json(&keychain, &vault, &session)
+///     },
 ///     |storage| pk_cli_browser::forget_named_profile(BIN, storage),
 /// )?;
 /// ```

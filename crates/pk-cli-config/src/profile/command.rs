@@ -171,8 +171,11 @@ pub trait ProfileHost {
     /// holds it: a sign-in that gets the lock next finds the profile gone
     /// ([`Profiles::holder`]) and stores nothing. With `pk_cli_auth`'s
     /// `RefreshLock` that is
-    /// `lock.forget_then(|| /* delete */, drop_entry)`. A host that never
-    /// runs `drop_entry` has it run on return.
+    /// `lock.forget_then(|| /* delete */, drop_entry)`. A CLI with `auth
+    /// login --browser` calls `pk_cli_auth::profile::remove_with_browser`
+    /// instead, which also forgets the browser profile, before the delete and
+    /// again under the lock. A host that never runs `drop_entry` has it run on
+    /// return.
     ///
     /// Runs outside the config lock, so it may take a keychain prompt. An
     /// error leaves the profile listed. Run again after one it must succeed:
