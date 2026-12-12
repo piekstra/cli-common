@@ -1,7 +1,7 @@
 //! Where a profile's credential is kept (DESIGN.md §2.5).
 //!
 //! A profile signed in since profiles existed keeps its credential in the
-//! CLI's [`Vault`] under `<profile>/<entry>`: one keychain item (the vault's
+//! CLI's [`Vault`] under `<storage name>/<entry>`: one keychain item (the vault's
 //! key) serves every profile, so adding a profile asks the keychain for
 //! nothing new. A profile that adopted the sign-in the CLI kept before it
 //! had profiles (`profiles adopt`) keeps reading that keychain item where it
@@ -9,15 +9,22 @@
 //!
 //! ```ignore
 //! let name = cli.profile.require(&config.profiles, BIN)?;
-//! let slot = Slot::of(&config.profiles, &name, "session");
+//! let slot = Slot::of(&config.profiles, &name, "session")?;
 //! let session: Option<Session> = slot.get_json(&keychain, &vault)?;
 //! ```
+//!
+//! The storage name is not the profile's name once the profile was renamed,
+//! and a new profile never has an earlier one's, so a key is never built
+//! from a [`ProfileName`]. An entry [`Slot`] does not cover is
+//! `profiles.stored(&name)?.storage().entry("<entry>")`.
 
-use pk_cli_config::profile::{ProfileName, Profiles};
+use pk_cli_config::profile::command::DropEntry;
+use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_core::CliError;
 use pk_cli_secrets::CredentialStore;
 use serde::{de::DeserializeOwned, Serialize};
 
+use crate::refresh_lock::RefreshLock;
 use crate::vault::Vault;
 
 /// Where one profile's credential lives.
@@ -26,17 +33,27 @@ pub enum Slot {
     /// The keychain item the CLI used before profiles, by account, in the
     /// CLI's own service (`piekstra.<bin>`).
     Keychain(String),
-    /// The vault entry `<profile>/<entry>`.
+    /// The vault entry `<storage name>/<entry>`.
     Vault(String),
 }
 
 impl Slot {
     /// The slot of `name`'s credential: the adopted keychain item when it
-    /// owns one, else the vault entry `<name>/<entry>`.
-    pub fn of(profiles: &Profiles, name: &ProfileName, entry: &str) -> Self {
-        match profiles.legacy_credential(name) {
+    /// owns one, else the vault entry `<storage name>/<entry>`. Its errors are
+    /// [`Profiles::stored`]'s: exit 2 for a `name` that is not configured in
+    /// `profiles`, as after a removal, and exit 1 for a recorded storage name
+    /// that is damaged or another profile's. Neither reads as signed out, and
+    /// neither gives a slot to write to.
+    pub fn of(profiles: &Profiles, name: &ProfileName, entry: &str) -> Result<Self, CliError> {
+        Ok(Self::for_profile(&profiles.stored(name)?, entry))
+    }
+
+    /// [`Slot::of`] for a profile already read. What a sign-in or a renewal
+    /// got is written to it through [`store_signin`] or [`store_renewal`].
+    pub fn for_profile(stored: &StoredProfile, entry: &str) -> Self {
+        match stored.legacy_credential() {
             Some(account) => Slot::Keychain(account.to_string()),
-            None => Slot::Vault(format!("{name}/{entry}")),
+            None => Slot::Vault(stored.storage().entry(entry)),
         }
     }
 
@@ -72,26 +89,129 @@ impl Slot {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn name(s: &str) -> ProfileName {
-        ProfileName::parse(s).unwrap()
-    }
-
-    #[test]
-    fn an_adopted_profile_reads_its_old_item_and_others_the_vault() {
-        let mut p = Profiles::new();
-        p.add(name("adult2"));
-        p.adopt_legacy(name("adult1"), "credentials").unwrap();
-        assert_eq!(
-            Slot::of(&p, &name("adult1"), "session"),
-            Slot::Keychain("credentials".into())
-        );
-        assert_eq!(
-            Slot::of(&p, &name("adult2"), "session"),
-            Slot::Vault("adult2/session".into())
-        );
-    }
+/// Store what `signed_in`'s sign-in got, under `lock`, only while the
+/// profile it started for is still there: `load` reads the profiles as
+/// they are once the lock is held, and one removed meanwhile, even if added
+/// again, is an error (exit 1) with nothing stored. `store` is given the name
+/// the profile has now, for its messages and its settings; a rename
+/// meanwhile does not move what it stores.
+///
+/// Read `signed_in` ([`Profiles::stored`]) before the sign-in starts. The
+/// lock and its messages are [`RefreshLock::store_signin`]'s.
+///
+/// For a sign-in only. A renewal holds the lock already
+/// ([`RefreshLock::renew`]), and the lock is not reentrant: called in there,
+/// this waits on its own holder and loses the renewed session. A renewal
+/// stores with [`store_renewal`].
+pub fn store_signin<T>(
+    lock: &RefreshLock,
+    load: impl FnOnce() -> Result<Profiles, CliError>,
+    signed_in: &StoredProfile,
+    store: impl FnOnce(&ProfileName) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    lock.store_signin(|| store(&load()?.holder(signed_in)?))
 }
+
+/// [`store_signin`] for a renewal's write-back, inside the `grant` of
+/// [`RefreshLock::renew`], which holds the lock: the same check, and the lock
+/// not taken again. `renewing` is the profile as the command read it
+/// ([`Profiles::stored`]).
+///
+/// ```ignore
+/// lock.renew(read, due, |latest| {
+///     let fresh = post_grant(&latest)?;
+///     store_renewal(load, &profile, |_| slot.set_json(&keychain, &vault, &fresh))?;
+///     Ok(fresh)
+/// })
+/// ```
+pub fn store_renewal<T>(
+    load: impl FnOnce() -> Result<Profiles, CliError>,
+    renewing: &StoredProfile,
+    store: impl FnOnce(&ProfileName) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    store(&load()?.holder(renewing)?)
+}
+
+/// `auth login --browser` for `signed_in`: `capture` opens the browser on the
+/// profile's browser profile and reads the session, and `store` stores it as
+/// [`store_signin`] does. `profiles remove` can run while this waits for the
+/// lock or for the person, and a browser profile made after the removal
+/// deleted its own would stay, with the provider's session in it, under a
+/// storage name no profile has. So this
+///
+/// - waits for the lock ([`RefreshLock::before_signin`]), then checks that the
+///   profile is still there, before `capture`;
+/// - runs `forget_browser` when the sign-in fails, or is refused, and the
+///   profile is gone. One that fails with the profile still there keeps its
+///   browser profile, and with it the remembered device.
+///
+/// The error is the sign-in's; a `forget_browser` that fails too is added to
+/// it. [`remove_with_browser`] is the removal's half. With `pk-cli-browser`:
+///
+/// ```ignore
+/// browser_signin(
+///     &lock,
+///     || Ok(config.load::<Config>()?.profiles),
+///     &profile,
+///     || read_session(Launch::new(BIN).profile_name(profile.storage())),
+///     |_name, session| {
+///         Slot::for_profile(&profile, "session").set_json(&keychain, &vault, &session)
+///     },
+///     |storage| pk_cli_browser::forget_named_profile(BIN, storage),
+/// )?;
+/// ```
+pub fn browser_signin<S, T, E: Into<CliError>>(
+    lock: &RefreshLock,
+    load: impl Fn() -> Result<Profiles, CliError>,
+    signed_in: &StoredProfile,
+    capture: impl FnOnce() -> Result<S, CliError>,
+    store: impl FnOnce(&ProfileName, S) -> Result<T, CliError>,
+    forget_browser: impl FnOnce(&StorageName) -> Result<bool, E>,
+) -> Result<T, CliError> {
+    lock.before_signin()?;
+    load()?.holder(signed_in)?;
+    capture()
+        .and_then(|session| store_signin(lock, &load, signed_in, |name| store(name, session)))
+        .map_err(|failed| {
+            // A config that does not read does not say the profile is gone.
+            if !load().is_ok_and(|now| now.holder(signed_in).is_err()) {
+                return failed;
+            }
+            match forget_browser(signed_in.storage()) {
+                Ok(_) => failed,
+                Err(e) => failed.with_note(format_args!(
+                    "the browser profile of the removed profile is still on this machine and may \
+                     hold its session: {}",
+                    e.into()
+                )),
+            }
+        })
+}
+
+/// [`ProfileHost::remove_data`](pk_cli_config::profile::command::ProfileHost::remove_data)
+/// for a CLI with `auth login --browser`: `forget_browser`, then
+/// [`RefreshLock::forget_then`] with `delete`, which removes everything else
+/// kept for `gone` (an adopted sign-in too), and `drop_entry`.
+///
+/// `forget_browser` comes first because it is the step that refuses (a
+/// browser still open on the profile), with everything then left in place. It
+/// runs again with the lock held, just before `drop_entry`, for a sign-in
+/// that opened the browser in between; refused there, the profile stays
+/// listed and the same command finishes it. It must not wait for the browser:
+/// `pk_cli_browser::forget_named_profile` removes or refuses at once.
+pub fn remove_with_browser<T, E: Into<CliError>>(
+    lock: &RefreshLock,
+    gone: &StoredProfile,
+    forget_browser: impl Fn(&StorageName) -> Result<bool, E>,
+    delete: impl Fn() -> Result<T, CliError>,
+    drop_entry: DropEntry<'_>,
+) -> Result<T, CliError> {
+    forget_browser(gone.storage()).map_err(Into::into)?;
+    lock.forget_then(delete, || {
+        forget_browser(gone.storage()).map_err(Into::into)?;
+        drop_entry()
+    })
+}
+
+#[cfg(test)]
+mod tests;

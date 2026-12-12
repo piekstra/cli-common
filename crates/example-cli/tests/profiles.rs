@@ -151,11 +151,9 @@ fn profiles_are_added_renamed_listed_and_removed() {
         Some(2)
     );
     assert_eq!(home.run(&["profiles", "add", "Bad"]).status.code(), Some(2));
-    // `rename` and `remove` move the profile's keychain item, which this
-    // black-box test never touches: the binary's unit tests cover the
-    // example's `Host::rename_data` over an in-memory key store and a temp
-    // browser root. Here: the change document, and the refusal before any
-    // read.
+    // `remove` deletes the profile's keychain item, which this black-box
+    // test never touches: the binary's unit tests cover it over an in-memory
+    // key store. Here: the change documents, and its refusal before any read.
     let out = home.run(&["profiles", "add", "parent", "--json"]);
     let change: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(change["schema"], "profile-change/v1");
@@ -166,6 +164,20 @@ fn profiles_are_added_renamed_listed_and_removed() {
         list,
         serde_json::json!({"schema": "profile-list/v1", "profiles": [{"name": "adult1"}, {"name": "parent"}]})
     );
-    let out = home.run(&["profiles", "remove", "parent", "--json"]);
+    // A rename touches the config alone. The key an older release refuses the
+    // file by is in the file and in nothing printed.
+    let out = home.run(&["profiles", "rename", "parent", "adult2", "--json"]);
+    let change: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(change["action"], "renamed");
+    assert_eq!(change["from"], "parent");
+    let file = std::fs::read_to_string(home.path().join("example-cli/config.json")).unwrap();
+    assert!(file.contains(pk_cli_config::profile::NEWER_KEY), "{file}");
+    let out = home.run(&["config", "show", "--json"]);
+    let shown: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let names: Vec<_> = shown["profiles"].as_object().unwrap().keys().collect();
+    assert_eq!(names, ["adult1", "adult2"]);
+    let out = home.run(&["config", "show"]);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("newer version"));
+    let out = home.run(&["profiles", "remove", "adult2", "--json"]);
     assert_eq!(out.status.code(), Some(6), "asks first: {}", stderr(&out));
 }

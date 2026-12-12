@@ -44,7 +44,7 @@ spellings are kept one major version):
                         #   NEVER via argv flags. --browser where the CLI cannot
                         #   sign in by itself (bot check, OAuth SPA; §2.2).
 <bin> auth status       # canonical DTO (see 1.4). Works logged-out.
-<bin> auth logout       # clear session (and, for a --browser CLI, the kept browser profile); --forget also clears stored credential+config identity.
+<bin> auth logout       # clear session (and, for a --browser CLI, the kept browser profile); --forget also clears the stored credential; with profiles, that profile's only. The config file is never removed (§2.5).
 <bin> auth set-credential  # raw keychain write for rotation/headless (--stdin | --from-env, --overwrite).
 <bin> auth key          # read the credential's key from the keychain once and say what the
                         #   keychain did (see 1.4). --no-dialog, --wait <SECONDS>. For a CLI
@@ -290,9 +290,9 @@ CliInfo::new(/* … */).with_build(pk_cli_core::build_info!())
   disk for far fewer sign-ins. It is owner-only (`0700`, refused otherwise);
   Chrome encrypts the cookies in it (on macOS with the "Chrome Safe Storage"
   keychain key), though not a site's `localStorage`; `auth logout` removes
-  it (`pk_cli_browser::forget_profile`) and `--fresh-profile` signs in
-  without it. A CLI whose provider keeps tokens in site storage keeps only the
-  cookies (`Launch::clear_site_storage`, §2.2). The CLI never writes into it
+  it (`pk_cli_browser::forget_named_profile`, or `forget_profile` in a CLI
+  with no profiles) and `--fresh-profile` signs in without it. A CLI whose
+  provider keeps tokens in site storage keeps only the cookies (`Launch::clear_site_storage`, §2.2). The CLI never writes into it
   itself; the crate writes only its own `pk-cli-browser.lock` there (the run
   lock and a record of program paths). With `Launch::sign_in_without_port`
   it also, once per profile, sets Chrome to continue where it left off
@@ -872,7 +872,7 @@ AGENTS.md, same house style as the CLIs.
 | `pk-cli-arcgis` | one vendor's read-only query protocol, which several counties and agencies publish public data through: paging by rows received, errors in HTTP 200 bodies, and a changed response failing instead of reading as no rows, written over `Transport`. Layer URLs, field names, `where` clauses and page sizes stay in each CLI | the paging and error loops in `pbca` and each county CLI |
 | `pk-cli-aura` | Salesforce's Aura protocol, which every Experience Cloud site (a customer or member portal on Salesforce) fetches its data with: the request form, the app context from the signed-in home page, the answer's failures (an unknown method answers 200 with no result; a call without a live session runs as the guest user; a stale framework id still answers), rotated cookies, and edge answers, over `Transport`. Which Apex classes and methods a site serves, and which a CLI may call, stay in each CLI. A redeployed site's retry posts only the actions without a result, so none runs twice. A CLI stores the cookies `Client::refreshed` hands back after every call, failed ones too, under its `RefreshLock` (§1.7) | the Aura client a portal CLI carried on its own |
 | `pk-cli-drive` | state in the owner's Drive (§2.1): one `Backend` over a mounted folder or the Google Drive API (feature `google`), the stale-while-revalidate read cache in front of the remote (`CachedRemote`), its bounded background refresh, and owner-only file output (`private_file`, re-exported from `pk-cli-core`) | tax-cli's `drive.rs` + `cache.rs` + `private_file.rs`, and the copy every other CLI that keeps state in Drive would write |
-| `pk-cli-browser` | browser sign-in (§2.2): a Chrome the owner signs in through, in an owner-only profile each CLI keeps so the provider remembers the device (`Launch`; `fresh_profile` for a scratch profile removed on drop; `clear_site_storage` for a provider that keeps tokens in site storage; `forget_profile` for `auth logout`; `profile_exists` for `auth status`; a `Browser` guard that stops Chrome on drop), and the web session read back over the DevTools protocol (`Capture`: exact hosts, an in-page expression, `HttpOnly`-capable cookies, a domain's whole jar, the CLI's `confirm` check, a watched request, a request log or the responses its pages loaded, the user agent) as `Secret`s, the tab closed the moment it is read; the `--browser` flag (`BrowserArgs`) | the browser-login module `sfi`, `wfr` and `carta` each embed, and the DevTools-console paste `m1f`, `rhd` and `nlnt` ask of the owner |
+| `pk-cli-browser` | browser sign-in (§2.2): a Chrome the owner signs in through, in an owner-only profile each CLI keeps so the provider remembers the device (`Launch`; `fresh_profile` for a scratch profile removed on drop; `clear_site_storage` for a provider that keeps tokens in site storage; `forget_named_profile` for `auth logout` and `named_profile_exists` for `auth status`, or `forget_profile` and `profile_exists` in a CLI with no profiles; a `Browser` guard that stops Chrome on drop), and the web session read back over the DevTools protocol (`Capture`: exact hosts, an in-page expression, `HttpOnly`-capable cookies, a domain's whole jar, the CLI's `confirm` check, a watched request, a request log or the responses its pages loaded, the user agent) as `Secret`s, the tab closed the moment it is read; the `--browser` flag (`BrowserArgs`) | the browser-login module `sfi`, `wfr` and `carta` each embed, and the DevTools-console paste `m1f`, `rhd` and `nlnt` ask of the owner |
 | `pk-cli-mcp` | the MCP profile (§1.9, §2.3): tool definitions with schemars schemas and explicit annotations (`ToolDef`), structured-plus-text results (`ToolOutput`, `CallToolResult`), the `Toolset` trait (async, no `Send` bound), list shaping (`ListArgs`, `PageRequest`, `PositionRequest`, `ResumeRequest`, `Page`: limits, filter-bound cursors by count or by position, `response_format`, the size budget), exit codes as actionable tool errors (`ToolError`), the standard server instructions, a late write's check (`SendDeadline`, §1.9), a long read's budget and an offset walk's rows (`ReadBudget`, `RowsSeen`, §1.9); a core that builds for WebAssembly, a `stdio` feature (`<bin> mcp` on rmcp), a `wasm` feature (the toolset as a self-contained WebAssembly module on a raw ABI, `HostTransport`, and the reference JavaScript host `js/pk-host.ts`) and a `test-util` conformance check | per-CLI MCP wrappers, the `cli-mcp` server's one generic passthrough tool per CLI, and per-CLI `wasm-bindgen` glue |
 
 Each crate is small and independent; a CLI adopts them piecemeal. Provider
@@ -991,12 +991,14 @@ conflicts on `browser`: clap counts a `requires` as satisfied when the required
 argument conflicts with one given, so `BrowserArgs` checks it again as it is
 read from the matches, and a CLI adds nothing for `fresh_profile`.
 `<bin> auth logout` calls
-`pk_cli_browser::forget_profile(BIN)`, so a logout signs the browser out
-too. After the capture the CLI verifies the session with one provider read
+`pk_cli_browser::forget_named_profile(BIN, storage)` with the profile's
+storage name (§2.5), or `forget_profile(BIN)` in a CLI with no profiles, so a
+logout signs the browser out too. After the capture the CLI verifies the session with one provider read
 and stores it as one keychain item (§1.7), as a `--stdin` import of the same
 value would. The exception is a read that cannot decide, below.
 `auth status` reports `method: "browser-session"` and
-`browser_profile`, from `pk_cli_browser::profile_exists(BIN)`, and
+`browser_profile`, from `pk_cli_browser::named_profile_exists(BIN, storage)`
+(`profile_exists(BIN)` in a CLI with no profiles), and
 `info.auth.login_hint` is `<bin> auth login --browser`. The manual path
 (`--stdin` with a value copied out of DevTools) stays as the fallback for a
 machine without Chrome.
@@ -1078,9 +1080,9 @@ let session = pk_cli_browser::capture(
 | One sign-in at a time | a sign-in holds an advisory lock (`flock`) on `pk-cli-browser.lock` in the profile for its whole run and unlocks it explicitly on drop, since a process another thread is spawning holds a copy of the descriptor until it execs; the kernel releases it if the process dies, so it is never stale, and a second sign-in is refused (`BrowserError::ProfileInUse`) before anything launches. Chrome's own lock is checked too, since a Chrome can outlive its CLI: a `SingletonLock` naming a live pid whose program is a Chrome refuses the launch (`ProfileInUse`: close that window). A program is a Chrome when the profile's record names it, or when it is named like the Chromium family (`Google Chrome`, `Chromium`, `chrome`, `Microsoft Edge`, `msedge`); it is read with `proc_pidpath` on macOS and `/proc/<pid>/exe` on Linux, and one that cannot be read counts as a Chrome. The record is in `pk-cli-browser.lock`, one absolute path per line: each sign-in that opens the profile replaces it with the resolved path of the program it spawns, and once Chrome is up adds the program the pid in Chrome's `SingletonLock` runs, which covers a launcher that starts the browser under another program (Linux's `google-chrome` script, a wrapper in `<PREFIX>_CHROME`). A later launch and a logout compare against that record, so a browser picked with `Launch::chrome` or `<PREFIX>_CHROME` is known even when the next command runs without them and the message names the `SingletonLock` to remove by hand if no Chrome is in fact open there. One naming a pid that is gone, or that now runs another program (a pid reused after a reboot, which would otherwise lock the profile out), is stale: it, the `SingletonSocket` and `SingletonCookie` links (the links, not their targets) and the old `DevToolsActivePort` are removed before Chrome starts, so the new debug port is the one read. The host in the lock is not compared: a Mac's host name changes with its network |
 | A first sign-in without a debug port | `Launch::sign_in_without_port(SignInWait::new(domain, cookie))`, for a provider whose bot check refuses a sign-in made in a window with a debug port. On one bot-managed site, 2 of 3 sign-ins in a window with `--remote-debugging-port` were refused and 0 of 3 in a plain window; a port opened later on the signed-in session was never refused. One blocked sign-in sent over plain HTTP was refused before any password check, and the next browser sign-in on that account was refused too, so a failed attempt raises the risk score. In the kept profile, holding the run lock throughout, `spawn` first makes the profile restore its last session once (`session.restore_on_startup = 1` in `Default/Secure Preferences`, which Chrome signs, so a value written into the files is undone: Chrome is launched with a port on `about:blank`, `chrome://settings/onStartup` is opened, the "Continue where you left off" radio is clicked by its value, Chrome is closed over the port and the file read again; if it still does not say so, the launch is `Profile` (exit 1), naming how to set it by hand; the tabs that launch saved are removed). It then notes the newest sign-in cookie in the profile's cookie database, opens a plain Chrome (no port, no automation flag) on the start pages, and reads the database every 2 s with `sqlite3 -readonly` on an `immutable` URI, names and creation times only, until the cookie is newer, Chrome quits, the limit passes (the capture's timeout unless `SignInWait::within` says) or Ctrl-C. Chrome commits cookies in batches, so a sign-in shows after about 30 s, at once if the owner quits. Chrome keeps a cookie's creation time when it is overwritten with the same value, so a sign-in shows only through a cookie whose value changes. That Chrome is quit with SIGINT, which saves the session as Cmd+Q does; SIGTERM records a crash and loses it, and an AppleScript quit would quit every Chrome. It gets 30 s, then the launch is `Launch` (exit 1) and Chrome is left for the owner; a recorded crash is `Launch` too. A browser still running in the profile once the process launched has exited (a wrapper, a relaunch to update), after either window, is `ProfileInUse`, and no further Chrome starts there. No newer cookie by the limit is `TimedOut`, a quit with none is `WindowClosed` (exit 3). Without `sqlite3`, or with a database unreadable before the window opens, the wait is for the owner to quit Chrome, and the capture decides. Then the usual port launch restores the session. A scratch profile is refused (`Invalid`), since it is gone before the second launch |
 | `--fresh-profile` | `Launch::fresh_profile(true)`: one sign-in in a scratch profile instead, created `0700`, exclusively, under an unpredictable name in the temp dir, checked to be a private directory before Chrome starts, and removed when the guard drops, after Chrome is stopped. The provider sees a new device; the kept profile is neither read nor changed |
-| Logout | `pk_cli_browser::forget_profile(bin) -> Result<bool, BrowserError>` removes the kept profile (`true` when there was one). It removes that directory only (a link inside is removed, never its target), and refuses while a sign-in or a Chrome is using it (`ProfileInUse`), or when the path is a symlink, not a directory or another user's (`Profile`). A CLI clears its keychain items first, so a refusal leaves the rest of the logout done. It removes the owner's real profile, so the logout takes it through a seam the CLI's tests fill with `forget_profile_in` (below) |
-| Reporting it | `pk_cli_browser::profile_exists(bin) -> Result<bool, BrowserError>`, and `named_profile_exists(bin, name)` for a named profile, for `auth status`: `true` when the profile directory is there, which says a profile is kept, not that anything is signed in there. They take no lock, so they answer while a sign-in runs, and they create nothing. Their refusals are `forget_profile`'s: `Profile` when the path is a symlink, not a directory or another user's, and `Invalid` for a name a launch would refuse. They read the owner's real data dir, so the status takes them through a seam the CLI's tests fill with `profile_exists_in` (below) |
-| Several accounts | a CLI that signs in more than one account at a provider (`rhd --profile`) keeps one profile per account with `Launch::profile_name(name)` (`browser-profile-<name>` beside the default) and removes it with `forget_named_profile(bin, name)`, so one account's sign-in never opens signed in as another. A name is 1 to 64 ASCII letters, digits, `-` or `_`, checked and never rewritten. Case is kept apart even where the filesystem folds it (APFS, by default): each uppercase letter is written as `+` and its lowercase (`Alice` is `browser-profile-+alice`, `alice` is `browser-profile-alice`), and no name holds a `+`, so two names never share a profile |
+| Logout | `pk_cli_browser::forget_profile(bin) -> Result<bool, BrowserError>`, or `forget_named_profile(bin, storage)` in a CLI with profiles, removes the kept profile (`true` when there was one). It removes that directory only (a link inside is removed, never its target), and refuses while a sign-in or a Chrome is using it (`ProfileInUse`), or when the path is a symlink, not a directory or another user's (`Profile`). A CLI clears its keychain items first, so a refusal leaves the rest of the logout done. It removes the owner's real profile, so the logout takes it through a seam the CLI's tests fill with `forget_profile_in` or `forget_named_profile_in` (below) |
+| Reporting it | `pk_cli_browser::profile_exists(bin) -> Result<bool, BrowserError>`, and `named_profile_exists(bin, storage)` for a named profile, for `auth status`: `true` when the profile directory is there, which says a profile is kept, not that anything is signed in there. They take no lock, so they answer while a sign-in runs, and they create nothing. Their refusals are `forget_profile`'s: `Profile` when the path is a symlink, not a directory or another user's. They read the owner's real data dir, so the status takes them through a seam the CLI's tests fill with `profile_exists_in` or `named_profile_exists_in` (below) |
+| Several accounts | a CLI that signs in more than one account at a provider (`rhd --profile`) keeps one profile per account with `Launch::profile_name(storage)` (`browser-profile-<storage name>` beside the default) and removes it with `forget_named_profile(bin, storage)`, so one account's sign-in never opens signed in as another. `storage` is the profile's `StorageName` (§2.5), never its name: 1 to 64 ASCII letters, digits, `-`, `_` or `.`, starting with a letter or a digit, checked and never rewritten. Case is kept apart even where the filesystem folds it (APFS, by default): each uppercase letter is written as `+` and its lowercase (`Alice` is `browser-profile-+alice`, `alice` is `browser-profile-alice`), and no name holds a `+`, so two names never share a profile |
 | Exact hosts | a capture names the hosts it may be read from: `HostRule::exact` (one host) or `HostRule::domain` (a registrable domain and its subdomains). A page counts only when its URL is `https` on the default port and its parsed host matches label for label, never by substring: `example.com.evil.example`, `notexample.com`, `evil.example/?x=example.com`, `example.com@evil.example`, an `http` page and punycode look-alikes all fail. The expression also returns the answering document's own `location.hostname`, which must match too |
 | What is read | a JavaScript expression evaluated in each matching page that answers with the session as a non-empty string once signed in (`null`, `undefined` or `""` before; a promise is awaited), and/or named cookies for `https` URLs on the capture's hosts, read from the browser's jar (`Storage.getCookies`, so `HttpOnly` cookies work) and chosen as the browser would send them, and/or a domain's whole jar (below). A capture is ready when a page on its hosts is open, the expression answers, every required cookie is set, the jar holds a cookie, a required request was seen, its watch window is over, and its confirm hook says so, checked in that order on each poll |
 | The whole jar | `Capture::cookie_jar(domain)`: every cookie the browser would send to `domain` or a host under it (host-only and domain cookies on those hosts, a domain cookie on a parent, partitioned cookies only in their own first-party site), `HttpOnly` included, matched label for label so `notexample.com` and `example.com.evil.example` never count. Path is not filtered: a CLI replays the jar to API paths the crate does not know, and the three CLIs that keep a jar all drop the path. `domain` must be one the capture's hosts are on, so a capture never reads another site's jar; it may be wider than the hosts (`HostRule::exact("www.example.com")` with the jar of `example.com` takes the login host's cookies without ever touching its page). Handed over as `Captured::jar()` (name, value as a `Secret`, domain, host-only, path) and `Captured::cookie_header()`, one `Cookie` header value, longer paths first; two cookies of one name are both kept, as the browser would send both |
@@ -1171,24 +1173,26 @@ hook, and its mapping of a capture onto its own session, on these known
 values.
 
 The feature also moves the kept profile for a test. `auth logout` calls
-`forget_profile(BIN)`, which removes the owner's real profile, so a logout
-test must never reach it: the CLI's logout takes that call through a seam
-its tests fill (a closure the binary binds to `|| forget_profile(BIN)` and
-a test to `|| forget_profile_in(&temp_dir, BIN)`; `example-cli`'s
-`logout_browser` is the worked example). `forget_profile_in(root, bin)`
-and `forget_named_profile_in(root, bin, name)` look under `root` instead of
-the per-user data dir, and `Launch::profile_root(root)` does the same for a
-launch. `auth status` takes `profile_exists(BIN)` through a seam of the same
-kind (`example-cli`'s `browser_profile_status`), filled with
-`profile_exists_in(root, bin)` or `named_profile_exists_in(root, bin, name)`.
+`forget_named_profile(BIN, storage)`, which removes the owner's real profile,
+so a logout test must never reach it: the CLI's logout takes that call
+through a seam its tests fill (a closure the binary binds to
+`|| forget_named_profile(BIN, storage)` and a test to
+`|| forget_named_profile_in(&temp_dir, BIN, storage)`; `example-cli`'s
+`logout_browser` is the worked example). `auth status` takes
+`named_profile_exists(BIN, storage)` through a seam of the same kind
+(`example-cli`'s `browser_profile_status`), filled with
+`named_profile_exists_in(root, bin, storage)`. The `_in` calls look under
+`root` instead of the per-user data dir, and `Launch::profile_root(root)`
+does the same for a launch. A CLI with no profiles has `forget_profile`,
+`profile_exists` and their `_in` forms, which take no storage name.
 Without the feature nothing of it is compiled, so the crate's API
 and behaviour are unchanged; `make test-util-check` builds, lints and tests
 the crate both ways.
 
 The crate needs Rust 1.85 (tungstenite 0.30). `example-cli auth login
 --browser [--fresh-profile]` shows the flag check, the capture and
-`clear_site_storage`, its `auth logout` the `forget_profile` call, its
-`auth status` the `profile_exists` call, and its unit tests run the confirm
+`clear_site_storage`, its `auth logout` the `forget_named_profile` call, its
+`auth status` the `named_profile_exists` call, and its unit tests run the confirm
 hook on a built `Captured`. Its demo portal has no read to verify a session
 against, and its `auth status` method and `info` stay those of its password
 login, so the verification, the `browser-session` method and the `--browser`
@@ -1285,6 +1289,7 @@ A message quotes the OAuth slug and description, never the body otherwise
 and never a URL past its origin. A renewal holds `RefreshLock` as §1.7 says
 (the module docs show `renew` around `TokenRequest::refresh`); a sign-in calls
 `before_signin` before the browser opens and stores through `store_signin`.
+With profiles both check the profile as they store (§2.5).
 `auth status` reports `method: "browser-session"`: a person must be at a
 browser, as for a captured session. The tests run the whole flow offline: a
 browser stand-in on the listener and a token endpoint behind `Transport`.
@@ -1312,15 +1317,79 @@ no command ever acts on "whatever is configured".
 
 | Piece | Where |
 |---|---|
-| The flag | `pk_cli_config::profile::ProfileArg`, `#[command(flatten)]` beside `CommonArgs`: global `--profile <NAME>`, no `env`, no default |
+| The flag | `pk_cli_config::profile::ProfileArg`, `#[command(flatten)]` beside `CommonArgs`: global `--profile <NAME>`, no `env`, no default. A CLI with another sign-in command, or with commands that read an account without the flag, flattens `ProfileFlag<H>` with its own `FlagHelp` instead. `FlagHelp::SIGN_IN` is the one place the sign-in command is written: `--help` shows it, and `profiles add` fills in its `<NAME>` |
 | The check | `ProfileArg::require(&config.profiles, BIN)` (or `profile::require`) at the top of every command that touches an account, before any keychain or network work, so a missing flag never raises a keychain dialog |
-| The subcommand | `pk_cli_config::profile::command::{ProfilesCommand, run}`: `profiles list` (`profile-list/v1`), `add <NAME>`, `rename <FROM> <TO>`, `remove <NAME>` (asks; `--force`; exit 6 when it cannot ask), `adopt <NAME>`; results are `profile-change/v1` (`action`, `name`, `from` on a rename). The CLI implements `ProfileHost`: load and save its config's `profiles`, and `update`, which is required: a host over a `ConfigStore` file calls `update_in(store, \|cfg: &mut Config\| &mut cfg.profiles, change)`, the locked one, and only an in-memory test double calls `update_unlocked`. It also moves and removes what it keeps under a name. `rename` and `remove` move or delete the data outside the lock, then commit in one `update` that re-checks the profile: changed meanwhile, they refuse (exit 1) and a re-run finishes; already done, they succeed |
-| Where a credential lives | `pk_cli_auth::profile::Slot::of(&profiles, &name, "<entry>")`: the vault entry `<profile>/<entry>` (one keychain item, the vault's key, for every profile), or, for the profile that adopted the pre-profiles sign-in, the keychain item it always used |
+| The subcommand | `pk_cli_config::profile::command::{ProfilesCommand, run}`: `profiles list` (`profile-list/v1`), `add <NAME>`, `rename <FROM> <TO>`, `remove <NAME>` (asks; `--force`; exit 6 when it cannot ask), `adopt <NAME>`; results are `profile-change/v1` (`action`, `name`, `from` on a rename). A CLI that had profiles from its first release uses `ProfilesWithoutAdopt`, `run_without_adopt` and `require_without_adopt`, and no message names `adopt`. The CLI implements `ProfileHost`: load and save its config's `profiles`; `update`, which is required: a host over a `ConfigStore` file calls `update_in(store, \|cfg: &mut Config\| &mut cfg.profiles, change)`, the locked one, and only an in-memory test double calls `update_unlocked`; `type Help`, the `FlagHelp` its flag is declared with; and `remove_data`, which deletes what it keeps for a profile and then drops the config entry |
+| Storage name | What a CLI keeps for a profile is keyed by the profile's storage name (`StorageName`), never by its name. See below |
+| Where a credential lives | `pk_cli_auth::profile::Slot::of(&profiles, &name, "<entry>")`: the vault entry `<storage name>/<entry>` (one keychain item, the vault's key, for every profile), or, for the profile that adopted the pre-profiles sign-in, the keychain item it always used. It is an error for a profile that is not configured or whose storage name is damaged or another's, so neither reads as signed out and neither has a slot to write to |
 | Writing config | A command that writes config, a per-profile setting included, calls `ConfigStore::update(\|cfg\| …)` and never `load` then `save` across a network or keychain call. `update` takes an OS advisory lock (`pk_cli_core::lock_file`, `File::lock`), loads the file under it, applies the closure, saves atomically only when the closure returns `Ok` and changed something, and releases the lock. The kernel drops the lock when its holder dies, so it cannot go stale. A contender retries every 25 ms for 10 s (`with_lock_wait`), then fails with exit 5 (retry), naming the lock file in the error and in its `lsof` remedy, having changed nothing. The slow work (a provider call, a keychain read) runs first, outside the lock; the closure re-checks what it relied on. A bare `save` takes no lock |
 | Where the config lock lives | Preferred: the app's own config directory, `~/.config/<bin>/` (`~` from `HOME`, then `USERPROFILE`, as `token-refresh.lock`), so a config file linked into a dotfiles checkout leaves no lock file in the checkout. Where `~/.config/<bin>` is itself a link into one, the checkout is the app's directory and the lock is in it: ignore `*.lock` there. Fallback, with no home directory or where the lock cannot be created there: the config file's own directory, after its links are followed. Created `0600` (a wider one tightened), holds nothing, never removed. Where neither can hold it, an `update` whose closure changes nothing succeeds read-only, and one that changes something writes nothing and fails (exit 1) naming both. A preferred lock file that exists and will not open (one a root run left), or may exist in a directory this user cannot search, is an error, never a reason to fall back |
 | Which lock a config gets | `<file>.lock` when the file is in the lock's directory (the usual `config.json.lock`), else `<file>.<hash>.lock`, FNV-1a of the file's canonical path: links followed in every component, a dangling one included, `..` resolved, and the part that does not exist yet appended. Every path to one file gets one lock, before and after its directory is created |
 | Who the config lock excludes | **Only processes with the same home directory**, and only copies built on cli-common v0.50.0 or later: an older copy takes no lock. The usual config, `~/.config/<bin>/config.json`, is safe with no home directory too, because its fallback is the same `config.json.lock`. A config elsewhere (a linked file, `--config`, `XDG_CONFIG_HOME`) is not: a writer with another `HOME` (`sudo`, a sandbox, a container), with none, or unable to create the lock under it takes a different lock, and one of two updates can be lost with no error. Give every writer of such a config the same `HOME`. A lock beside the config file would not depend on `HOME`, but it would put an untracked file in a dotfiles checkout |
-| Moving entries | `Vault::rename_profile(from, to)` (each entry written, read back, then the old one deleted; resumable, since an entry already moved with the same value only has its source removed, and a different value under the new name stops it before anything is written) and `Vault::remove_profile(name)` for `ProfileHost::rename_data` / `remove_data`; both report the vault's files that do not decrypt, which they cannot attribute. A browser profile is `Launch::profile_name(name)`, moved by `rename_named_profile(bin, from, to)` and removed by `forget_named_profile(bin, name)` (§2.2) |
+| Removing | `lock.forget_then(delete, drop_entry)` in `ProfileHost::remove_data`, where `delete` removes `vault.remove_profile(gone.storage())` **and**, when `gone.legacy_credential()` is set, the adopted sign-in it names (a keychain item or a vault entry), which is under no storage name: §1.7's delete at once and again when the lock frees, then the config entry, with the lock still held. Stopped before that, the profile is still listed and the same command finishes it. `Vault::remove_profile` reports the vault's files that do not decrypt, which it cannot attribute. A browser profile is `Launch::profile_name(storage)`, removed by `forget_named_profile(bin, storage)` (§2.2). A CLI with one calls `pk_cli_auth::profile::remove_with_browser(&lock, gone, forget_browser, delete, drop_entry)` instead of `forget_then`: it forgets the browser profile first, since that is the step that refuses (a Chrome still open), and again under the lock just before `drop_entry`, for a sign-in that opened Chrome in between |
+| Signing out | `auth logout` clears the named profile's session and browser profile, and with `--forget` its stored credential. It never removes the config file (`ConfigStore::clear`): that holds the other profiles and where each one's sign-in is kept, so without it none of them can be found again. The profile stays listed; `profiles remove` takes it off |
+| Storing a sign-in | `pk_cli_auth::profile::store_signin(&lock, load, &started, store)`: under the refresh lock it reads the profiles again and stores only if the profile the command started for (`Profiles::stored`, read before the sign-in) is still there. One removed meanwhile, even if a profile of that name was added again, is exit 1 with nothing stored. A rename meanwhile changes nothing. |
+| A `--browser` sign-in | `pk_cli_auth::profile::browser_signin(&lock, load, &started, capture, store, forget_browser)`, never `before_signin`, a capture and `store_signin` put together by the CLI: it waits for the lock, checks that the profile is still there before `capture` opens Chrome, stores as `store_signin` does, and, when the sign-in fails or is refused and the profile is gone, forgets its browser profile, which nothing else would find. If that fails too, the error says both. A sign-in that fails with its profile still there keeps the browser profile. The browser steps are closures, so `pk-cli-auth` does not depend on `pk-cli-browser` |
+| Storing a renewal | `pk_cli_auth::profile::store_renewal(load, &profile, store)` inside the `grant` of `RefreshLock::renew`, which holds the lock already: the same check without taking the lock again. Never `store_signin` there: the lock is not reentrant, so it would wait on its own holder and lose the renewed session |
+
+**The storage name.** A profile has a name, which its owner chooses and may
+change, and a storage name, which never changes and which no other profile
+has. `rename` is therefore one config write: the entry moves to the new
+name, the storage name goes with it, and the sign-in, the browser profile
+and any index stay where they are. Moving them took several steps in places
+no one lock covers, and every point it could stop at was a state some later
+command read wrongly, up to one person's sign-in under another's name.
+
+- `add` and `adopt` draw a new storage name, `<name>.<16 hex digits>` from
+  the OS random source. A new profile so starts signed out whatever an
+  earlier one of that name, another `--config` sharing the vault, or an
+  interrupted removal left. It also means that **a config made anew does not
+  find the sign-ins of the one it replaces**: each profile signs in again.
+- A profile from before v0.53.0 records none, and its storage name is the
+  name it has; nothing is rewritten for it. A rename records it
+  (`storage_name` in the profile's entry, beside `legacy_credential` and
+  like it never among `settings`), and renaming back drops it.
+- `Profiles::stored(&name)` gives a `StoredProfile`: the name for messages,
+  `storage()` for every key. `StorageName` has no conversion from a
+  `ProfileName`, and the vault and browser calls that take a profile take
+  only a `StorageName`, so a key built from a name does not compile there.
+  A key a CLI formats itself is its own to change.
+- A `storage_name` that is not one, or that two profiles have, can only come
+  from an edit by hand; those profiles are refused (exit 1), the others work.
+
+**Older releases refuse such a config.** A release before v0.53.0 takes the
+name for the storage name. After a rename it could open another account's
+sign-in, and storing a setting it drops the recorded name. So while any
+profile records a storage name, the file's `profiles` also has a first key
+that is no profile name, `NEWER_KEY`, and an older release stops there, with
+the file as it was:
+
+```
+error: parsing <path>: `this file was written by a newer version of this program; update this copy of the program to use it` is not a profile name: use 1 to 32 lowercase letters, digits, `-` or `_`, starting with a letter or a digit at line 4 column 105
+```
+
+`ConfigStore` writes the key with the first storage name recorded and drops
+it with the last. Nothing else shows it: not `Profiles`' names, count or
+comparison, and not a config serialised to be shown. A config that was only
+upgraded and used, with no `add`, `adopt` or `rename`, has no such key and
+the older release still reads it. `pk-cli-drive`'s `drive.json` never has it:
+that store keys its entries by the profile's name and has no rename, and adds
+with `Profiles::add_keyed_by_name`. A CLI that writes its config file by any
+other means than `ConfigStore` leaves the key out and loses this protection.
+
+**Going back to an older release.** Either finish on the new one, or put
+back the copy of the config file made before the first `add`, `adopt` or
+`rename` on v0.53.0 or later. With that copy, **a profile added since is not
+there and needs a new sign-in**, and one removed since is listed with no
+sign-in. Without a copy, removing every profile added or adopted since, and
+renaming the others back, makes the file readable again. **Removing an adopted
+profile deletes the sign-in from before profiles**, which adoption had left
+where it was, so it then has to be signed in again on the older release; where
+there is a copy of the config from before the adoption, put that back instead
+to keep it. A release from before profiles does not look
+at `profiles` and reads the file as it is, so going back to the adopted
+sign-in works as before; but if it writes the config it drops `profiles`,
+and each profile then has to be added or adopted again.
 
 **Migrating a CLI that had one implicit account.** Adoption is an
 upgrade, not a rename of anything in the keychain:
@@ -1342,8 +1411,8 @@ upgrade, not a rename of anything in the keychain:
    accepted `--profile`; otherwise callers move first, in the same sweep.
 
 Renaming a keychain item's service or account forces a new Always Allow,
-so it is avoided: `profiles rename` moves vault entries (file writes, no
-keychain prompt) and leaves an adopted item where it is.
+so it is avoided: `profiles rename` touches no keychain item, an adopted one
+included.
 
 **Profiles.** One per login, named by the owner (`adult1`), kept in the
 CLI's local config and nowhere else.
@@ -1355,10 +1424,10 @@ CLI's local config and nowhere else.
 | `require(given, &profiles, bin)` | the profile a command runs as: the CLI's `--profile` flag and nothing else. There is no default, no environment fallback, and a lone profile is never picked: a missing, empty, malformed or unknown name is exit 2, listing the configured names, or, with none, naming `<bin> profiles add <NAME>` and, for a sign-in from before profiles, `<bin> profiles adopt <NAME>` as the remedy. Only commands that use a login call it; one that needs none never asks. `resolve(given, env_var, …)` is deprecated: it no longer reads `env_var`, and fails naming it when it is set without the flag |
 | `ProfileList` | `profiles list --json`: `{"schema": "profile-list/v1", "profiles": [{"name": "adult1"}, …]}`, sorted by name; fields are added within `/v1` only as optional ones. `pk-cli-drive`'s list adds `account`, `signed_in`, `scopes` and `client` |
 
-What a CLI keeps for a login it keys by the name: vault entries
-`<profile>/…` (below), and a browser profile through
-`Launch::profile_name(profile)` (§2.2), removed with
-`forget_named_profile(bin, profile)` when the profile is.
+What a CLI keeps for a login it keys by the profile's storage name: vault
+entries `<storage name>/…` (below), and a browser profile through
+`Launch::profile_name(storage)` (§2.2), removed with
+`forget_named_profile(bin, storage)` when the profile is.
 
 **The vault.** macOS asks once per keychain item for each newly built or
 upgraded binary (the partition list holds the binary's `cdhash:` when it has

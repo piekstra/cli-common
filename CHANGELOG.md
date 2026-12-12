@@ -1,5 +1,87 @@
 # Changelog
 
+## v0.53.0 — 2026-12-12
+
+- **A profile's data is keyed by a storage name that never changes, so `profiles rename` is one
+  config write and moves nothing** (DESIGN.md §2.5). `add` and `adopt` draw a new storage name
+  (`<name>.<16 hex digits>`, OS random source): a new profile starts signed out and never finds
+  what an earlier profile of that name, another `--config` or an interrupted removal left. A
+  profile from before this release records none and stays stored under its name; nothing is
+  rewritten on upgrade.
+- **A config made anew no longer finds the sign-ins of the one it replaces.** Each profile signs
+  in again.
+- **An older release refuses a config once a profile was added, adopted or renamed on this one**
+  (exit 1, the file unchanged), because it would take the name for the storage name and could open
+  another account. Its error says the file was written by a newer version and to update that copy. A
+  config that was only upgraded stays readable. To go back, put back the copy made before the first
+  such change, or finish on the new release; a profile added since needs a new sign-in on the older
+  one. Removing an adopted profile deletes the sign-in from before profiles, so do not remove it to
+  go back when there is a copy. A release from before profiles still reads the file. DESIGN.md §2.5
+  has both.
+- **Breaking: `ProfileHost`.** `rename_data` is gone: delete it, with the tests that call it.
+  `remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>)` replaces
+  `remove_data(&self, name, legacy)`: delete what is kept under `gone.storage()` and
+  `gone.legacy_credential()`, then run `drop_entry`, which removes the config entry. With a refresh
+  lock that is one `lock.forget_then(|| …, drop_entry)`; do not also call `lock.forget` inside it.
+  `gone.name()` is for messages. New and required: `type Help`, the `FlagHelp` the
+  CLI's flag is declared with (`DefaultHelp` for a `ProfileArg`); `profiles add` names its `SIGN_IN`.
+- **Breaking: what takes a profile takes its `StorageName`**, not a string: `Vault::remove_profile`,
+  `Launch::profile_name`, `forget_named_profile`, `named_profile_exists` and their `_in` forms.
+  Pass `config.profiles.stored(&name)?.storage()`. `Vault::rename_profile` and
+  `rename_named_profile` are gone.
+- **Breaking: `Vault::remove_profile` returns `ProfileRemoval { removed, unreadable }`**, which was
+  `ProfileMove { moved, unreadable }`.
+- **Breaking: `Slot::of` returns a `Result`**; add `?`. A damaged or duplicated storage name is an
+  error, not "signed out", and a profile that is gone has no slot to write to.
+- **A key a CLI formats itself still compiles, and is wrong after a rename.** Search for every
+  `format!` and `as_str()` of a profile's name and use `stored.storage()`:
+
+  | Kind of key | Examples | Change |
+  |---|---|---|
+  | The credential, through `Slot::of` | kin, lofty, meta, tiktok, pixoo | `Slot::of(…)?`: it looks up the storage name |
+  | Another vault entry | youtube's `<name>/upload/…`, meta's `Store::for_profile(prefix)`, buffer's `<name>/<key>` | `stored.storage().entry("…")`, or the storage name as the prefix |
+  | An entry deleted by name before `remove_profile` | kin's `<name>/<entry>` | `gone.storage().entry(…)` in `remove_data` |
+  | A file or directory named for the profile | pixoo's `profiles-in-use/<name>.lock` | name it for the storage name |
+  | A row that says whose it is | pixoo's publish queue, buffer's history, a session index | record the storage name; read a row without one as the profile stored under that name; stop renaming rows |
+  | A browser profile | the CLIs with `auth login --browser` | does not compile until it is a `StorageName` |
+
+  Tests that add a profile and then look for `adult1/<entry>` fail now; take the key from `stored`.
+- **These compile too, and need the same change.** A CLI with no refresh lock yet (kin) makes
+  one with `RefreshLock::for_binary(BIN)`, since `store_signin` and `remove_data` need it. A check
+  after the sign-in that its profile is still there by name (`profiles.contains`) becomes
+  `store_signin`. A `profiles remove` that deletes and edits the config itself, outside
+  `ProfileHost`, does both in `forget_then` or `remove_with_browser`.
+- **`pk_cli_auth::profile::store_signin`** stores a sign-in under the refresh lock only if its
+  profile is still there, so one removed meanwhile stores nothing even if the name was added again.
+  **`store_renewal`** is the same check for a renewal's write-back, inside `RefreshLock::renew`,
+  which holds the lock already; `store_signin` there would wait on its own holder and lose the
+  renewed session. `Profiles::holder` is the check alone. `RefreshLock::forget_then` is `forget` for
+  a removal: it deletes at once, again when the lock frees, and then drops the config entry.
+- `profiles remove` finishes when the profile was renamed or a setting stored meanwhile, where it
+  refused before; a profile removed and added again meanwhile is left alone.
+- `auth logout` must not remove the config file (`ConfigStore::clear`): it holds where every other
+  profile's sign-in is kept. `example-cli` did, and no longer does. The `--forget` help says so.
+- **`pk_cli_auth::profile::browser_signin` and `remove_with_browser`**, for a CLI with
+  `auth login --browser`: a `profiles remove` that runs during the sign-in leaves no browser
+  profile behind. The sign-in checks its profile after the wait for the lock and before Chrome
+  opens, and forgets the browser profile when it fails and the profile is gone; the removal forgets
+  it first, and again under the lock just before the config entry goes. Both take closures, so
+  `pk-cli-auth` does not depend on `pk-cli-browser`. Use them in place of `before_signin`, the
+  capture and `store_signin`, and of `forget_then` in `remove_data`.
+- New `CliError::with_note` adds a second failure to an error's message and keeps its kind, reason
+  and remedy.
+- `example-cli auth status` shows the username, never the key it is stored under.
+- New for a CLI that had profiles from its first release: `ProfilesWithoutAdopt`,
+  `run_without_adopt` and `require_without_adopt`. No message names `profiles adopt`.
+- New `ProfileFlag<H>` and `FlagHelp`: a CLI corrects `--profile`'s help and, in one place, the
+  sign-in command that help and `profiles add` name. `ProfileArg` is `ProfileFlag` with the default
+  help, which now names `auth login --profile <NAME>`; its struct literal becomes
+  `ProfileArg::new(…)`.
+- `pk-cli-drive` behaves as before: its entries stay `drive/<name>/…`, it has no rename, and
+  `drive.json` stays readable by older releases. It adds with the new `Profiles::add_keyed_by_name`.
+- Unchanged and still compiling: `Profiles::{add, remove, rename, adopt_legacy, settings,
+  set_settings, list}`, `require`, `ProfileArg::require`, `ProfilesCommand`, `run`, `update_in`.
+
 ## v0.52.0 — 2026-12-12
 
 pk-cli-drive:

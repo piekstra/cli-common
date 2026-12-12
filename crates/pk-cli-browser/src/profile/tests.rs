@@ -1,5 +1,9 @@
 use super::*;
 
+fn storage(name: &str) -> StorageName {
+    StorageName::parse(name).unwrap()
+}
+
 /// The Chrome a test's launch would run: none, so no running process is
 /// taken for it by its path.
 #[cfg(unix)]
@@ -78,22 +82,6 @@ fn the_data_directory_follows_the_platform() {
 }
 
 #[test]
-fn a_name_a_launch_would_refuse_is_refused_before_anything_is_looked_up() {
-    for err in [
-        forget_named_profile("t", "a b").unwrap_err(),
-        forget_named_profile_in(Path::new("/nonexistent"), "t", "a b").unwrap_err(),
-        named_profile_exists("t", "a b").unwrap_err(),
-        named_profile_exists_in(Path::new("/nonexistent"), "t", "a b").unwrap_err(),
-    ] {
-        assert!(matches!(err, BrowserError::Invalid(_)), "{err:?}");
-        assert!(
-            err.to_string().contains("browser profile name `a b`"),
-            "{err}"
-        );
-    }
-}
-
-#[test]
 fn a_platform_without_a_kept_profile_signs_in_with_a_scratch_one() {
     assert_eq!(profile_choice(false, true), ProfileChoice::Kept);
     assert_eq!(profile_choice(true, true), ProfileChoice::Scratch);
@@ -122,7 +110,7 @@ fn asking_about_the_real_profile_goes_through_the_guarded_directory() {
 #[test]
 #[should_panic(expected = "a test reached the real data directory")]
 fn asking_about_a_real_named_profile_goes_through_the_guarded_directory() {
-    let _ = named_profile_exists("t", "member-a");
+    let _ = named_profile_exists("t", &storage("member-a"));
 }
 
 #[test]
@@ -133,18 +121,18 @@ fn the_kept_profile_is_named_for_the_bin() {
         Path::new("/data/piekstra.sfi/browser-profile")
     );
     assert_eq!(
-        kept_profile_path(root, "rhd", Some("member-a")),
+        kept_profile_path(root, "rhd", Some(&storage("member-a"))),
         Path::new("/data/piekstra.rhd/browser-profile-member-a")
     );
     // Uppercase is spelled out, so names that differ only in case never
     // meet on a filesystem that folds case.
     assert_eq!(
-        kept_profile_path(root, "rhd", Some("Alice")),
+        kept_profile_path(root, "rhd", Some(&storage("Alice"))),
         Path::new("/data/piekstra.rhd/browser-profile-+alice")
     );
     assert_ne!(
-        kept_profile_path(root, "rhd", Some("Alice")),
-        kept_profile_path(root, "rhd", Some("alice"))
+        kept_profile_path(root, "rhd", Some(&storage("Alice"))),
+        kept_profile_path(root, "rhd", Some(&storage("alice")))
     );
     // A bin that is not a plain name cannot climb out of the data dir.
     let odd = kept_profile_path(root, "my cli/../x", None);
@@ -168,17 +156,7 @@ fn a_name_maps_to_a_directory_no_other_name_or_case_folding_reaches() {
         }
     }
     // `+` is never in a name, so an escaped letter cannot be forged.
-    assert!(!profile_name_ok(spellings[7]));
-}
-
-#[test]
-fn profile_names_are_checked_not_rewritten() {
-    for good in ["a", "member-a", "member_b", "A1", &"x".repeat(64)] {
-        assert!(profile_name_ok(good), "{good:?}");
-    }
-    for bad in ["", "a b", "a.b", "../x", "a/b", "é", &"x".repeat(65)] {
-        assert!(!profile_name_ok(bad), "{bad:?}");
-    }
+    assert!(StorageName::parse(spellings[7]).is_err());
 }
 
 #[test]
@@ -366,7 +344,8 @@ fn one_sign_in_holds_the_kept_profile_at_a_time() {
     );
     assert!(msg.ends_with("finish or cancel that one first, or pass --fresh-profile"));
     // A named profile is a profile of its own.
-    let named = ProfileDir::open_kept(&root, "t", Some("other"), Path::new(NO_CHROME)).unwrap();
+    let named =
+        ProfileDir::open_kept(&root, "t", Some(&storage("other")), Path::new(NO_CHROME)).unwrap();
     drop(first);
     let second = ProfileDir::open_kept(&root, "t", None, Path::new(NO_CHROME)).unwrap();
     drop((second, named));
@@ -473,10 +452,10 @@ fn a_recorded_browser_keeps_the_profile_and_a_stale_locks_leftovers_are_cleared(
     // The same live pid in a profile whose record does not name it (a pid
     // reused after a reboot): the lock is stale, cleared, and the launch
     // goes on.
-    let other = kept_profile_path(&root, "t", Some("other"));
-    drop(ProfileDir::open_kept(&root, "t", Some("other"), Path::new(NO_CHROME)).unwrap());
+    let other = kept_profile_path(&root, "t", Some(&storage("other")));
+    drop(ProfileDir::open_kept(&root, "t", Some(&storage("other")), Path::new(NO_CHROME)).unwrap());
     plant_chrome_leftovers(&other, &format!("some-host.local-{pid}"), &outside);
-    drop(ProfileDir::open_kept(&root, "t", Some("other"), Path::new(NO_CHROME)).unwrap());
+    drop(ProfileDir::open_kept(&root, "t", Some(&storage("other")), Path::new(NO_CHROME)).unwrap());
     assert_leftovers(&other, false);
     assert_eq!(
         std::fs::read_to_string(&outside).unwrap(),
@@ -581,21 +560,23 @@ fn names_that_differ_only_in_case_keep_their_own_profiles() {
     let root = temp_root("case");
     // Both open at once: on a filesystem that folds case (APFS) one shared
     // directory would refuse the second as busy.
-    let upper = ProfileDir::open_kept(&root, "t", Some("Alice"), Path::new(NO_CHROME)).unwrap();
-    let lower = ProfileDir::open_kept(&root, "t", Some("alice"), Path::new(NO_CHROME)).unwrap();
+    let upper =
+        ProfileDir::open_kept(&root, "t", Some(&storage("Alice")), Path::new(NO_CHROME)).unwrap();
+    let lower =
+        ProfileDir::open_kept(&root, "t", Some(&storage("alice")), Path::new(NO_CHROME)).unwrap();
     assert_ne!(upper.path(), lower.path());
     std::fs::write(upper.path().join("whose"), "Alice").unwrap();
     std::fs::write(lower.path().join("whose"), "alice").unwrap();
     drop((upper, lower));
     // Forgetting one leaves the other.
-    assert!(forget_named_profile_in(&root, "t", "Alice").unwrap());
-    let lower = kept_profile_path(&root, "t", Some("alice"));
+    assert!(forget_named_profile_in(&root, "t", &storage("Alice")).unwrap());
+    let lower = kept_profile_path(&root, "t", Some(&storage("alice")));
     assert_eq!(
         std::fs::read_to_string(lower.join("whose")).unwrap(),
         "alice"
     );
-    assert!(!forget_named_profile_in(&root, "t", "Alice").unwrap());
-    assert!(forget_named_profile_in(&root, "t", "alice").unwrap());
+    assert!(!forget_named_profile_in(&root, "t", &storage("Alice")).unwrap());
+    assert!(forget_named_profile_in(&root, "t", &storage("alice")).unwrap());
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -609,7 +590,7 @@ fn forgetting_removes_only_the_profile_and_says_whether_there_was_one() {
 
     let path = kept_profile_path(&root, "t", None);
     drop(ProfileDir::open_kept(&root, "t", None, Path::new(NO_CHROME)).unwrap());
-    drop(ProfileDir::open_kept(&root, "t", Some("other"), Path::new(NO_CHROME)).unwrap());
+    drop(ProfileDir::open_kept(&root, "t", Some(&storage("other")), Path::new(NO_CHROME)).unwrap());
     std::fs::create_dir(path.join("Default")).unwrap();
     std::fs::write(path.join("Default").join("Cookies"), "x").unwrap();
     let outside = root.join("outside");
@@ -635,11 +616,11 @@ fn forgetting_removes_only_the_profile_and_says_whether_there_was_one() {
     assert!(outside.exists(), "a link's target is never removed");
     assert!(sibling.exists(), "nothing beside the profile is touched");
     assert!(
-        kept_profile_path(&root, "t", Some("other")).is_dir(),
+        kept_profile_path(&root, "t", Some(&storage("other"))).is_dir(),
         "a named profile is forgotten on its own"
     );
     assert!(!forget_in(&root, "t", None).unwrap(), "already gone");
-    assert!(forget_in(&root, "t", Some("other")).unwrap());
+    assert!(forget_in(&root, "t", Some(&storage("other"))).unwrap());
 
     // An exposed profile is still removed: it is the one most worth it.
     std::fs::create_dir(&path).unwrap();
@@ -671,7 +652,7 @@ fn forgetting_removes_only_the_profile_and_says_whether_there_was_one() {
 fn whether_a_profile_exists_is_read_without_creating_anything() {
     let root = temp_root("exists");
     assert!(!profile_exists_in(&root, "t").unwrap());
-    assert!(!named_profile_exists_in(&root, "t", "member-a").unwrap());
+    assert!(!named_profile_exists_in(&root, "t", &storage("member-a")).unwrap());
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     // The data dir itself may be missing too.
     let missing = root.join("missing");
@@ -681,14 +662,14 @@ fn whether_a_profile_exists_is_read_without_creating_anything() {
     // Each profile answers for itself, under the launch's naming of it.
     drop(ProfileDir::open_kept(&root, "t", None, Path::new(NO_CHROME)).unwrap());
     assert!(profile_exists_in(&root, "t").unwrap());
-    assert!(!named_profile_exists_in(&root, "t", "member-a").unwrap());
-    drop(ProfileDir::open_kept(&root, "t", Some("Member-A"), Path::new(NO_CHROME)).unwrap());
-    assert!(named_profile_exists_in(&root, "t", "Member-A").unwrap());
-    assert!(!named_profile_exists_in(&root, "t", "member-a").unwrap());
+    assert!(!named_profile_exists_in(&root, "t", &storage("member-a")).unwrap());
+    drop(
+        ProfileDir::open_kept(&root, "t", Some(&storage("Member-A")), Path::new(NO_CHROME))
+            .unwrap(),
+    );
+    assert!(named_profile_exists_in(&root, "t", &storage("Member-A")).unwrap());
+    assert!(!named_profile_exists_in(&root, "t", &storage("member-a")).unwrap());
     assert!(!profile_exists_in(&root, "other").unwrap());
-
-    let bad = named_profile_exists_in(&root, "t", "../x").unwrap_err();
-    assert!(matches!(bad, BrowserError::Invalid(_)), "{bad:?}");
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -706,10 +687,10 @@ fn asking_whether_a_profile_exists_takes_no_lock() {
     drop(held);
 
     // A directory no sign-in has opened: found, and left as it was.
-    let path = kept_profile_path(&root, "t", Some("bare"));
+    let path = kept_profile_path(&root, "t", Some(&storage("bare")));
     std::fs::create_dir(&path).unwrap();
     set_mode(&path, 0o755);
-    assert!(named_profile_exists_in(&root, "t", "bare").unwrap());
+    assert!(named_profile_exists_in(&root, "t", &storage("bare")).unwrap());
     assert!(!path.join(RUN_LOCK).exists());
     assert_eq!(mode_of(&path), 0o755, "an exposed profile is still one");
     std::fs::remove_dir_all(&root).unwrap();
@@ -989,41 +970,4 @@ fn the_profile_is_private_exclusive_and_removed_on_drop() {
     assert!(!path.exists());
     drop(other);
     std::fs::remove_dir(&parent).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn a_named_profile_is_renamed_with_its_contents_and_never_over_another() {
-    let root = temp_root("rename");
-    assert!(
-        !rename_in(&root, "t", "from", "to").unwrap(),
-        "none to move"
-    );
-    drop(ProfileDir::open_kept(&root, "t", Some("from"), Path::new(NO_CHROME)).unwrap());
-    let from = kept_profile_path(&root, "t", Some("from"));
-    std::fs::create_dir(from.join("Default")).unwrap();
-    std::fs::write(from.join("Default").join("Cookies"), "x").unwrap();
-
-    let held = ProfileDir::open_kept(&root, "t", Some("from"), Path::new(NO_CHROME)).unwrap();
-    let err = rename_in(&root, "t", "from", "to").unwrap_err();
-    assert!(matches!(err, BrowserError::ProfileInUse(_)), "{err:?}");
-    drop(held);
-
-    assert!(rename_in(&root, "t", "from", "to").unwrap());
-    let to = kept_profile_path(&root, "t", Some("to"));
-    assert!(to.join("Default").join("Cookies").exists());
-    assert!(!from.exists());
-
-    drop(ProfileDir::open_kept(&root, "t", Some("other"), Path::new(NO_CHROME)).unwrap());
-    let err = rename_in(&root, "t", "other", "to").unwrap_err();
-    assert!(matches!(err, BrowserError::Profile(_)), "{err:?}");
-    assert!(
-        to.join("Default").join("Cookies").exists(),
-        "never replaced"
-    );
-    assert!(matches!(
-        rename_in(&root, "t", "to", "bad name").unwrap_err(),
-        BrowserError::Invalid(_)
-    ));
-    std::fs::remove_dir_all(&root).unwrap();
 }

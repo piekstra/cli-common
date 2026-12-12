@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use pk_cli_core::StorageName;
 use serde_json::Value;
 
 use crate::capture::DEFAULT_TIMEOUT;
@@ -14,8 +15,8 @@ use crate::handoff::{self, SignInWait};
 use crate::host::parse_url;
 use crate::interrupt;
 use crate::profile::{
-    default_root, invalid_name, profile_choice, profile_name_ok, without_fresh_profile_advice,
-    ProfileChoice, ProfileDir, KEPT_SUPPORTED, PASS_FRESH, UNSUPPORTED_NOTE,
+    default_root, profile_choice, without_fresh_profile_advice, ProfileChoice, ProfileDir,
+    KEPT_SUPPORTED, PASS_FRESH, UNSUPPORTED_NOTE,
 };
 
 /// How long Chrome gets to write `DevToolsActivePort` after launch.
@@ -173,7 +174,7 @@ pub struct Launch {
     ctrl_c: bool,
     pub(crate) login_hint: Option<String>,
     fresh_profile: bool,
-    profile_name: Option<String>,
+    profile_name: Option<StorageName>,
     clear_site_storage: bool,
     pub(crate) sign_in_without_port: Option<SignInWait>,
     // The data dir the kept profile lives under; `None` is the real one.
@@ -256,12 +257,12 @@ impl Launch {
     /// `browser-profile-alice`), so names that differ only in case keep
     /// their own profiles where the filesystem folds case (APFS). It is
     /// removed by [`forget_named_profile`](crate::forget_named_profile).
-    /// `name` is 1 to 64 ASCII letters, digits, `-` or `_`; the account name
-    /// is checked, never rewritten into another name, and anything else
-    /// fails [`spawn`](Launch::spawn) as [`BrowserError::Invalid`]. No
+    /// `name` is the account's storage name, `Profiles::stored` of
+    /// `pk_cli_config`, not the profile's own name: a renamed profile keeps
+    /// its browser profile, and a new one never opens an earlier one's. No
     /// effect with [`fresh_profile(true)`](Launch::fresh_profile).
-    pub fn profile_name(mut self, name: impl Into<String>) -> Self {
-        self.profile_name = Some(name.into());
+    pub fn profile_name(mut self, name: &StorageName) -> Self {
+        self.profile_name = Some(name.clone());
         self
     }
 
@@ -409,9 +410,6 @@ impl Launch {
                 "start URL `{bad}` is neither an https URL nor an http page on the loopback"
             )));
         }
-        if let Some(name) = self.profile_name.as_deref().filter(|n| !profile_name_ok(n)) {
-            return Err(invalid_name(name));
-        }
         if let Some(wait) = &self.sign_in_without_port {
             wait.validate()?;
             if profile_choice(self.fresh_profile, KEPT_SUPPORTED) != ProfileChoice::Kept {
@@ -466,7 +464,7 @@ impl Launch {
                     None => e,
                 };
                 let mut kept =
-                    ProfileDir::open_kept(&root, &self.bin, self.profile_name.as_deref(), &chrome)
+                    ProfileDir::open_kept(&root, &self.bin, self.profile_name.as_ref(), &chrome)
                         .map_err(advise)?;
                 if self.clear_site_storage {
                     kept.clear_site_storage().map_err(advise)?;
@@ -669,6 +667,11 @@ mod tests {
     #[cfg(unix)]
     use std::sync::{Arc, Mutex};
 
+    #[cfg(unix)]
+    fn storage(name: &str) -> StorageName {
+        StorageName::parse(name).unwrap()
+    }
+
     #[test]
     fn the_override_variable_follows_the_family_prefix() {
         assert_eq!(chrome_env_var("sfi"), "SFI_CHROME");
@@ -814,18 +817,6 @@ mod tests {
             .spawn()
             .unwrap_err();
         assert!(err.to_string().contains("neither an https URL"), "{err}");
-        // A profile name that would need rewriting is refused, not mapped.
-        for bad in ["", "a b", "../x", "a.b", &"x".repeat(65)] {
-            let err = Launch::new("t")
-                .url("https://app.example.com/")
-                .chrome("/nonexistent/chrome")
-                .ctrl_c(false)
-                .profile_name(bad)
-                .spawn()
-                .unwrap_err();
-            assert!(matches!(err, BrowserError::Invalid(_)), "{bad:?}: {err:?}");
-            assert!(err.to_string().contains("browser profile name"), "{err}");
-        }
     }
 
     /// A stand-in for Chrome (tests/fixtures/fake-chrome.sh) that writes
@@ -966,18 +957,18 @@ mod tests {
     fn named_profiles_are_kept_apart() {
         let root = temp_root("named");
         let a = fake_launch("pk-cli-browser-named", &root)
-            .profile_name("member-a")
+            .profile_name(&storage("member-a"))
             .spawn()
             .unwrap();
         // Another account's sign-in runs alongside, in its own profile.
         let b = fake_launch("pk-cli-browser-named", &root)
-            .profile_name("member_b")
+            .profile_name(&storage("member_b"))
             .spawn()
             .unwrap();
         // Names that differ only in case are two accounts, even where the
         // filesystem folds case (APFS): both sign-ins run side by side.
         let upper = fake_launch("pk-cli-browser-named", &root)
-            .profile_name("Member-A")
+            .profile_name(&storage("Member-A"))
             .spawn()
             .unwrap();
         let dir = root.join("piekstra.pk-cli-browser-named");
@@ -1684,14 +1675,14 @@ mod tests {
         let root = temp_root("storage-named");
         let bin = "pk-cli-browser-storage-named";
         let kept = kept_profile_with_storage(&root, bin);
-        let named = crate::profile::kept_profile_path(&root, bin, Some("member-a"));
+        let named = crate::profile::kept_profile_path(&root, bin, Some(&storage("member-a")));
         std::fs::create_dir_all(&named).unwrap();
         std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o700)).unwrap();
         plant_cookies(&named);
         plant_site_storage(&named);
 
         let browser = fake_launch(bin, &root)
-            .profile_name("member-a")
+            .profile_name(&storage("member-a"))
             .clear_site_storage(true)
             .spawn()
             .unwrap();

@@ -128,6 +128,24 @@ impl CliError {
         Self::Detailed(Box::new(detail))
     }
 
+    /// Say one more thing that went wrong, after the message (`<message>;
+    /// <note>`), keeping the kind, the reason and the remedy: a cleanup after a
+    /// failure that failed too, without hiding what it cleaned up after.
+    pub fn with_note(self, note: impl fmt::Display) -> Self {
+        let mut detail = self.detail();
+        match &mut detail.base {
+            Self::Usage(m)
+            | Self::Auth(m)
+            | Self::NotFound(m)
+            | Self::Upstream(m)
+            | Self::ConfirmationRequired(m)
+            | Self::Keychain(m)
+            | Self::Other(m) => *m = format!("{m}; {note}"),
+            Self::Detailed(_) => unreachable!("a base is never detailed"),
+        }
+        Self::Detailed(Box::new(detail))
+    }
+
     fn detail(self) -> Detail {
         match self {
             Self::Detailed(detail) => *detail,
@@ -307,6 +325,22 @@ mod tests {
             CliError::Keychain("m".into()),
             CliError::Other("m".into()),
         ]
+    }
+
+    #[test]
+    fn a_note_follows_the_message_and_keeps_the_rest() {
+        for plain in every_kind() {
+            let noted = plain
+                .clone()
+                .because(Reason::Forbidden)
+                .with_remedy("r")
+                .with_note("n");
+            assert_eq!(noted.message(), "m; n");
+            assert_eq!(noted.code(), plain.code());
+            assert_eq!(noted.reason(), Some(Reason::Forbidden));
+            assert_eq!(noted.remedy(), Some("r"));
+            assert_eq!(plain.with_note("n").message(), "m; n");
+        }
     }
 
     /// Scripts branch on `$?` and `error.code`, and a person reads the text: typing a
