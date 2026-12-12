@@ -1368,9 +1368,11 @@ cannot ask). The documents:
 | `profile-leftovers/v1` | `leftovers`, sorted by storage name: each `storage_name`, `entries` (the count of vault entries), `browser_profile` (whether there is one), `files` (the count of files and indexes the CLI keeps under that name). `unreadable`: the count of the vault's files that do not decrypt, which name no profile. The text table has the columns of `leftovers` |
 | `profile-leftover-removed/v1` | `storage_name`, the one whose data was removed |
 
-Both commands warn that another `--config` may have a profile stored under that
-name, which they cannot see; that is why nothing is ever removed unasked. A storage name a profile of this config has is refused (exit 2), and
-so is the vault prefix of an adopted sign-in. While a profile's `storage_name`
+The text listing and the removal question warn that another `--config` may have
+a profile stored under that name, which the command cannot see. A `--json` or
+`--quiet` listing and a `--force` removal print no such warning, so a script
+must check that itself. A storage name a profile of this config has is refused
+(exit 2), and so is the vault prefix of an adopted sign-in. While a profile's `storage_name`
 or `legacy_credential` does not read, the whole command is refused (exit 1):
 what that profile keeps would look like a leftover. A keychain item cannot be
 listed, so one that an adopted profile left is not found.
