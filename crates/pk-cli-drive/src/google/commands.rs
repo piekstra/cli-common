@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
@@ -22,7 +22,7 @@ use pk_cli_config::profile::ProfileName;
 use pk_cli_core::{block_on, confirm, output, CliError, Reason};
 use serde_json::{json, Value};
 
-use super::account::{now, Account, FixedToken};
+use super::account::{now, of_account, token_account, Account, FixedToken};
 use super::api::{Api, Retry};
 use super::client::{id_hint, DesktopClient, StoredClient};
 use super::drive::{Drive, DriveSpec};
@@ -536,12 +536,9 @@ impl DriveCli {
             endpoints: self.endpoints.clone(),
             profiles: self.store.path().to_path_buf(),
             // A record that does not read is refused where it is needed.
-            account: self
-                .store
-                .get(profile)
-                .ok()
-                .flatten()
-                .and_then(|record| record.account),
+            account: (self.store.get(profile).ok().flatten())
+                .and_then(|record| record.account)
+                .map_or_else(OnceLock::new, OnceLock::from),
         }
     }
 
@@ -841,6 +838,7 @@ impl DriveCli {
             }
         }
         self.check_folders(&name, &probe, &about.email)?;
+        let tokens = of_account(tokens, &about.email);
         let new_record = DriveProfile {
             account: Some(about.email.clone()),
             scopes: granted.clone(),
@@ -1104,12 +1102,8 @@ impl DriveCli {
         // Named when the grant must be ended by hand, and gone by then with
         // `forget`. A record that cannot be read names none: removing the
         // profile is how it is cleared.
-        let google_account = self
-            .store
-            .get(name)
-            .ok()
-            .flatten()
-            .and_then(|record| record.account);
+        let google_account =
+            RefCell::new((self.store.get(name).ok().flatten()).and_then(|record| record.account));
         let lock = RefreshLock::at(self.lock_path.clone());
         let entry = token_entry(name);
         let grant = RefCell::new(match revoke {
@@ -1136,6 +1130,10 @@ impl DriveCli {
                 let Some(token) = &tokens.refresh_token else {
                     return true;
                 };
+                // The grant is this account's, whatever the record says.
+                if let Some(account) = token_account(tokens) {
+                    google_account.replace(Some(account.to_string()));
+                }
                 let (ended, confirmed) = match revoke_at(&self.endpoints.revoke, token) {
                     Ok(true) => (Grant::Revoked, true),
                     Ok(false) => (Grant::AlreadyEnded, true),
@@ -1165,7 +1163,13 @@ impl DriveCli {
         if let Some(note) = grant_note(name, &done, &grant) {
             eprintln!("{note}");
         }
-        logout_result(name, google_account.as_deref(), forget, done, grant)
+        logout_result(
+            name,
+            google_account.into_inner().as_deref(),
+            forget,
+            done,
+            grant,
+        )
     }
 
     /// The last of a profile whose entries are deleted: the vault's key, once

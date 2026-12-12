@@ -389,6 +389,51 @@ fn a_delete_that_fails_keeps_the_rest() {
     assert_eq!(e.reason(), Some(Reason::Forbidden));
 }
 
+/// The browser profile is refused after the sign-in is gone: the error still says
+/// that the provider did not confirm the end, or was not told of one that does not
+/// read, since the next run finds nothing to say it of.
+#[test]
+fn a_browser_error_after_the_delete_says_what_may_still_be_live() {
+    let open = || Err(CliError::Other("a browser is open on the profile".into()));
+    for (confirms, lost) in [(true, false), (false, false), (true, true)] {
+        let cli = Cli::new();
+        cli.confirms.set(confirms);
+        if lost {
+            cli.keys.forget();
+        }
+        let vault = cli.afresh();
+        let e = cli
+            .out(&vault, &|| cli.delete(&vault), |out| {
+                out.logout(Some(&open))
+            })
+            .unwrap_err();
+        assert!(e.message().contains("a browser is open"), "{e}");
+        let said = |what: &str| e.message().contains(what);
+        assert_eq!(said("did not confirm"), !confirms, "{e}");
+        assert_eq!(said("without telling the provider"), lost, "{e}");
+        assert!(!cli.stored());
+    }
+}
+
+/// A sign-in that does not read and is still stored was not deleted, and the error
+/// does not say that it was.
+#[test]
+fn a_delete_that_fails_says_no_unread_sign_in_is_gone() {
+    let cli = Cli::new();
+    cli.keys.forget();
+    let fails = || Err(CliError::Other("read-only".into()));
+    for remove in [false, true] {
+        let e = cli
+            .out(&cli.afresh(), &fails, |out| match remove {
+                true => out.remove(None, &|| panic!("the profile was dropped")),
+                false => out.logout(None),
+            })
+            .unwrap_err();
+        assert_eq!(e.message(), "read-only");
+        assert!(cli.stored());
+    }
+}
+
 /// A CLI with nothing to end reads nothing: what is stored goes whatever the
 /// keychain says, short of being out of reach.
 #[test]

@@ -23,7 +23,13 @@ sign-in at its provider, and to keep to one account, once in the library.
   given stops it with nothing changed. It deleted first and then could not revoke. A revocation that
   fails still deletes the sign-in, exit 1. `login` and `client import` check that the result can be
   stored before anyone signs in. A store or command that was started for one Google account sends
-  nothing once the profile is signed in to another (exit 3, `account_mismatch`).
+  nothing once the profile is signed in to another (exit 3, `account_mismatch`). The token's vault
+  entry now names its account, so a sign-in whose record in `drive.json` was not written is refused
+  too: until now its tokens were used under the other account's name. Earlier releases read the entry
+  and keep the name in it.
+- **A damaged keychain item is `credential_unreadable`**: one that is no text, or that Windows keeps in
+  parts of which one is missing. It had no reason. For the vault's key it is `vault_key_unusable`, as a
+  key that does not parse is. `Slot::held_json` answers `Held::Lost` for it, so a logout can clear it.
 
 **Breaking to compile**
 

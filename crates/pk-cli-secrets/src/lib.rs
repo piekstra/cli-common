@@ -321,9 +321,7 @@ impl ItemStore for OsItems<'_> {
         match self.0.entry(account)?.get_password() {
             Ok(p) => Ok(Some(Secret::new(p))),
             Err(keyring::Error::NoEntry) => believed(None),
-            Err(e) => Err(reached_or(
-                CliError::Keychain(format!("reading credential: {e}")).because(Reason::KeyNotRead),
-            )),
+            Err(e) => Err(reached_or(not_given(&e))),
         }
     }
     fn set(&self, account: &str, secret: &Secret) -> Result<(), CliError> {
@@ -341,6 +339,15 @@ impl ItemStore for OsItems<'_> {
             )))),
         }
     }
+}
+
+/// A read that failed: the keychain did not give the item, unless it gave one
+/// that is no text, which no later read gets past.
+fn not_given(e: &keyring::Error) -> CliError {
+    CliError::Keychain(format!("reading credential: {e}")).because(match e {
+        keyring::Error::BadEncoding(_) => Reason::CredentialUnreadable,
+        _ => Reason::KeyNotRead,
+    })
 }
 
 /// "No such item", believed only while the keychain is reachable: a process
@@ -589,6 +596,19 @@ pub(crate) mod tests {
         // is the realistic failure and must not read as valid.
         assert!(decode::<Session>("s", "a", "aas_et/raw-token").is_err());
         assert!(decode::<Session>("s", "a", "").is_err());
+    }
+
+    /// An item that is no text is damaged, and any other failure says nothing of
+    /// what is stored.
+    #[test]
+    fn a_read_that_fails_is_damage_only_for_an_item_that_is_no_text() {
+        let reason = |e: keyring::Error| not_given(&e).reason();
+        assert_eq!(
+            reason(keyring::Error::BadEncoding(vec![0xff])),
+            Some(Reason::CredentialUnreadable)
+        );
+        let refused = keyring::Error::NoStorageAccess("locked".into());
+        assert_eq!(reason(refused), Some(Reason::KeyNotRead));
     }
 
     #[test]

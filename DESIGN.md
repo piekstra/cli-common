@@ -795,11 +795,16 @@ Only an unknown tool name is a protocol error (JSON-RPC `-32602`).
 | 6 | `confirmation_required` | nothing was changed |
 | 1 | `other` | to have the user check `<bin> auth status` |
 
+Two reasons replace these, whatever the exit code, and neither asks for a
+sign-in: `key_not_read` asks the user to answer the keychain's dialog with
+Always Allow, then to call again, and `account_mismatch` says that the profile
+is signed in to another account now.
+
 A tool may replace the remedy with its own (`ToolError::with_fix`: "call
 coinbase_accounts to see the account names"). The `auth` and `other`
 remedies above are the local host's. A CLI whose sign-in is not plain
 `<bin> auth login` names its command with `Server::sign_in_command`, which the
-instructions and every auth error use. A host where that fixes nothing (a
+instructions and every auth error but those two use. A host where that fixes nothing (a
 Worker) sets its own with `Server::hosted`, which replaces it.
 
 A tool's text carries one remedy. An error's `with_remedy` (§1.5) is for a terminal and
@@ -1342,7 +1347,8 @@ to tell them apart:
 |---|---|---|
 | What | the vault's key is gone or is no key, or the entry does not decrypt or parse | the keychain's dialog was denied (exit 1), refused or not answered (exit 3), or the keychain is out of reach (exit 5) |
 | Reason | `vault_key_unusable` (`KEY_UNUSABLE`), `credential_unreadable` | `key_not_read`, `keychain_unreachable`; `CliError::key_not_given` |
-| A logout, a removal, a new sign-in | goes on: it can only be deleted or replaced | stops with nothing changed, so the same command can do it all later |
+| A logout, a removal | goes on: it can only be deleted | stops with nothing changed, so the same command can do it all later |
+| A new sign-in | replaces a damaged entry; with the key lost it stops before it starts (`Vault::before_signin`), until the entries are removed | stops before it starts (`Vault::before_signin`) |
 
 `Vault::held`, `held_json` and `Slot::held_json` answer `Held::{Nothing, Is, Lost}`
 and give "not given" as the error, so no CLI matches on a reason or a remedy. An

@@ -98,8 +98,9 @@ pub type ForgetBrowser<'a> = &'a dyn Fn() -> Result<bool, CliError>;
 impl<S> SignOut<'_, S> {
     /// `auth logout`. The browser profile goes last: also when the lock was not
     /// had, since the sign-in is deleted then too, and not when the delete
-    /// failed. The error is returned after everything that was deleted is ended; it
-    /// says when the provider did not confirm that, and one with [`DELETED_UNSETTLED`](crate::refresh_lock::DELETED_UNSETTLED)
+    /// failed. The error, the browser profile's too, is returned after everything
+    /// that was deleted is ended; it says when the provider did not confirm that or
+    /// was not told, since a second run finds nothing to say it of. One with [`DELETED_UNSETTLED`](crate::refresh_lock::DELETED_UNSETTLED)
     /// says that it was.
     pub fn logout(&self, forget_browser: Option<ForgetBrowser<'_>>) -> Result<SignedOut, CliError> {
         let first = (self.read)()?;
@@ -110,7 +111,7 @@ impl<S> SignOut<'_, S> {
                 done.browser_profile_removed = browser;
                 Ok(done)
             }
-            (None, Err(e)) => Err(e),
+            (None, Err(e)) => Err(unended(e, done.ended, !done.lost.is_empty())),
             (Some(e), Ok(_)) => Err(e),
             (Some(e), Err(browser)) => Err(e.with_note(format_args!(
                 "the browser profile is still on this machine and may hold its session: {browser}"
@@ -168,6 +169,8 @@ impl<S> SignOut<'_, S> {
         }
         let (taken, lost) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let removed = Cell::new(false);
+        // Whether one that does not read is really gone.
+        let deleted_unread = Cell::new(false);
         let gone = self.lock.forget_settling(
             || {
                 let now = (self.read)()?;
@@ -180,6 +183,7 @@ impl<S> SignOut<'_, S> {
                 }
                 let any = (self.delete)()?;
                 removed.set(removed.get() || any);
+                deleted_unread.set(!lost.borrow().is_empty());
                 Ok(())
             },
             drop_entry,
@@ -190,19 +194,7 @@ impl<S> SignOut<'_, S> {
             end(session);
         }
         // An error leaves no `SignedOut` to say it with.
-        let unread = !lost.borrow().is_empty();
-        let live = |e: CliError| {
-            match (confirmed, unread) {
-            (Some(false), _) => e.with_note(
-                "the provider did not confirm that the sign-in ended, so it may still be live there",
-            ),
-            (_, true) => e.with_note(
-                "a sign-in that does not read was deleted without telling the provider, so it may \
-                 still be live there",
-            ),
-            _ => e,
-        }
-        };
+        let live = |e: CliError| unended(e, confirmed, deleted_unread.get());
         let gone = gone.map_err(live)?;
         Ok((
             SignedOut {
@@ -213,6 +205,24 @@ impl<S> SignOut<'_, S> {
             },
             gone.unsettled.map(live),
         ))
+    }
+}
+
+/// `e`, returned in place of a [`SignedOut`], with what that would have said: a
+/// sign-in may still be live at the provider.
+fn unended(e: CliError, ended: Option<bool>, deleted_unread: bool) -> CliError {
+    let e = match ended {
+        Some(false) => e.with_note(
+            "the provider did not confirm that the sign-in ended, so it may still be live there",
+        ),
+        _ => e,
+    };
+    match deleted_unread {
+        true => e.with_note(
+            "a sign-in that does not read was deleted without telling the provider, so it may \
+             still be live there",
+        ),
+        false => e,
     }
 }
 

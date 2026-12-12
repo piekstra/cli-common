@@ -772,3 +772,25 @@ fn a_slot_is_nothing_held_or_lost() {
         .unwrap();
     assert!(matches!(held(&vault).unwrap(), Held::Lost(_)));
 }
+
+/// A keychain item that is damaged is lost, so a logout can clear it: one that is
+/// no text, one that Windows keeps in parts of which one is missing, and one that is
+/// not the JSON asked for. One the keychain did not give is an error.
+#[test]
+fn a_damaged_keychain_item_is_lost_and_one_not_given_is_an_error() {
+    use crate::vault::Held;
+    use pk_cli_secrets::Secret;
+    let held = |read| held_item::<u32>(read);
+    assert_eq!(held(Ok(None)).unwrap(), Held::Nothing);
+    assert_eq!(held(Ok(Some(Secret::new("7")))).unwrap(), Held::Is(7));
+    let failed = |reason| Err(CliError::Keychain("reading".into()).because(reason));
+    for lost in [
+        Ok(Some(Secret::new("seven"))),
+        failed(Reason::CredentialUnreadable),
+    ] {
+        assert!(matches!(held(lost).unwrap(), Held::Lost(_)));
+    }
+    for reason in [Reason::KeyNotRead, Reason::KeychainUnreachable] {
+        assert!(held(failed(reason)).unwrap_err().key_not_given());
+    }
+}

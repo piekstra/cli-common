@@ -824,7 +824,7 @@ impl Vault {
         }
         let id = self.current_id()?;
         Ok(
-            match self.keys.get_quiet(KEY_ACCOUNT).map_err(key::not_read)? {
+            match self.keys.get_quiet(KEY_ACCOUNT).map_err(key_failure)? {
                 QuietRead::Found(item) => {
                     *cached = Some(Cached {
                         key: parse_key(&item)?,
@@ -856,6 +856,13 @@ impl Vault {
             Some(item) => parse_key(item).map(drop),
             None if self.entry_files()?.is_empty() => Ok(()),
             None => Err(self.lost_key()),
+        })
+        .map(|check| {
+            // An item that is no text, which the read itself refused.
+            check.map_failure(|e| match e.reason() {
+                Some(Reason::CredentialUnreadable) => bad_key(),
+                _ => e,
+            })
         })
     }
 
@@ -1756,9 +1763,18 @@ fn unreadable(path: &Path) -> CliError {
 /// The vault's key as `keys` holds it, or `None` when it holds none.
 fn read_key_from(keys: &dyn KeyStore) -> KeyRead {
     keys.get(KEY_ACCOUNT)
-        .map_err(key::not_read)?
+        .map_err(key_failure)?
         .map(|item| parse_key(&item))
         .transpose()
+}
+
+/// A read of the key item that failed: an item that does not read is no key, and
+/// anything else means that the key was not given.
+fn key_failure(e: CliError) -> CliError {
+    match e.reason() {
+        Some(Reason::CredentialUnreadable) => bad_key(),
+        _ => key::not_read(e),
+    }
 }
 
 /// The key a key item holds.

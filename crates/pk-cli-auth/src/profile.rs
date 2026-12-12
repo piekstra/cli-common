@@ -26,7 +26,7 @@ use pk_cli_config::profile::command::DropEntry;
 use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{is_library_entry, ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_core::{CliError, Reason};
-use pk_cli_secrets::CredentialStore;
+use pk_cli_secrets::{CredentialStore, Secret};
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::refresh_lock::RefreshLock;
@@ -196,17 +196,10 @@ impl Slot {
         keychain: &CredentialStore,
         vault: &Vault,
     ) -> Result<Held<T>, CliError> {
-        let account = match self {
-            Slot::Vault(entry) => return vault.held_json(entry.own()?),
-            Slot::Keychain(account) => account,
-        };
-        let Some(item) = keychain.get(account)? else {
-            return Ok(Held::Nothing);
-        };
-        Ok(match serde_json::from_str(item.expose()) {
-            Ok(held) => Held::Is(held),
-            Err(_) => Held::Lost(damaged()),
-        })
+        match self {
+            Slot::Vault(entry) => vault.held_json(entry.own()?),
+            Slot::Keychain(account) => held_item(keychain.get(account)),
+        }
     }
 
     pub fn set_json<T: Serialize>(
@@ -232,6 +225,23 @@ impl Slot {
             Slot::Vault(entry) => vault.delete(entry),
         }
     }
+}
+
+/// What a read of a keychain item says of the JSON in it. An item that is no text,
+/// or that Windows keeps in parts of which one is missing, is as lost as one that
+/// does not parse.
+fn held_item<T: DeserializeOwned>(
+    read: Result<Option<Secret>, CliError>,
+) -> Result<Held<T>, CliError> {
+    Ok(match read {
+        Ok(None) => Held::Nothing,
+        Ok(Some(item)) => match serde_json::from_str(item.expose()) {
+            Ok(held) => Held::Is(held),
+            Err(_) => Held::Lost(damaged()),
+        },
+        Err(e) if e.reason() == Some(Reason::CredentialUnreadable) => Held::Lost(e),
+        Err(e) => return Err(e),
+    })
 }
 
 /// Store what `signed_in`'s sign-in got, under `lock`, only while the
