@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use pk_cli_config::profile::{ProfileName, Profiles};
+
 use super::*;
 
 /// A directory of the test's own, removed when it ends.
@@ -1031,4 +1033,114 @@ fn a_taken_entry_is_deleted_before_the_key_is_read() {
     assert_eq!(vault.take("home/token").err().unwrap().exit_code(), 5);
     keys.reconnect();
     assert_eq!(vault.get("home/token").unwrap().unwrap().expose(), "two");
+}
+
+#[test]
+fn a_removed_profile_leaves_what_the_cli_keeps_beside_it() {
+    let tmp = TempDir::new();
+    let vault = tmp.vault_with(&Arc::new(MemoryKeys::new()));
+    for entry in [
+        "client/secret",
+        "client/signin",
+        "client/upload/secret",
+        "drive/client",
+        "drive/work/client",
+        "drive/work/token",
+    ] {
+        vault.put(entry, &secret("x")).unwrap();
+    }
+    let removed = vault
+        .remove_profile_except(&storage("client"), |entry| entry == "secret")
+        .unwrap();
+    assert_eq!(removed.removed, 2);
+    assert_eq!(vault.remove_profile(&storage("drive")).unwrap().removed, 1);
+    assert_eq!(
+        vault.names().unwrap(),
+        ["client/secret", "drive/work/client", "drive/work/token"]
+    );
+}
+
+#[test]
+fn entries_removed_by_name_need_no_key_and_spare_what_another_owns() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let vault = tmp.vault_with(&keys);
+    let all = [
+        "client/secret",
+        "client/session",
+        "client/signin",
+        "drive/work/token",
+    ];
+    for entry in all {
+        vault.put(entry, &secret("x")).unwrap();
+    }
+    let adopted = storage("client").sparing(["client/signin".to_string()]);
+    let reads = keys.reads();
+    let named = ["session", "signin", "nothing"];
+    assert_eq!(vault.remove_entries(&adopted, &named).unwrap(), 1);
+    let drive = storage("drive");
+    assert_eq!(vault.remove_entries(&drive, &["work/token"]).unwrap(), 0);
+    assert_eq!(keys.reads(), reads);
+    assert_eq!(
+        vault.names().unwrap(),
+        ["client/secret", "client/signin", "drive/work/token"]
+    );
+}
+
+#[test]
+fn a_removed_profile_takes_its_own_adopted_sign_in_and_no_one_else_s() {
+    let gone = |json: &str, name: &str| {
+        let profiles: Profiles = serde_json::from_str(json).unwrap();
+        profiles.stored(&ProfileName::parse(name).unwrap()).unwrap()
+    };
+    let adopted =
+        r#"{"work":{},"owner1":{"legacy_credential":"work/signin","storage_name":"owner1.1"}}"#;
+    let all = [
+        "other/session",
+        "owner1.1/upload",
+        "work/session",
+        "work/signin",
+    ];
+    for (name, removed, left) in [
+        ("owner1", 2, &["other/session", "work/session"][..]),
+        (
+            "work",
+            1,
+            &["other/session", "owner1.1/upload", "work/signin"][..],
+        ),
+    ] {
+        let tmp = TempDir::new();
+        let vault = tmp.vault_with(&Arc::new(MemoryKeys::new()));
+        for entry in all {
+            vault.put(entry, &secret("x")).unwrap();
+        }
+        let gone = gone(adopted, name);
+        assert_eq!(vault.remove_owned(&gone).unwrap().removed, removed);
+        assert_eq!(vault.names().unwrap(), left, "{name}");
+        // Run again after an interruption.
+        assert_eq!(vault.remove_owned(&gone).unwrap().removed, 0);
+        // The other calls leave the adopted one, as their docs say.
+        if name == "owner1" {
+            vault.put("work/signin", &secret("x")).unwrap();
+            vault.remove_profile(gone.storage()).unwrap();
+            vault.remove_entries(gone.storage(), &["signin"]).unwrap();
+            assert!(vault.contains("work/signin").unwrap());
+        }
+    }
+    // Kept under the profile's own storage name, and a keychain item, which
+    // is no vault entry.
+    for legacy in ["work/signin", "credentials"] {
+        let tmp = TempDir::new();
+        let vault = tmp.vault_with(&Arc::new(MemoryKeys::new()));
+        vault.put("work/signin", &secret("x")).unwrap();
+        let json = format!(r#"{{"work":{{"legacy_credential":"{legacy}"}}}}"#);
+        let removal = vault.remove_owned(&gone(&json, "work")).unwrap();
+        assert_eq!(
+            removal,
+            ProfileRemoval {
+                removed: 1,
+                unreadable: 0
+            }
+        );
+    }
 }

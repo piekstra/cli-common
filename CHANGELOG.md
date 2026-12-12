@@ -1,5 +1,75 @@
 # Changelog
 
+## v0.55.0 — 2026-12-12
+
+**Breaking in behaviour: a prefix given to `vault_leftovers` must also be in the new
+`ProfileHost::reserved_names`.** One that is not panics in a debug build, tests included, on every
+`profiles leftovers`; a release build works as before. `drive` needs no mention. The new trait
+methods have defaults.
+
+**Breaking: `pk_cli_auth::profile::Slot::Vault` holds a `SlotEntry`**, not a `String`, so that
+`Slot` neither reads, writes nor deletes the sign-in another profile adopted.
+
+| Code | Now |
+|---|---|
+| `Slot::Vault("work/session".into())`, `Slot::Vault(entry) => vault.get(entry)`, `format!("{entry}")` | unchanged |
+| `Slot::Vault(format!("…"))` | `Slot::Vault(format!("…").into())` |
+| `Slot::Vault(entry) => entry` where a `String` is wanted | `entry.to_string()` |
+| `Slot::Vault(entry) \| Slot::Keychain(entry) => …` | two arms |
+
+**Two patterns compile and are not protected.** A CLI that matches on `Slot` and calls the vault
+itself can still use another profile's sign-in:
+
+| Code | Change to |
+|---|---|
+| `Slot::Vault(entry) => vault.delete(entry)`, or `take` | `Slot::delete`, or check `entry.spared()` first |
+| `Slot::Vault(entry) => vault.get(entry)`, or `put`, `get_json`, `put_json` | `Slot::get_json` and `set_json`, or `vault.get(entry.own()?)` |
+
+**`profiles adopt` refuses a sign-in kept under another profile** (exit 2, nothing changed): a vault
+entry `work/…` while a profile is stored as `work`. `Profiles::adopt_legacy` checks it, so a CLI's
+own command that calls it does too. A profile being removed is listed until what it keeps is
+deleted, so nothing is adopted from under a removal. In a config that has such a pair from an
+earlier release, the profile that did not adopt the entry gets exit 1 from `Slot::get_json` and
+`Slot::set_json`, never "signed out": the error names both profiles and the way out, which is
+`<bin> profiles remove <NAME>`, then `<bin> profiles add <NEW_NAME>`. Where that removal is refused,
+its own remedy comes first. The one that adopted it works as before. Both errors have a reason a CLI
+can match to name its own commands: `profile::KEPT_UNDER_ANOTHER_PROFILE` in `pk-cli-config`
+(`kept_under_another_profile`) and `profile::ADOPTED_BY_ANOTHER_PROFILE` in `pk-cli-auth`
+(`adopted_by_another_profile`).
+
+- **Fixed: `profiles remove` could delete sign-ins that were not the profile's.** A profile from
+  before v0.53.0 is stored under its own name. Named `drive`, its removal deleted every
+  `drive/<Drive profile>/client` and `…/token` that `pk-cli-drive` keeps in the same vault, also
+  after a rename. `Vault::remove_profile` now leaves those, and the sign-in another profile adopted
+  when that is kept under the same name; the answer then says it stays (`kept_for` in
+  `profile-change/v1`).
+- **A CLI that keeps other entries with a `/` in its vault should name them** in `reserved_names`,
+  none by default (`&["client", "upload"]` for `client/secret` and `upload/…`). Until it does,
+  removing an old profile of that name still deletes them. With it, `profiles remove` of a profile
+  stored there is refused (exit 1) with nothing deleted, and the error names the way by hand and
+  what that leaves. A CLI that can tell the entries apart implements
+  `ProfileHost::remove_beside_reserved` with the new `Vault::remove_profile_except`.
+- **Check `auth logout --forget`**: with reserved names it must not call `Vault::remove_profile`,
+  which would delete them for a profile stored there. The new `Vault::remove_entries(storage,
+  &["session", …])` deletes the entries named and needs no key.
+- **`remove_data` calls the new `Vault::remove_owned(gone)`**, which deletes everything the profile
+  owns in the vault. In parts: entries under `gone.storage()` go through `Vault::remove_profile` or
+  `Vault::remove_entries`, which leave a sign-in another profile adopted. The profile's own adopted
+  sign-in (`gone.legacy_credential()`), when it is kept outside `gone.storage()`, is still deleted
+  by its full name (`Vault::delete` for a vault entry).
+- `profiles add`, `adopt` and `rename` refuse `drive` and the names in `reserved_names` for a
+  profile (exit 2), and their help says so. A profile that has one keeps working and can be renamed
+  away. DESIGN.md §2.5 has the steps to put such a name back for an older release. A CLI's own
+  command that makes a profile (`profiles migrate`) calls the new
+  `profile::command::check_new_name`, the same check and error.
+- `vault_leftovers`: pass `&[]` once the prefixes are in `reserved_names`. What an earlier profile
+  stored as `drive` left is now listed and removed, without `pk-cli-drive`'s entries.
+- New `KeyCheck::map_failure`: `auth key` on a lost or damaged key gives the remedy the CLI's other
+  commands give. With `pk-cli-drive`:
+  `.map_failure(|e| drive.account(&name).in_commands(e))`.
+- New `pk_cli_config::profile::is_library_entry`, `StorageName::sparing`, `StorageName::spared` and
+  `StoredProfile::adopter_of`.
+
 ## v0.54.0 — 2026-12-12
 
 - **`profiles leftovers`** lists what is kept on this machine under storage names no profile of

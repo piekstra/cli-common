@@ -18,17 +18,25 @@
 //! from a [`ProfileName`]. An entry [`Slot`] does not cover is
 //! `profiles.stored(&name)?.storage().entry("<entry>")`.
 
+use std::fmt;
+use std::ops::Deref;
 use std::time::Duration;
 
 use pk_cli_config::profile::command::DropEntry;
 use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
-use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
-use pk_cli_core::CliError;
+use pk_cli_config::profile::{is_library_entry, ProfileName, Profiles, StorageName, StoredProfile};
+use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::CredentialStore;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::refresh_lock::RefreshLock;
-use crate::vault::{ProfileRemoval, QuietLoad, Vault};
+use crate::vault::{spared, ProfileRemoval, QuietLoad, Vault};
+
+/// Why [`SlotEntry::own`], [`Slot::get_json`] and [`Slot::set_json`] refuse an
+/// entry that is the sign-in another profile adopted
+/// ([`StoredProfile::adopter_of`] names it). The remedy says the way out in
+/// words; a CLI matches this to give it in its own commands.
+pub const ADOPTED_BY_ANOTHER_PROFILE: Reason = Reason::Provider("adopted_by_another_profile");
 
 /// Where one profile's credential lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,8 +45,106 @@ pub enum Slot {
     /// CLI's own service (`piekstra.<bin>`).
     Keychain(String),
     /// The vault entry `<storage name>/<entry>`.
-    Vault(String),
+    Vault(SlotEntry),
 }
+
+/// The name of a [`Slot`]'s vault entry, which reads as a `&str`:
+/// `vault.get(entry)`. A test makes one with `"work/session".into()`.
+///
+/// One that [`Slot::of`] or [`Slot::for_profile`] gives also knows whether
+/// the entry is another's, so not the profile's to read, write or delete. A
+/// CLI that calls the vault itself rather than `Slot` asks
+/// [`own`](Self::own) for the name before it reads or writes, and
+/// [`spared`](Self::spared) before it deletes. Two are equal when the names
+/// are.
+#[derive(Clone, Debug)]
+pub struct SlotEntry {
+    name: String,
+    not_own: Option<NotOwn>,
+}
+
+/// Why a [`SlotEntry`] is not its profile's.
+#[derive(Clone, Debug)]
+struct NotOwn {
+    profile: ProfileName,
+    /// Who adopted it; `None` for `pk-cli-drive`'s.
+    adopter: Option<ProfileName>,
+}
+
+impl SlotEntry {
+    /// Whether [`Slot::delete`] leaves the entry: it is the sign-in another
+    /// profile adopted ([`StorageName::spared`]), or `pk-cli-drive`'s
+    /// ([`is_library_entry`]). A CLI that deletes by the name itself, with
+    /// `Vault::delete`, must look at this first.
+    pub fn spared(&self) -> bool {
+        self.not_own.is_some()
+    }
+
+    /// The name, to read or write the entry: `vault.get(entry.own()?)`. Exit
+    /// 1 for one that is another's ([`spared`](Self::spared)). For one another
+    /// profile adopted ([`ADOPTED_BY_ANOTHER_PROFILE`]) it names both
+    /// profiles and the way out: never an answer that reads as signed out,
+    /// since signing in would then replace the other account's sign-in.
+    pub fn own(&self) -> Result<&str, CliError> {
+        let Some(NotOwn { profile, adopter }) = &self.not_own else {
+            return Ok(&self.name);
+        };
+        let name = &self.name;
+        let Some(adopter) = adopter else {
+            return Err(CliError::Other(format!(
+                "the vault entry `{name}` is a Drive sign-in, not profile `{profile}`'s"
+            )));
+        };
+        Err(CliError::Other(format!(
+            "profile `{profile}` has no sign-in of its own: the vault entry `{name}` is the one \
+             profile `{adopter}` adopted, and was not used"
+        ))
+        .because(ADOPTED_BY_ANOTHER_PROFILE)
+        .with_remedy(format!(
+            "for that account use profile `{adopter}`. For another, remove profile `{profile}`, \
+             which leaves `{adopter}`'s sign-in and deletes the rest kept for `{profile}`, then \
+             add a profile under a new name and sign it in. If the removal is refused, do what \
+             its error says first"
+        )))
+    }
+}
+
+impl Deref for SlotEntry {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Display for SlotEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl From<String> for SlotEntry {
+    fn from(name: String) -> Self {
+        Self {
+            name,
+            not_own: None,
+        }
+    }
+}
+
+impl From<&str> for SlotEntry {
+    fn from(name: &str) -> Self {
+        name.to_string().into()
+    }
+}
+
+impl PartialEq for SlotEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for SlotEntry {}
 
 impl Slot {
     /// The slot of `name`'s credential: the adopted keychain item when it
@@ -56,10 +162,20 @@ impl Slot {
     pub fn for_profile(stored: &StoredProfile, entry: &str) -> Self {
         match stored.legacy_credential() {
             Some(account) => Slot::Keychain(account.to_string()),
-            None => Slot::Vault(stored.storage().entry(entry)),
+            None => {
+                let name = stored.storage().entry(entry);
+                let not_own = spared(stored.storage(), &name).then(|| NotOwn {
+                    profile: stored.name().clone(),
+                    adopter: stored.adopter_of(&name).cloned(),
+                });
+                Slot::Vault(SlotEntry { name, not_own })
+            }
         }
     }
 
+    /// The credential; `None` when signed out. A vault entry that is the
+    /// sign-in another profile adopted is exit 1, naming both
+    /// ([`SlotEntry::own`]), here and in [`set_json`](Self::set_json).
     pub fn get_json<T: DeserializeOwned>(
         &self,
         keychain: &CredentialStore,
@@ -67,7 +183,7 @@ impl Slot {
     ) -> Result<Option<T>, CliError> {
         match self {
             Slot::Keychain(account) => keychain.get_json(account),
-            Slot::Vault(entry) => vault.get_json(entry),
+            Slot::Vault(entry) => vault.get_json(entry.own()?),
         }
     }
 
@@ -79,14 +195,18 @@ impl Slot {
     ) -> Result<(), CliError> {
         match self {
             Slot::Keychain(account) => keychain.set_json(account, value),
-            Slot::Vault(entry) => vault.put_json(entry, value),
+            Slot::Vault(entry) => vault.put_json(entry.own()?, value),
         }
     }
 
     /// Remove the credential. `true` when one was there.
+    ///
+    /// A vault entry that is another profile's adopted sign-in is left, and
+    /// the answer is `false` ([`SlotEntry::spared`]).
     pub fn delete(&self, keychain: &CredentialStore, vault: &Vault) -> Result<bool, CliError> {
         match self {
             Slot::Keychain(account) => keychain.delete(account),
+            Slot::Vault(entry) if entry.spared() => Ok(false),
             Slot::Vault(entry) => vault.delete(entry),
         }
     }
@@ -194,7 +314,8 @@ pub fn browser_signin<S, T, E: Into<CliError>>(
 /// [`ProfileHost::remove_data`](pk_cli_config::profile::command::ProfileHost::remove_data)
 /// for a CLI with `auth login --browser`: `forget_browser`, then
 /// [`RefreshLock::forget_then`] with `delete`, which removes everything else
-/// kept for `gone` (an adopted sign-in too), and `drop_entry`.
+/// kept for `gone` (its vault entries with [`Vault::remove_owned`], which takes
+/// its own adopted sign-in too), and `drop_entry`.
 ///
 /// `forget_browser` comes first because it is the step that refuses (a
 /// browser still open on the profile), with everything then left in place. It
@@ -216,18 +337,15 @@ pub fn remove_with_browser<T, E: Into<CliError>>(
     })
 }
 
-/// What other crates keep in a CLI's vault under a first part that is no
-/// profile's: `pk-cli-drive`'s `drive/<its own profile>/…`.
-const SHARED_PREFIXES: [&str; 1] = ["drive"];
-
 /// The vault's part of `profiles leftovers`: every entry `<storage name>/…`.
+/// The entries another crate keeps beside profiles ([`is_library_entry`]:
+/// `pk-cli-drive`'s) are left out, as is one with no `/` or whose first part
+/// is no storage name (`_shared/…`).
+///
 /// `not_profiles` is the first part of the CLI's own entries that belong to
-/// no profile: an upload ledger from before profiles (`upload`), or the
-/// sign-in from before profiles while no profile has adopted it. An entry
-/// with no `/`, or whose first part is no storage name (`_shared/…`), is left
-/// out already. They are reserved in `found` ([`Leftovers::reserve`]), so
-/// [`remove_vault_leftover`] leaves them too when an earlier profile's browser
-/// profile has the same name.
+/// no profile, reserved in `found` ([`Leftovers::reserve`]). `&[]` in a CLI
+/// that names them in `ProfileHost::reserved_names`, which also protects them
+/// from `profiles remove`; one given here must be named there.
 ///
 /// Reading the names needs the vault's key, so `args` is obeyed as `auth key`
 /// obeys it: `--no-dialog` fails with exit 3 rather than ask, `--wait` bounds
@@ -239,7 +357,7 @@ pub fn vault_leftovers(
     not_profiles: &[&str],
     found: &mut Leftovers,
 ) -> Result<(), CliError> {
-    for prefix in SHARED_PREFIXES.iter().chain(not_profiles) {
+    for prefix in not_profiles {
         found.reserve(prefix);
     }
     let failure = if args.no_dialog {
@@ -265,7 +383,8 @@ pub fn vault_leftovers(
         return Err(failure);
     }
     let listing = vault.list()?;
-    for (first, _) in listing.names.iter().filter_map(|n| n.split_once('/')) {
+    let names = listing.names.iter().filter(|n| !is_library_entry(n));
+    for (first, _) in names.filter_map(|n| n.split_once('/')) {
         if let Ok(storage) = StorageName::parse(first) {
             found.entry(storage);
         }

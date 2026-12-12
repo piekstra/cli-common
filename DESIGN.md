@@ -1319,14 +1319,14 @@ no command ever acts on "whatever is configured".
 |---|---|
 | The flag | `pk_cli_config::profile::ProfileArg`, `#[command(flatten)]` beside `CommonArgs`: global `--profile <NAME>`, no `env`, no default. A CLI with another sign-in command, or with commands that read an account without the flag, flattens `ProfileFlag<H>` with its own `FlagHelp` instead. `FlagHelp::SIGN_IN` is the one place the sign-in command is written: `--help` shows it, and `profiles add` fills in its `<NAME>` |
 | The check | `ProfileArg::require(&config.profiles, BIN)` (or `profile::require`) at the top of every command that touches an account, before any keychain or network work, so a missing flag never raises a keychain dialog |
-| The subcommand | `pk_cli_config::profile::command::{ProfilesCommand, run}`: `profiles list` (`profile-list/v1`), `add <NAME>`, `rename <FROM> <TO>`, `remove <NAME>` (asks; `--force`; exit 6 when it cannot ask), `adopt <NAME>`; `leftovers`, below; results are `profile-change/v1` (`action`, `name`, `from` on a rename). A CLI that had profiles from its first release uses `ProfilesWithoutAdopt`, `run_without_adopt` and `require_without_adopt`, and no message names `adopt`. The CLI implements `ProfileHost`: load and save its config's `profiles`; `update`, which is required: a host over a `ConfigStore` file calls `update_in(store, \|cfg: &mut Config\| &mut cfg.profiles, change)`, the locked one, and only an in-memory test double calls `update_unlocked`; `type Help`, the `FlagHelp` its flag is declared with; and `remove_data`, which deletes what it keeps for a profile and then drops the config entry |
+| The subcommand | `pk_cli_config::profile::command::{ProfilesCommand, run}`: `profiles list` (`profile-list/v1`), `add <NAME>`, `rename <FROM> <TO>`, `remove <NAME>` (asks; `--force`; exit 6 when it cannot ask), `adopt <NAME>`; `leftovers`, below; results are `profile-change/v1` (`action`, `name`, `from` on a rename, `kept_for` on a removal that left a sign-in another profile adopted: whose). A CLI that had profiles from its first release uses `ProfilesWithoutAdopt`, `run_without_adopt` and `require_without_adopt`, and no message names `adopt`. The CLI implements `ProfileHost`: load and save its config's `profiles`; `update`, which is required: a host over a `ConfigStore` file calls `update_in(store, \|cfg: &mut Config\| &mut cfg.profiles, change)`, the locked one, and only an in-memory test double calls `update_unlocked`; `type Help`, the `FlagHelp` its flag is declared with; and `remove_data`, which deletes what it keeps for a profile and then drops the config entry |
 | Storage name | What a CLI keeps for a profile is keyed by the profile's storage name (`StorageName`), never by its name. See below |
-| Where a credential lives | `pk_cli_auth::profile::Slot::of(&profiles, &name, "<entry>")`: the vault entry `<storage name>/<entry>` (one keychain item, the vault's key, for every profile), or, for the profile that adopted the pre-profiles sign-in, the keychain item it always used. It is an error for a profile that is not configured or whose storage name is damaged or another's, so neither reads as signed out and neither has a slot to write to |
+| Where a credential lives | `pk_cli_auth::profile::Slot::of(&profiles, &name, "<entry>")`: the vault entry `<storage name>/<entry>` (one keychain item, the vault's key, for every profile), or, for the profile that adopted the pre-profiles sign-in, the keychain item it always used. It is an error for a profile that is not configured or whose storage name is damaged or another's, so neither reads as signed out and neither has a slot to write to. Read, write and delete with `Slot`'s own methods, which refuse or leave an entry another profile adopted ("Reserved names", below) |
 | Writing config | A command that writes config, a per-profile setting included, calls `ConfigStore::update(\|cfg\| …)` and never `load` then `save` across a network or keychain call. `update` takes an OS advisory lock (`pk_cli_core::lock_file`, `File::lock`), loads the file under it, applies the closure, saves atomically only when the closure returns `Ok` and changed something, and releases the lock. The kernel drops the lock when its holder dies, so it cannot go stale. A contender retries every 25 ms for 10 s (`with_lock_wait`), then fails with exit 5 (retry), naming the lock file in the error and in its `lsof` remedy, having changed nothing. The slow work (a provider call, a keychain read) runs first, outside the lock; the closure re-checks what it relied on. A bare `save` takes no lock |
 | Where the config lock lives | Preferred: the app's own config directory, `~/.config/<bin>/` (`~` from `HOME`, then `USERPROFILE`, as `token-refresh.lock`), so a config file linked into a dotfiles checkout leaves no lock file in the checkout. Where `~/.config/<bin>` is itself a link into one, the checkout is the app's directory and the lock is in it: ignore `*.lock` there. Fallback, with no home directory or where the lock cannot be created there: the config file's own directory, after its links are followed. Created `0600` (a wider one tightened), holds nothing, never removed. Where neither can hold it, an `update` whose closure changes nothing succeeds read-only, and one that changes something writes nothing and fails (exit 1) naming both. A preferred lock file that exists and will not open (one a root run left), or may exist in a directory this user cannot search, is an error, never a reason to fall back |
 | Which lock a config gets | `<file>.lock` when the file is in the lock's directory (the usual `config.json.lock`), else `<file>.<hash>.lock`, FNV-1a of the file's canonical path: links followed in every component, a dangling one included, `..` resolved, and the part that does not exist yet appended. Every path to one file gets one lock, before and after its directory is created |
 | Who the config lock excludes | **Only processes with the same home directory**, and only copies built on cli-common v0.50.0 or later: an older copy takes no lock. The usual config, `~/.config/<bin>/config.json`, is safe with no home directory too, because its fallback is the same `config.json.lock`. A config elsewhere (a linked file, `--config`, `XDG_CONFIG_HOME`) is not: a writer with another `HOME` (`sudo`, a sandbox, a container), with none, or unable to create the lock under it takes a different lock, and one of two updates can be lost with no error. Give every writer of such a config the same `HOME`. A lock beside the config file would not depend on `HOME`, but it would put an untracked file in a dotfiles checkout |
-| Removing | `lock.forget_then(delete, drop_entry)` in `ProfileHost::remove_data`, where `delete` removes `vault.remove_profile(gone.storage())` **and**, when `gone.legacy_credential()` is set, the adopted sign-in it names (a keychain item or a vault entry), which is under no storage name: §1.7's delete at once and again when the lock frees, then the config entry, with the lock still held. Stopped before that, the profile is still listed and the same command finishes it. `Vault::remove_profile` reports the vault's files that do not decrypt, which it cannot attribute. A browser profile is `Launch::profile_name(storage)`, removed by `forget_named_profile(bin, storage)` (§2.2). A CLI with one calls `pk_cli_auth::profile::remove_with_browser(&lock, gone, forget_browser, delete, drop_entry)` instead of `forget_then`: it forgets the browser profile first, since that is the step that refuses (a Chrome still open), and again under the lock just before `drop_entry`, for a sign-in that opened Chrome in between |
+| Removing | `lock.forget_then(delete, drop_entry)` in `ProfileHost::remove_data`, where `delete` is `vault.remove_owned(gone)`: the entries under `gone.storage()` **and**, when `gone.legacy_credential()` is set, the adopted sign-in it names, which is under no storage name. An adopted keychain item is deleted from the keychain as well. It is §1.7's delete at once and again when the lock frees, then the config entry, with the lock still held. Stopped before that, the profile is still listed and the same command finishes it. `Vault::remove_owned` reports the vault's files that do not decrypt, which it cannot attribute. A browser profile is `Launch::profile_name(storage)`, removed by `forget_named_profile(bin, storage)` (§2.2). A CLI with one calls `pk_cli_auth::profile::remove_with_browser(&lock, gone, forget_browser, delete, drop_entry)` instead of `forget_then`: it forgets the browser profile first, since that is the step that refuses (a Chrome still open), and again under the lock just before `drop_entry`, for a sign-in that opened Chrome in between |
 | Signing out | `auth logout` clears the named profile's session and browser profile, and with `--forget` its stored credential. It never removes the config file (`ConfigStore::clear`): that holds the other profiles and where each one's sign-in is kept, so without it none of them can be found again. The profile stays listed; `profiles remove` takes it off |
 | Storing a sign-in | `pk_cli_auth::profile::store_signin(&lock, load, &started, store)`: under the refresh lock it reads the profiles again and stores only if the profile the command started for (`Profiles::stored`, read before the sign-in) is still there. One removed meanwhile, even if a profile of that name was added again, is exit 1 with nothing stored. A rename meanwhile changes nothing. |
 | A `--browser` sign-in | `pk_cli_auth::profile::browser_signin(&lock, load, &started, capture, store, forget_browser)`, never `before_signin`, a capture and `store_signin` put together by the CLI: it waits for the lock, checks that the profile is still there before `capture` opens Chrome, stores as `store_signin` does, and, when the sign-in fails or is refused and the profile is gone, forgets its browser profile, which only `profiles leftovers` would find. If that fails too, the error says both. A sign-in that fails with its profile still there keeps the browser profile. The browser steps are closures, so `pk-cli-auth` does not depend on `pk-cli-browser` |
@@ -1381,9 +1381,8 @@ asks, `--wait <SECONDS>` bounds the one read that may. `add` names the
 command.
 
 A CLI implements `ProfileHost::leftovers` with
-`pk_cli_auth::profile::vault_leftovers`, which takes the entries of its own
-that belong to no profile; `pk_cli_browser::named_profiles`, each given to
-`Leftovers::browser_profile`; and `Leftovers::file` for each file or index it
+`pk_cli_auth::profile::vault_leftovers`; `pk_cli_browser::named_profiles`,
+each given to `Leftovers::browser_profile`; and `Leftovers::file` for each file or index it
 names for a storage name. `remove_leftover` gets the `Leftover` listed and
 removes what it says: the browser profile with `forget_named_profile`, first,
 since it can be refused; the vault's entries with
@@ -1391,10 +1390,72 @@ since it can be refused; the vault's entries with
 never `Vault::remove_profile`; and the files.
 
 **Reserved names.** A vault may use a name a profile could have for something
-else: `drive/…` is `pk-cli-drive`'s, `upload/…` may be a CLI's own. No entry
-under it is counted, listed or removed. A browser profile or a file under it
-was an earlier profile's, so it is listed, with `entries` 0, and removed
-alone.
+else. `drive` is reserved in every CLI, since `pk-cli-drive` keeps
+`drive/<Drive profile>/client` and `…/token`. A CLI names its own in
+`ProfileHost::reserved_names` (`&["client", "upload"]` for `client/secret` and
+an upload ledger from before profiles), and that of its sign-in from before
+profiles when it is a vault entry with a `/`.
+
+- `add`, `adopt` and `rename` refuse a reserved name for a profile (exit 2).
+  One that has such a name already, from before v0.55.0, keeps working and can
+  be renamed away. It cannot be renamed back. A command of the CLI's own that
+  makes a profile (`profiles migrate <NAME>`) calls
+  `profile::command::check_new_name(&host, &profiles, &name)`, the same check
+  and error as `add`: `Profiles::add` itself does not check.
+- A profile from before v0.53.0 is stored under its own name, also after a
+  rename, so one can be stored under a reserved name. Removing it never deletes
+  what is not its own. Under `drive`, `Vault::remove_profile` leaves exactly
+  `pk-cli-drive`'s entries (`is_library_entry`). Under a name the CLI reserved,
+  `profiles remove` calls `ProfileHost::remove_beside_reserved`, not
+  `remove_data`. Its default refuses (exit 1) with nothing removed, and names
+  the way by hand: `auth logout --forget`, then the profile's entry deleted
+  from the config file, then `profiles leftovers` for its browser profile and
+  files. Any other vault entry the profile had under that name stays, and no
+  command lists it. So a CLI that keeps more than a sign-in for a profile
+  implements it, with `Vault::remove_profile_except`.
+- **`auth logout --forget` deletes the profile's entries by name**, with
+  `Vault::remove_entries(stored.storage(), &["session", …])`, never with
+  `Vault::remove_profile`: it can run as a profile stored under a reserved
+  name, and `remove_profile` does not know the CLI's, so it would delete
+  `client/secret` too. A CLI whose entries have no fixed names uses
+  `remove_profile_except`, with the check `remove_beside_reserved` uses.
+- **`adopt` refuses a sign-in kept under another profile's storage name**
+  (`work/signin`, and a profile stored as `work`): exit 2, nothing changed,
+  naming that profile, reason `kept_under_another_profile`
+  (`KEPT_UNDER_ANOTHER_PROFILE`). `Profiles::adopt_legacy` checks it, under the config's
+  lock, so a command of the CLI's own that calls it does too, and matches the
+  reason to name its own commands, as `profiles adopt` does. A profile being
+  removed is configured until `drop_entry`, after its data is deleted, so
+  nothing is adopted from under a removal.
+- A config an earlier release wrote can have such a pair. The profile that did
+  not adopt the entry then neither reads nor writes it: `Slot::get_json` and
+  `Slot::set_json` are exit 1, reason `adopted_by_another_profile`
+  (`ADOPTED_BY_ANOTHER_PROFILE`), naming both profiles and the way out:
+  `<bin> profiles remove work`, then `<bin> profiles add <NEW_NAME>`, and sign
+  that in. A new name, since `work` may be reserved. Where it is, the removal
+  can be refused, and its own remedy (by hand, above) comes first. The error
+  says this in words, as the library has no binary name there; a CLI matches
+  the reason to name its own commands. It never reads as signed
+  out, since signing in would replace the other account's sign-in. The profile
+  that adopted it works as before. A CLI that calls the vault itself takes the
+  name from `SlotEntry::own()`, not from the entry as a `&str`, which is not
+  checked. The removal of the one that did not adopt the entry deletes the
+  rest, leaves that entry and says so. The storage name `Profiles::stored`
+  gives carries the entry (`StorageName::spared`), and `remove_owned`, `remove_profile`,
+  `remove_profile_except`, `remove_entries` and `Slot::delete` leave it.
+  `Vault::delete` and `Vault::take` do not: they take the entry named, whoever's
+  it is.
+- The removed profile's **own** adopted sign-in is deleted, by its full name,
+  since it is kept outside its storage name. `Vault::remove_owned(gone)` does
+  that too. `remove_profile`, `remove_profile_except` and `remove_entries` do
+  not, so `remove_beside_reserved` and an `auth logout --forget` that use them
+  delete `legacy_credential()` as well (`Vault::delete` for a vault entry).
+- `profiles leftovers` leaves out `pk-cli-drive`'s entries, and every entry
+  under a name the CLI reserved. A browser profile or a file under such a name
+  was an earlier profile's, so it is listed, with `entries` 0, and removed
+  alone. `vault_leftovers` still takes prefixes of its own; each must be in
+  `reserved_names` too, and a debug build stops where one is not, since
+  `profiles remove` would not protect it.
 
 **Older releases refuse such a config.** A release before v0.53.0 takes the
 name for the storage name. After a rename it could open another account's
@@ -1421,14 +1482,23 @@ back the copy of the config file made before the first `add`, `adopt` or
 `rename` on v0.53.0 or later. With that copy, **a profile added since is not
 there and needs a new sign-in**, and one removed since is listed with no
 sign-in. Without a copy, removing every profile added or adopted since, and
-renaming the others back, makes the file readable again. **Removing an adopted
-profile deletes the sign-in from before profiles**, which adoption had left
-where it was, so it then has to be signed in again on the older release; where
+renaming the others back, makes the file readable again. A profile that had a
+reserved name cannot be renamed back to it; do that last, by hand, below.
+**Removing an adopted profile deletes the sign-in from before profiles**,
+which adoption had left where it was, so it then has to be signed in again on the older release; where
 there is a copy of the config from before the adoption, put that back instead
 to keep it. A release from before profiles does not look
 at `profiles` and reads the file as it is, so going back to the adopted
 sign-in works as before; but if it writes the config it drops `profiles`,
 and each profile then has to be added or adopted again.
+
+To put a reserved name back by hand, in the config file's `profiles`:
+
+1. Rename the profile's key to the name it had, which is its `storage_name`.
+2. Delete `storage_name` from its entry.
+3. When no entry has a `storage_name` any more, delete the first entry, whose
+   key is `this file was written by a newer version of this program; …`. The
+   older release refuses the file until then.
 
 **Migrating a CLI that had one implicit account.** Adoption is an
 upgrade, not a rename of anything in the keychain:
@@ -1485,7 +1555,7 @@ secret in a file of its own:
 | An entry | `PKV1`, a 24-byte random nonce, and the XChaCha20-Poly1305 ciphertext of `{"name", "value"}`, in a file named by the SHA-256 of the name, so no name is on disk in the clear (the hash is unkeyed, so a reader of the owner-only directory could test a guessed name, never read one). The file name is the authenticated data and the decrypted name must be the one asked for, so a file copied over another reads as an error, never as the other entry. An error names the file and never a value |
 | Writes | to a temporary file, synced, renamed over the entry, and the directory synced: a crash leaves the old entry or the new one. Entries are apart, so a write to one never touches another; writes to one entry are serialised the way the CLI already serialises them (a session under `RefreshLock`) |
 | API | `get`, `put`, `delete` (no key needed), `take` and `open_taken` (a delete that keeps the sealed bytes in memory, opened after it, for a logout that also revokes), `contains` (whether an entry's file exists; reads no key and does not decrypt, so an entry sealed with a lost key still counts and `get` reports it), `names` (sorted) and `list` (the names, and apart from them the files that do not decrypt, so one damaged entry leaves the others listed), `get_json` and `put_json` (an entry that does not parse is an error, never `None`, as `CredentialStore::get_json`), `clear` (every entry and the key item, under the key lock: the reset after a lost or damaged key, safe against another run's write in flight), `clear_if_empty` (the key item, only when no entry file is left, looked at and removed under the same lock with no keychain read: what `auth logout --forget` calls after deleting its own profile's entries, so an entry no configured profile names keeps its key) |
-| `auth key` | `Vault::check_key` (`auth-key/v1`, §1.4): the key read from the keychain past the vault's cache, whether or not there are entries. At most one read may raise a dialog, and it is never tried again. On macOS a read with interaction turned off (`SecKeychainSetUserInteractionAllowed`) comes first and says whether a dialog is needed, and another follows a dialog that was answered: macOS does not report the button, and lets this binary read again without asking only after Always Allow. Neither can raise a dialog: macOS refuses them in milliseconds, for the access list, the partition list (a newly built binary) and a locked keychain alike. An item absent from a locked keychain is found absent without asking (`QuietRead::AbsentLocked`, told apart because storing one there would ask to unlock it). `--no-dialog` stops at the first; `--wait` bounds the one that may ask. The CLI dispatches it before anything else that opens the vault. A CLI whose `auth key` takes a profile says so in the remedy: `KeyCheck::in_command("<bin> auth key --profile <NAME>")`, and `QuietLoad::failure_in` for a quiet load; by default both name `auth key` alone. `KeyStore` gains `get_quiet`, `get_asking` and `keychain_service` with defaults that claim nothing, so a CLI's own store around a `CredentialStore` forwards them. A CLI with a keychain item and no vault checks the item with `key::check_item`. A vault's reads go through `pk-keyread` first (`keyread::ViaHelper`), so for a release-signed build a dialog is the helper's, asked once per vault: "macOS asked" then means the helper was granted, and later builds read with no dialog. `helper` and `helper_detail` (§1.4) say what the helper did; `KeyStore::helper` gives them (`keyread::HelperReport`), `None` by default |
+| `auth key` | `Vault::check_key` (`auth-key/v1`, §1.4): the key read from the keychain past the vault's cache, whether or not there are entries. At most one read may raise a dialog, and it is never tried again. On macOS a read with interaction turned off (`SecKeychainSetUserInteractionAllowed`) comes first and says whether a dialog is needed, and another follows a dialog that was answered: macOS does not report the button, and lets this binary read again without asking only after Always Allow. Neither can raise a dialog: macOS refuses them in milliseconds, for the access list, the partition list (a newly built binary) and a locked keychain alike. An item absent from a locked keychain is found absent without asking (`QuietRead::AbsentLocked`, told apart because storing one there would ask to unlock it). `--no-dialog` stops at the first; `--wait` bounds the one that may ask. The CLI dispatches it before anything else that opens the vault. A CLI whose `auth key` takes a profile says so in the remedy: `KeyCheck::in_command("<bin> auth key --profile <NAME>")`, and `QuietLoad::failure_in` for a quiet load; by default both name `auth key` alone. On a lost or damaged key its remedy is `REMEDY_CLEAR`, and a CLI whose other commands name their own gives `auth key` the same with `KeyCheck::map_failure` (with `pk-cli-drive`, `Account::in_commands`). `KeyStore` gains `get_quiet`, `get_asking` and `keychain_service` with defaults that claim nothing, so a CLI's own store around a `CredentialStore` forwards them. A CLI with a keychain item and no vault checks the item with `key::check_item`. A vault's reads go through `pk-keyread` first (`keyread::ViaHelper`), so for a release-signed build a dialog is the helper's, asked once per vault: "macOS asked" then means the helper was granted, and later builds read with no dialog. `helper` and `helper_detail` (§1.4) say what the helper did; `KeyStore::helper` gives them (`keyread::HelperReport`), `None` by default |
 | Remedies | an entry that does not decrypt is `REMEDY_DELETE_ENTRY` (that one sign-in; the others are unaffected); a missing or malformed key is `REMEDY_CLEAR` (`clear` and sign in again), reason `vault_key_unusable` (`KEY_UNUSABLE`), which a CLI matches to name its own commands. A CLI replaces each with its own command |
 | An unreachable keychain | not a lost key. A macOS process that outlived its login session finds no keychain item at all, the key included, and `SecKeychainCopySearchList` fails there with `errSecParam`; a process whose `HOME` is not its user's has no default keychain and finds none of that user's items either (`pk_cli_secrets::reach`). `CredentialStore` believes "no such item", a refusal or a failure only while the search list reads and a default keychain is there (no item is read, so no dialog); otherwise it fails with exit 5, reason `keychain_unreachable`, which advises no sign-out (`reach::unreachable`). `KeyStore::reach` (`CredentialStore`, `ViaHelper` and `Arc` forward it, and so should a CLI's own store around a `CredentialStore`; a store that answers `Unknown` is asked of the keychain directly when its `keychain_service` names one, and is otherwise treated as reachable) is asked again before the vault calls its key missing and before `delete` or `clear` remove anything: while the keychain is unreachable they remove nothing, and `load_key` and `load_key_quietly` fail rather than answer `Missing`. `MemoryKeys::cut_off` stands in for it in tests. `reach::login_session` (`launchctl managername`) says whether the process's session has ended, for a `doctor` row |
 | The key lock | waited for at most 30 seconds (`KEY_WAIT`, `wait_at_most`), then exit 5 naming the file, so a first write stalled on a keychain dialog never hangs another run |

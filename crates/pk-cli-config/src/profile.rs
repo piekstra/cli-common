@@ -30,16 +30,18 @@ pub mod command;
 mod file;
 mod flag;
 pub mod leftovers;
+mod reserved;
 
 pub(crate) use file::for_file;
 pub use file::NEWER_KEY;
 pub use flag::{DefaultHelp, FlagHelp, ProfileFlag};
 pub use pk_cli_core::StorageName;
+pub use reserved::is_library_entry;
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -56,6 +58,12 @@ pub const LEGACY_KEY: &str = "legacy_credential";
 /// profile's name. Beside [`LEGACY_KEY`], and like it never among a CLI's
 /// own settings.
 pub const STORAGE_KEY: &str = "storage_name";
+
+/// Why [`Profiles::adopt_legacy`] refuses a sign-in that is kept under
+/// another profile's storage name. `profiles adopt` matches it to name the
+/// CLI's own command in the remedy; so does a command of the CLI's own that
+/// adopts.
+pub const KEPT_UNDER_ANOTHER_PROFILE: Reason = Reason::Provider("kept_under_another_profile");
 
 /// A profile's name: 1 to [`MAX_LEN`] lowercase ASCII letters, digits, `-`
 /// or `_`, starting with a letter or a digit. Lowercase only, so two names
@@ -138,7 +146,8 @@ impl Profiles {
 
     /// Add `name` with no settings and a new [`StorageName`], so it starts
     /// signed out whatever an earlier profile of that name left. `false` when
-    /// it was there already, its settings and sign-in kept.
+    /// it was there already, its settings and sign-in kept. Does not check for
+    /// a reserved name: [`command::check_new_name`] does.
     ///
     /// # Panics
     /// When the operating system has no randomness to give, as
@@ -213,11 +222,31 @@ impl Profiles {
             ))
             .with_remedy("delete the entry that was added by hand from the config file"));
         }
+        let adopted: Vec<(ProfileName, String)> = self
+            .adopted_under(name, &storage)
+            .map(|(other, entry)| (other.clone(), entry.to_string()))
+            .collect();
         Ok(StoredProfile {
             name: name.clone(),
-            storage,
+            storage: storage.sparing(adopted.iter().map(|(_, entry)| entry.clone())),
             legacy: self.legacy_credential(name).map(str::to_string),
+            adopted,
         })
+    }
+
+    /// Each profile but `name` whose adopted sign-in is kept under `storage`,
+    /// and that vault entry. `name`'s own data is there too, so deleting all of it
+    /// would sign the other one out ([`StorageName::spared`]).
+    fn adopted_under<'a>(
+        &'a self,
+        name: &'a ProfileName,
+        storage: &StorageName,
+    ) -> impl Iterator<Item = (&'a ProfileName, &'a str)> + use<'a> {
+        let prefix = storage.entry("");
+        self.names()
+            .filter(move |other| *other != name)
+            .filter_map(|other| Some((other, self.legacy_credential(other)?)))
+            .filter(move |(_, entry)| entry.starts_with(&prefix))
     }
 
     /// The name `stored`'s profile has now, or an error (exit 1) when it was
@@ -273,7 +302,14 @@ impl Profiles {
     /// it has always used). The credential is not moved or renamed, so its
     /// keychain grant carries over with no new Always Allow; the CLI reads
     /// [`Profiles::legacy_credential`] to find it. Only one profile may own
-    /// it. `false` when `name` exists already.
+    /// it. `false` when `name` adopted it already.
+    ///
+    /// Exit 2 ([`KEPT_UNDER_ANOTHER_PROFILE`]), with nothing changed, for
+    /// a vault entry under another profile's storage name (`work/session`,
+    /// and a profile stored as `work`): the two would share one sign-in. Call it inside the config's
+    /// locked update, as `profiles adopt` does. That profile is configured
+    /// until `profiles remove` has deleted what it keeps, so nothing is
+    /// adopted from under a removal that is running.
     pub fn adopt_legacy(&mut self, name: ProfileName, legacy: &str) -> Result<bool, CliError> {
         if let Some(owner) = self.legacy_owner() {
             if owner != &name {
@@ -287,6 +323,22 @@ impl Profiles {
             return Err(CliError::Usage(format!(
                 "profile `{name}` exists already; adopt the earlier sign-in under a new name"
             )));
+        }
+        if let Some((first, _)) = legacy.split_once('/') {
+            for other in self.names() {
+                // One that does not read could be stored there: its error.
+                if self.stored(other)?.storage.as_str() == first {
+                    return Err(CliError::Usage(format!(
+                        "the earlier sign-in `{legacy}` is kept under profile `{other}`, so \
+                         profile `{name}` cannot adopt it; nothing was changed"
+                    ))
+                    .because(KEPT_UNDER_ANOTHER_PROFILE)
+                    .with_remedy(format!(
+                        "use profile `{other}` if the sign-in is its own; for another account, \
+                         add profile `{name}` instead of adopting, and sign it in"
+                    )));
+                }
+            }
         }
         let mut settings = Map::new();
         settings.insert(LEGACY_KEY.into(), Value::String(legacy.to_string()));
@@ -408,6 +460,8 @@ pub struct StoredProfile {
     name: ProfileName,
     storage: StorageName,
     legacy: Option<String>,
+    /// [`Profiles::adopted_under`] its storage name.
+    adopted: Vec<(ProfileName, String)>,
 }
 
 impl StoredProfile {
@@ -424,6 +478,18 @@ impl StoredProfile {
     /// Where the sign-in it adopted is kept; [`Profiles::legacy_credential`].
     pub fn legacy_credential(&self) -> Option<&str> {
         self.legacy.as_deref()
+    }
+
+    /// The other profile that adopted the vault entry `entry`, kept under
+    /// this one's storage name: this one must neither read, write nor delete
+    /// it. Only a config from before v0.55.0 has such a pair, since
+    /// [`Profiles::adopt_legacy`] refuses to make one. `pk_cli_auth`'s `Slot`
+    /// checks it.
+    pub fn adopter_of(&self, entry: &str) -> Option<&ProfileName> {
+        self.adopted
+            .iter()
+            .find(|(_, adopted)| adopted == entry)
+            .map(|(other, _)| other)
     }
 }
 

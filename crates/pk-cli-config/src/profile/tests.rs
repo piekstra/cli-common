@@ -437,3 +437,46 @@ fn a_cli_says_what_the_flag_needs_and_how_to_sign_in() {
         "{default}"
     );
 }
+
+#[test]
+fn a_sign_in_kept_under_another_profile_is_not_adopted() {
+    // By storage name, which a rename leaves.
+    let mut p: Profiles =
+        serde_json::from_str(r#"{"home":{"storage_name":"work"},"upload":{}}"#).unwrap();
+    let before = p.clone();
+    let err = p.adopt_legacy(name("owner1"), "work/signin").unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains("under profile `home`"), "{err}");
+    let remedy = err.remedy().unwrap();
+    assert!(remedy.contains("add profile `owner1`"), "{remedy}");
+    assert_eq!(err.reason(), Some(KEPT_UNDER_ANOTHER_PROFILE));
+    assert_eq!(p, before);
+    // Neither is under a profile: no prefix, and only the same letters.
+    for free in [
+        "work",
+        "session",
+        "workshop/signin",
+        "elsewhere/work/signin",
+    ] {
+        assert!(
+            p.clone().adopt_legacy(name("owner1"), free).unwrap(),
+            "{free}"
+        );
+    }
+    // One whose storage name does not read could be the one.
+    let mut damaged: Profiles = serde_json::from_str(r#"{"home":{"storage_name":7}}"#).unwrap();
+    let err = damaged.adopt_legacy(name("owner1"), "work/signin");
+    assert_eq!(err.unwrap_err().exit_code(), 1);
+    assert!(damaged.adopt_legacy(name("owner1"), "session").unwrap());
+
+    // A pair an earlier release made stays, and each knows its part.
+    let mut pair: Profiles =
+        serde_json::from_str(r#"{"work":{},"owner1":{"legacy_credential":"work/signin"}}"#)
+            .unwrap();
+    assert!(!pair.adopt_legacy(name("owner1"), "work/signin").unwrap());
+    let work = pair.stored(&name("work")).unwrap();
+    assert_eq!(work.adopter_of("work/signin"), Some(&name("owner1")));
+    assert_eq!(work.adopter_of("work/other"), None);
+    let owner1 = pair.stored(&name("owner1")).unwrap();
+    assert_eq!(owner1.adopter_of("work/signin"), None);
+}
