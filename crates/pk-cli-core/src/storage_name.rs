@@ -1,8 +1,10 @@
 //! The name what a CLI keeps for a profile is stored under.
 
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::CliError;
 
@@ -17,9 +19,15 @@ pub const MAX_LEN: usize = 64;
 ///
 /// 1 to [`MAX_LEN`] ASCII letters, digits, `-`, `_` or `.`, starting with a
 /// letter or a digit.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
-pub struct StorageName(String);
+///
+/// One that `Profiles::stored` gives also knows which vault entries under it
+/// are not its profile's ([`spared`](Self::spared)). Two are equal when the
+/// names are.
+#[derive(Clone, Debug)]
+pub struct StorageName {
+    name: String,
+    spared: Vec<String>,
+}
 
 impl StorageName {
     /// A storage name read back from where it was kept (an index, a vault
@@ -35,7 +43,10 @@ impl StorageName {
                 .next()
                 .is_some_and(|b| b.is_ascii_alphanumeric());
         if ok {
-            Ok(Self(name.to_string()))
+            Ok(Self {
+                name: name.to_string(),
+                spared: Vec::new(),
+            })
         } else {
             Err(CliError::Usage(format!(
                 "`{}` is not a storage name: 1 to {MAX_LEN} ASCII letters, digits, `-`, `_` or \
@@ -46,18 +57,66 @@ impl StorageName {
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.name
+    }
+
+    /// With the vault entries under it that belong to something else, each by
+    /// its whole name.
+    pub fn sparing(mut self, entries: impl IntoIterator<Item = String>) -> Self {
+        self.spared.extend(entries);
+        self
+    }
+
+    /// The entries [`sparing`](Self::sparing) was given: a sign-in from
+    /// before profiles, kept under `<this name>/…` and adopted by another
+    /// profile. `pk_cli_auth`'s `Vault::remove_profile` and
+    /// `Vault::remove_entries` leave them. A name parsed again has lost them,
+    /// so pass on the one `Profiles::stored` gave.
+    pub fn spared(&self) -> &[String] {
+        &self.spared
     }
 
     /// The vault entry `entry` of this profile: `<storage name>/<entry>`.
     pub fn entry(&self, entry: &str) -> String {
-        format!("{}/{entry}", self.0)
+        format!("{}/{entry}", self.name)
     }
 }
 
 impl fmt::Display for StorageName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.name)
+    }
+}
+
+impl PartialEq for StorageName {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for StorageName {}
+
+impl PartialOrd for StorageName {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StorageName {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.name.cmp(&other.name)
+    }
+}
+
+impl Hash for StorageName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
+impl Serialize for StorageName {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.name)
     }
 }
 
@@ -101,5 +160,15 @@ mod tests {
         let json = serde_json::to_string(&name).unwrap();
         assert_eq!(serde_json::from_str::<StorageName>(&json).unwrap(), name);
         assert!(serde_json::from_str::<StorageName>(r#""a/b""#).is_err());
+    }
+
+    #[test]
+    fn what_a_name_spares_is_no_part_of_it() {
+        let plain = StorageName::parse("work").unwrap();
+        let sparing = plain.clone().sparing(["work/signin".to_string()]);
+        assert_eq!(sparing, plain);
+        assert_eq!(sparing.cmp(&plain), Ordering::Equal);
+        assert_eq!(sparing.spared(), ["work/signin"]);
+        assert_eq!(serde_json::to_string(&sparing).unwrap(), r#""work""#);
     }
 }

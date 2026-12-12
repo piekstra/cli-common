@@ -59,14 +59,16 @@ pub enum ProfilesCommand {
     /// Add a profile. It starts signed out; the answer names the command that
     /// signs it in.
     Add {
-        /// 1 to 32 lowercase letters, digits, `-` or `_`.
+        /// 1 to 32 lowercase letters, digits, `-` or `_`, and not a name this
+        /// CLI keeps other data under, such as `drive`.
         name: String,
     },
     /// Rename a profile. Its sign-in and settings stay as they are.
     Rename {
         /// The profile's name now.
         from: String,
-        /// Its new name.
+        /// Its new name: 1 to 32 lowercase letters, digits, `-` or `_`, and
+        /// not a name this CLI keeps other data under, such as `drive`.
         to: String,
     },
     /// Remove a profile, with its sign-in and anything else kept for it.
@@ -84,7 +86,11 @@ pub enum ProfilesCommand {
     /// Name the sign-in this CLI kept before it had profiles as profile
     /// <NAME>. The credential stays where it is, so the keychain asks for
     /// nothing new.
-    Adopt { name: String },
+    Adopt {
+        /// 1 to 32 lowercase letters, digits, `-` or `_`, and not a name this
+        /// CLI keeps other data under, such as `drive`.
+        name: String,
+    },
 }
 
 /// `<bin> profiles …` for a CLI that had profiles from its first release:
@@ -100,14 +106,16 @@ pub enum ProfilesWithoutAdopt {
     /// Add a profile. It starts signed out; the answer names the command that
     /// signs it in.
     Add {
-        /// 1 to 32 lowercase letters, digits, `-` or `_`.
+        /// 1 to 32 lowercase letters, digits, `-` or `_`, and not a name this
+        /// CLI keeps other data under, such as `drive`.
         name: String,
     },
     /// Rename a profile. Its sign-in and settings stay as they are.
     Rename {
         /// The profile's name now.
         from: String,
-        /// Its new name.
+        /// Its new name: 1 to 32 lowercase letters, digits, `-` or `_`, and
+        /// not a name this CLI keeps other data under, such as `drive`.
         to: String,
     },
     /// Remove a profile, with its sign-in and anything else kept for it.
@@ -178,7 +186,11 @@ pub trait ProfileHost {
 
     /// Remove what the CLI keeps for `gone` ([`StoredProfile::storage`]): its
     /// sign-in, its browser profile, its cache; and an adopted earlier
-    /// sign-in ([`StoredProfile::legacy_credential`]). Then run
+    /// sign-in ([`StoredProfile::legacy_credential`]). A vault entry goes
+    /// through `pk_cli_auth`'s `Vault::remove_profile` or
+    /// `Vault::remove_entries`, given `gone.storage()` itself: they leave the
+    /// sign-in another profile adopted ([`StorageName::spared`]), which
+    /// `Vault::delete` does not. Then run
     /// `drop_entry`, which removes the profile from the config.
     ///
     /// Where a sign-in is stored under a lock, run `drop_entry` while this
@@ -206,10 +218,16 @@ pub trait ProfileHost {
     /// profiles, when that is a vault entry with a `/`. `drive`, which
     /// `pk-cli-drive` uses, is reserved without being named here.
     ///
-    /// No profile is added, adopted or renamed to one, `profiles leftovers`
+    /// No profile is added, adopted or renamed to one (a command of the CLI's
+    /// own that makes a profile calls [`check_new_name`]), `profiles leftovers`
     /// counts no entry under one, and a profile that is stored under one from
     /// before v0.53.0 is removed through
     /// [`remove_beside_reserved`](Self::remove_beside_reserved).
+    ///
+    /// The CLI's `auth logout --forget` is its own code, and this does not
+    /// reach it: it deletes the profile's entries by name, with
+    /// `pk_cli_auth`'s `Vault::remove_entries`, never all of them with
+    /// `Vault::remove_profile`, which would take `client/secret` along.
     fn reserved_names(&self) -> &[&str] {
         &[]
     }
@@ -217,10 +235,11 @@ pub trait ProfileHost {
     /// [`remove_data`](Self::remove_data) for a profile whose storage name is
     /// one of [`reserved_names`](Self::reserved_names), so that the entries
     /// under it are partly the profile's and partly not. The default refuses
-    /// (exit 1) with nothing removed, and names the way to do it by hand. A
-    /// CLI that can tell them apart does as in `remove_data`, with
-    /// `pk_cli_auth`'s `Vault::remove_profile_except` in place of
-    /// `remove_profile`.
+    /// (exit 1) with nothing removed, and names the way to do it by hand,
+    /// which leaves any vault entry the logout does not name. So a CLI that
+    /// keeps more than a sign-in for a profile implements this: as
+    /// `remove_data`, with `pk_cli_auth`'s `Vault::remove_profile_except` in
+    /// place of `remove_profile`.
     fn remove_beside_reserved(
         &self,
         gone: &StoredProfile,
@@ -318,6 +337,35 @@ pub fn run_without_adopt(
     run_as(&cmd.into(), host, common, false)
 }
 
+/// Refuse `name` for a profile about to be made, as `profiles add` does, when
+/// the library or the CLI reserves it ([`ProfileHost::reserved_names`]): exit
+/// 2. `Ok` for a profile that is in `profiles` already, which keeps its name.
+///
+/// [`run`] checks `add`, `adopt` and `rename`. A CLI's own command that makes
+/// a profile (`profiles migrate <NAME>`) calls this before any other work, and
+/// again in the [`ProfileHost::update`] that adds it: [`Profiles::add`] does
+/// not check.
+///
+/// ```ignore
+/// check_new_name(&host, &host.load()?, &name)?;
+/// // … read what is to be moved …
+/// host.update(&mut |profiles| {
+///     check_new_name(&host, profiles, &name)?;
+///     profiles.add(name.clone());
+///     Ok(())
+/// })?;
+/// ```
+pub fn check_new_name(
+    host: &(impl ProfileHost + ?Sized),
+    profiles: &Profiles,
+    name: &ProfileName,
+) -> Result<(), CliError> {
+    if profiles.contains(name) {
+        return Ok(());
+    }
+    reserved::refuse(name, host.reserved_names())
+}
+
 fn sign_in<H: ProfileHost>(_: &H, name: &ProfileName) -> String {
     <H::Help as FlagHelp>::sign_in(name)
 }
@@ -350,7 +398,7 @@ fn run_as(
                 if profiles.contains(&name) {
                     return Err(CliError::Usage(format!("profile `{name}` exists already")));
                 }
-                reserved::refuse(&name, host.reserved_names())?;
+                check_new_name(host, profiles, &name)?;
                 profiles.add(name.clone());
                 Ok(())
             })?;
@@ -389,14 +437,22 @@ fn run_as(
                 common.interactive(),
                 &format!("removing profile `{name}`"),
             )?;
-            let profiles = host.load()?;
-            let gone = profiles.stored(&name)?;
-            reserved::refuse_adopted_by_another(&profiles, &gone)?;
-            let beside_reserved = host.reserved_names().contains(&gone.storage().as_str());
+            let mut gone = host.load()?.stored(&name)?;
             confirm::confirm(
                 *force,
                 &format!("Remove profile `{name}` and its sign-in from this machine?"),
             )?;
+            // A person can take a while to answer, and another profile may
+            // have adopted what is kept under this one's storage name.
+            let now = host.load()?;
+            if let Ok(current) = now.holder(&gone) {
+                gone = now.stored(&current)?;
+            }
+            let kept_for: Vec<&str> = now
+                .adopted_under(gone.name(), gone.storage())
+                .map(|(other, _)| other.as_str())
+                .collect();
+            let beside_reserved = host.reserved_names().contains(&gone.storage().as_str());
             let dropped = Cell::new(false);
             // By storage name: a rename meanwhile is followed, and a profile
             // removed and added again meanwhile is another one, left alone.
@@ -418,11 +474,8 @@ fn run_as(
             if !dropped.get() {
                 drop_entry()?;
             }
-            done(
-                common,
-                json!({"action": "removed", "name": name.as_str()}),
-                &format!("removed profile `{name}`"),
-            );
+            let (payload, text) = removed(&name, &gone, &kept_for);
+            done(common, payload, &text);
             Ok(())
         }
         ProfilesCommand::Leftovers(args) => leftovers::run(args, host, common),
@@ -430,9 +483,7 @@ fn run_as(
             let name = ProfileName::parse(name)?;
             // Before the look below, which may ask the person. The profile
             // that adopted the sign-in already keeps the name it has.
-            if !host.load()?.contains(&name) {
-                reserved::refuse(&name, host.reserved_names())?;
-            }
+            check_new_name(host, &host.load()?, &name)?;
             let Some(legacy) = host.legacy_credential()? else {
                 return Err(CliError::Usage(format!(
                     "{bin} holds no sign-in from before profiles to adopt"
@@ -460,8 +511,26 @@ fn run_as(
     }
 }
 
+/// The answer to a removal, as JSON and as text. `kept_for`: whose adopted
+/// sign-ins were spared.
+fn removed(name: &ProfileName, gone: &StoredProfile, kept_for: &[&str]) -> (Value, String) {
+    let mut payload = json!({"action": "removed", "name": name.as_str()});
+    let mut text = format!("removed profile `{name}`");
+    if !kept_for.is_empty() {
+        payload["kept_for"] = json!(kept_for);
+        text.push_str(&format!(
+            "; `{}` is the sign-in profile `{}` adopted and stays, also if `{name}` used it too",
+            gone.storage().spared().join("`, `"),
+            kept_for.join("`, `"),
+        ));
+    }
+    (payload, text)
+}
+
 /// `profile-change/v1`: `action` (`added`, `renamed`, `removed`,
-/// `adopted`, `unchanged`), `name`, and `from` for a rename.
+/// `adopted`, `unchanged`), `name`, and `from` for a rename. `kept_for`, on
+/// a removal and only where there is one: the profiles whose adopted sign-in
+/// was kept beside the removed profile's data, and stays.
 pub const CHANGE_SCHEMA: &str = "profile-change";
 
 fn done(common: &CommonArgs, payload: Value, text: &str) {

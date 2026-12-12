@@ -140,7 +140,8 @@ impl Profiles {
 
     /// Add `name` with no settings and a new [`StorageName`], so it starts
     /// signed out whatever an earlier profile of that name left. `false` when
-    /// it was there already, its settings and sign-in kept.
+    /// it was there already, its settings and sign-in kept. Does not check for
+    /// a reserved name: [`command::check_new_name`] does.
     ///
     /// # Panics
     /// When the operating system has no randomness to give, as
@@ -215,11 +216,30 @@ impl Profiles {
             ))
             .with_remedy("delete the entry that was added by hand from the config file"));
         }
+        let spared: Vec<String> = self
+            .adopted_under(name, &storage)
+            .map(|(_, entry)| entry.to_string())
+            .collect();
         Ok(StoredProfile {
             name: name.clone(),
-            storage,
+            storage: storage.sparing(spared),
             legacy: self.legacy_credential(name).map(str::to_string),
         })
+    }
+
+    /// Each profile but `name` whose adopted sign-in is kept under `storage`,
+    /// and that vault entry. `name`'s own data is there too, so deleting all of it
+    /// would sign the other one out ([`StorageName::spared`]).
+    fn adopted_under<'a>(
+        &'a self,
+        name: &'a ProfileName,
+        storage: &StorageName,
+    ) -> impl Iterator<Item = (&'a ProfileName, &'a str)> + use<'a> {
+        let prefix = storage.entry("");
+        self.names()
+            .filter(move |other| *other != name)
+            .filter_map(|other| Some((other, self.legacy_credential(other)?)))
+            .filter(move |(_, entry)| entry.starts_with(&prefix))
     }
 
     /// The name `stored`'s profile has now, or an error (exit 1) when it was

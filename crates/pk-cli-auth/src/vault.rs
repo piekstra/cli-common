@@ -909,10 +909,43 @@ impl Vault {
     ///
     /// A profile from before v0.53.0 can be stored as `drive`, where
     /// `pk-cli-drive` keeps its sign-ins: those stay ([`is_library_entry`]).
-    /// For a name the CLI itself uses for something else, `profiles remove`
-    /// calls `ProfileHost::remove_beside_reserved` and not this.
+    /// The sign-in another profile adopted stays too, when `storage` is the
+    /// one `Profiles::stored` gave ([`StorageName::spared`]).
+    ///
+    /// Not under a name the CLI itself uses for something else
+    /// (`ProfileHost::reserved_names`), which this does not know: it would
+    /// delete `client/secret` with a profile stored as `client`. `profiles
+    /// remove` calls `ProfileHost::remove_beside_reserved` there. And so not
+    /// in `auth logout --forget`, which can run as such a profile: that names
+    /// its entries, with [`remove_entries`](Self::remove_entries).
     pub fn remove_profile(&self, storage: &StorageName) -> Result<ProfileRemoval, CliError> {
         self.remove_profile_except(storage, |_| false)
+    }
+
+    /// Delete the entries `entries` of the profile stored as `storage`, each
+    /// `<storage name>/<entry>`, and nothing else: for `auth logout --forget`,
+    /// given every entry the CLI keeps for a profile's sign-in (`&["session",
+    /// "credential"]`). How many there were. Unlike
+    /// [`remove_profile`](Self::remove_profile) it needs no key, and it is
+    /// safe for a profile stored under a name the CLI also uses for something
+    /// else (`ProfileHost::reserved_names`), as long as `entries` does not
+    /// name that. The sign-in another profile adopted stays
+    /// ([`StorageName::spared`]), as do `pk-cli-drive`'s entries. A CLI whose
+    /// entries have no fixed names uses
+    /// [`remove_profile_except`](Self::remove_profile_except).
+    pub fn remove_entries(
+        &self,
+        storage: &StorageName,
+        entries: &[&str],
+    ) -> Result<usize, CliError> {
+        let mut removed = 0;
+        for entry in entries {
+            let name = storage.entry(entry);
+            if !spared(storage, &name) && self.delete(&name)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// [`remove_profile`](Self::remove_profile), leaving each entry `keep`
@@ -931,7 +964,7 @@ impl Vault {
         for name in &listing.names {
             let own = name
                 .strip_prefix(&prefix)
-                .is_some_and(|entry| !is_library_entry(name) && !keep(entry));
+                .is_some_and(|entry| !spared(storage, name) && !keep(entry));
             if own && self.delete(name)? {
                 removed += 1;
             }
@@ -998,7 +1031,7 @@ impl Vault {
     /// answers `false`.
     ///
     /// For `auth logout --forget` with profiles: delete the profile's own
-    /// entries, then call this. It looks at the entry files and not at a
+    /// entries ([`remove_entries`](Self::remove_entries)), then call this. It looks at the entry files and not at a
     /// list of profiles, so an entry no configured profile has (another
     /// `--config`'s, one an interrupted removal left, one that does not
     /// decrypt) keeps the key it needs.
@@ -1522,6 +1555,12 @@ fn lost(vault: &str) -> CliError {
     ))
     .because(KEY_UNUSABLE)
     .with_remedy(REMEDY_CLEAR)
+}
+
+/// Whether the entry `name`, under `storage`, is known not to be the
+/// profile's: `pk-cli-drive`'s, or a sign-in another profile adopted.
+fn spared(storage: &StorageName, name: &str) -> bool {
+    is_library_entry(name) || storage.spared().iter().any(|s| s == name)
 }
 
 fn bad_key() -> CliError {

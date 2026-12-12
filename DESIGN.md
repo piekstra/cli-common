@@ -1319,7 +1319,7 @@ no command ever acts on "whatever is configured".
 |---|---|
 | The flag | `pk_cli_config::profile::ProfileArg`, `#[command(flatten)]` beside `CommonArgs`: global `--profile <NAME>`, no `env`, no default. A CLI with another sign-in command, or with commands that read an account without the flag, flattens `ProfileFlag<H>` with its own `FlagHelp` instead. `FlagHelp::SIGN_IN` is the one place the sign-in command is written: `--help` shows it, and `profiles add` fills in its `<NAME>` |
 | The check | `ProfileArg::require(&config.profiles, BIN)` (or `profile::require`) at the top of every command that touches an account, before any keychain or network work, so a missing flag never raises a keychain dialog |
-| The subcommand | `pk_cli_config::profile::command::{ProfilesCommand, run}`: `profiles list` (`profile-list/v1`), `add <NAME>`, `rename <FROM> <TO>`, `remove <NAME>` (asks; `--force`; exit 6 when it cannot ask), `adopt <NAME>`; `leftovers`, below; results are `profile-change/v1` (`action`, `name`, `from` on a rename). A CLI that had profiles from its first release uses `ProfilesWithoutAdopt`, `run_without_adopt` and `require_without_adopt`, and no message names `adopt`. The CLI implements `ProfileHost`: load and save its config's `profiles`; `update`, which is required: a host over a `ConfigStore` file calls `update_in(store, \|cfg: &mut Config\| &mut cfg.profiles, change)`, the locked one, and only an in-memory test double calls `update_unlocked`; `type Help`, the `FlagHelp` its flag is declared with; and `remove_data`, which deletes what it keeps for a profile and then drops the config entry |
+| The subcommand | `pk_cli_config::profile::command::{ProfilesCommand, run}`: `profiles list` (`profile-list/v1`), `add <NAME>`, `rename <FROM> <TO>`, `remove <NAME>` (asks; `--force`; exit 6 when it cannot ask), `adopt <NAME>`; `leftovers`, below; results are `profile-change/v1` (`action`, `name`, `from` on a rename, `kept_for` on a removal that left a sign-in another profile adopted: whose). A CLI that had profiles from its first release uses `ProfilesWithoutAdopt`, `run_without_adopt` and `require_without_adopt`, and no message names `adopt`. The CLI implements `ProfileHost`: load and save its config's `profiles`; `update`, which is required: a host over a `ConfigStore` file calls `update_in(store, \|cfg: &mut Config\| &mut cfg.profiles, change)`, the locked one, and only an in-memory test double calls `update_unlocked`; `type Help`, the `FlagHelp` its flag is declared with; and `remove_data`, which deletes what it keeps for a profile and then drops the config entry |
 | Storage name | What a CLI keeps for a profile is keyed by the profile's storage name (`StorageName`), never by its name. See below |
 | Where a credential lives | `pk_cli_auth::profile::Slot::of(&profiles, &name, "<entry>")`: the vault entry `<storage name>/<entry>` (one keychain item, the vault's key, for every profile), or, for the profile that adopted the pre-profiles sign-in, the keychain item it always used. It is an error for a profile that is not configured or whose storage name is damaged or another's, so neither reads as signed out and neither has a slot to write to |
 | Writing config | A command that writes config, a per-profile setting included, calls `ConfigStore::update(\|cfg\| …)` and never `load` then `save` across a network or keychain call. `update` takes an OS advisory lock (`pk_cli_core::lock_file`, `File::lock`), loads the file under it, applies the closure, saves atomically only when the closure returns `Ok` and changed something, and releases the lock. The kernel drops the lock when its holder dies, so it cannot go stale. A contender retries every 25 ms for 10 s (`with_lock_wait`), then fails with exit 5 (retry), naming the lock file in the error and in its `lsof` remedy, having changed nothing. The slow work (a provider call, a keychain read) runs first, outside the lock; the closure re-checks what it relied on. A bare `save` takes no lock |
@@ -1398,18 +1398,34 @@ profiles when it is a vault entry with a `/`.
 
 - `add`, `adopt` and `rename` refuse a reserved name for a profile (exit 2).
   One that has such a name already, from before v0.55.0, keeps working and can
-  be renamed away. It cannot be renamed back.
+  be renamed away. It cannot be renamed back. A command of the CLI's own that
+  makes a profile (`profiles migrate <NAME>`) calls
+  `profile::command::check_new_name(&host, &profiles, &name)`, the same check
+  and error as `add`: `Profiles::add` itself does not check.
 - A profile from before v0.53.0 is stored under its own name, also after a
   rename, so one can be stored under a reserved name. Removing it never deletes
   what is not its own. Under `drive`, `Vault::remove_profile` leaves exactly
   `pk-cli-drive`'s entries (`is_library_entry`). Under a name the CLI reserved,
   `profiles remove` calls `ProfileHost::remove_beside_reserved`, not
   `remove_data`. Its default refuses (exit 1) with nothing removed, and names
-  the way by hand: `auth logout --forget` for the sign-in alone, then the
-  profile's entry deleted from the config file. A CLI that can tell its entries
-  apart implements it with `Vault::remove_profile_except`.
-- A profile stored where the sign-in another profile adopted is kept is not
-  removed either (exit 1).
+  the way by hand: `auth logout --forget`, then the profile's entry deleted
+  from the config file, then `profiles leftovers` for its browser profile and
+  files. Any other vault entry the profile had under that name stays, and no
+  command lists it. So a CLI that keeps more than a sign-in for a profile
+  implements it, with `Vault::remove_profile_except`.
+- **`auth logout --forget` deletes the profile's entries by name**, with
+  `Vault::remove_entries(stored.storage(), &["session", …])`, never with
+  `Vault::remove_profile`: it can run as a profile stored under a reserved
+  name, and `remove_profile` does not know the CLI's, so it would delete
+  `client/secret` too. A CLI whose entries have no fixed names uses
+  `remove_profile_except`, with the check `remove_beside_reserved` uses.
+- A profile can be stored where the sign-in another profile adopted is kept
+  (`work`, and the entry `work/signin`). Its removal deletes the rest and leaves
+  that entry, even if it was the removed profile's own sign-in too, and says
+  so. The storage name `Profiles::stored` gives carries the entry
+  (`StorageName::spared`), and `remove_profile`, `remove_profile_except` and
+  `remove_entries` leave it. `Vault::delete` does not, so `remove_data` deletes
+  by name with `remove_entries`.
 - `profiles leftovers` leaves out `pk-cli-drive`'s entries, and every entry
   under a name the CLI reserved. A browser profile or a file under such a name
   was an earlier profile's, so it is listed, with `entries` 0, and removed
@@ -1442,16 +1458,23 @@ back the copy of the config file made before the first `add`, `adopt` or
 `rename` on v0.53.0 or later. With that copy, **a profile added since is not
 there and needs a new sign-in**, and one removed since is listed with no
 sign-in. Without a copy, removing every profile added or adopted since, and
-renaming the others back, makes the file readable again (a profile that had a
-reserved name cannot be renamed back to it, so put back its `profiles` key by
-hand). **Removing an adopted
-profile deletes the sign-in from before profiles**, which adoption had left
-where it was, so it then has to be signed in again on the older release; where
+renaming the others back, makes the file readable again. A profile that had a
+reserved name cannot be renamed back to it; do that last, by hand, below.
+**Removing an adopted profile deletes the sign-in from before profiles**,
+which adoption had left where it was, so it then has to be signed in again on the older release; where
 there is a copy of the config from before the adoption, put that back instead
 to keep it. A release from before profiles does not look
 at `profiles` and reads the file as it is, so going back to the adopted
 sign-in works as before; but if it writes the config it drops `profiles`,
 and each profile then has to be added or adopted again.
+
+To put a reserved name back by hand, in the config file's `profiles`:
+
+1. Rename the profile's key to the name it had, which is its `storage_name`.
+2. Delete `storage_name` from its entry.
+3. When no entry has a `storage_name` any more, delete the first entry, whose
+   key is `this file was written by a newer version of this program; …`. The
+   older release refuses the file until then.
 
 **Migrating a CLI that had one implicit account.** Adoption is an
 upgrade, not a rename of anything in the keychain:

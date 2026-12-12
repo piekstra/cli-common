@@ -13,7 +13,7 @@ use pk_cli_core::{confirm, output, CliError, CommonArgs};
 use serde::{Deserialize, Serialize};
 
 use super::command::ProfileHost;
-use super::{ProfileName, Profiles, StorageName, LEGACY_KEY};
+use super::{reserved, ProfileName, Profiles, StorageName, LEGACY_KEY};
 
 /// The `profiles leftovers` flags. The key's are `auth key`'s: listing a
 /// vault's entries reads its key, which on macOS may raise a dialog, at most
@@ -169,7 +169,7 @@ impl Leftovers {
     /// profile or a file under it is an earlier profile's and still listed.
     /// [`run`](super::command::run) has reserved
     /// [`ProfileHost::reserved_names`] already, and one reserved here must be
-    /// among them.
+    /// among them, unless the library reserves it (`drive`).
     pub fn reserve(&mut self, prefix: &str) {
         self.reserved.insert(prefix.to_string());
     }
@@ -307,7 +307,10 @@ fn look(args: &LeftoversArgs, host: &impl ProfileHost) -> Result<Leftovers, CliE
     // One left out of `reserved_names` is not protected from `profiles
     // remove`, so it fails the CLI's tests.
     debug_assert!(
-        found.reserved.iter().all(|r| own.contains(&r.as_str())),
+        found
+            .reserved
+            .iter()
+            .all(|r| reserved::is_library(r) || own.contains(&r.as_str())),
         "`leftovers` reserves {:?}; name each in `ProfileHost::reserved_names`",
         found.reserved
     );

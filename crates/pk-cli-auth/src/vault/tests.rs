@@ -1057,3 +1057,30 @@ fn a_removed_profile_leaves_what_the_cli_keeps_beside_it() {
         ["client/secret", "drive/work/client", "drive/work/token"]
     );
 }
+
+#[test]
+fn entries_removed_by_name_need_no_key_and_spare_what_another_owns() {
+    let tmp = TempDir::new();
+    let keys = Arc::new(MemoryKeys::new());
+    let vault = tmp.vault_with(&keys);
+    let all = [
+        "client/secret",
+        "client/session",
+        "client/signin",
+        "drive/work/token",
+    ];
+    for entry in all {
+        vault.put(entry, &secret("x")).unwrap();
+    }
+    let adopted = storage("client").sparing(["client/signin".to_string()]);
+    let reads = keys.reads();
+    let named = ["session", "signin", "nothing"];
+    assert_eq!(vault.remove_entries(&adopted, &named).unwrap(), 1);
+    let drive = storage("drive");
+    assert_eq!(vault.remove_entries(&drive, &["work/token"]).unwrap(), 0);
+    assert_eq!(keys.reads(), reads);
+    assert_eq!(
+        vault.names().unwrap(),
+        ["client/secret", "client/signin", "drive/work/token"]
+    );
+}

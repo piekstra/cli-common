@@ -10,7 +10,7 @@
 
 use pk_cli_core::CliError;
 
-use super::{ProfileName, Profiles, StoredProfile};
+use super::{ProfileName, StoredProfile};
 
 /// Reserved in every CLI: `pk-cli-drive` keeps `drive/<its own profile>/…`.
 const LIBRARY: [&str; 1] = ["drive"];
@@ -33,7 +33,7 @@ pub fn is_library_entry(entry: &str) -> bool {
 ///
 /// [`ProfileHost::reserved_names`]: super::command::ProfileHost::reserved_names
 pub(super) fn refuse(name: &ProfileName, own: &[&str]) -> Result<(), CliError> {
-    if !LIBRARY.iter().chain(own).any(|r| *r == name.as_str()) {
+    if !is_library(name.as_str()) && !own.contains(&name.as_str()) {
         return Ok(());
     }
     Err(CliError::Usage(format!(
@@ -43,34 +43,13 @@ pub(super) fn refuse(name: &ProfileName, own: &[&str]) -> Result<(), CliError> {
     .with_remedy("choose another name"))
 }
 
-/// Refuse to remove `gone` when the sign-in another profile adopted is kept
-/// under its storage name: removing it would delete that profile's too.
-pub(super) fn refuse_adopted_by_another(
-    profiles: &Profiles,
-    gone: &StoredProfile,
-) -> Result<(), CliError> {
-    let prefix = gone.storage().entry("");
-    let other = profiles.names().find(|other| {
-        *other != gone.name()
-            && profiles
-                .legacy_credential(other)
-                .is_some_and(|entry| entry.starts_with(&prefix))
-    });
-    let Some(other) = other else {
-        return Ok(());
-    };
-    let name = gone.name();
-    Err(CliError::Other(format!(
-        "the sign-in of profile `{other}` is kept under `{prefix}`, where profile `{name}` is \
-         stored, so removing `{name}` would delete it; nothing was removed"
-    ))
-    .with_remedy(format!(
-        "to take `{name}` off the list and keep every sign-in, delete its entry from `profiles` \
-         in the config file"
-    )))
+/// Whether the library reserves `name` itself, so a CLI need not.
+pub(super) fn is_library(name: &str) -> bool {
+    LIBRARY.contains(&name)
 }
 
-/// Why a profile stored under a name the CLI reserved is not removed.
+/// Why a profile stored under a name the CLI reserved is not removed, and how
+/// to do it by hand with what that leaves.
 pub(super) fn not_told_apart(bin: &str, gone: &StoredProfile) -> CliError {
     let (name, storage) = (gone.name(), gone.storage());
     CliError::Other(format!(
@@ -78,8 +57,10 @@ pub(super) fn not_told_apart(bin: &str, gone: &StoredProfile) -> CliError {
          profile's, and it cannot tell them apart; nothing was removed"
     ))
     .with_remedy(format!(
-        "delete its sign-in alone with `{bin} auth logout --profile {name} --forget`, then delete \
-         its entry from `profiles` in the config file"
+        "delete its sign-in with `{bin} auth logout --profile {name} --forget`, then its entry \
+         from `profiles` in the config file; `{bin} profiles leftovers` then lists its browser \
+         profile and files, if any are left. Any other vault entry it has under `{storage}/` is \
+         not removed, and no command lists it"
     ))
 }
 

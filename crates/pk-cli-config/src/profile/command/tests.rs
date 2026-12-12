@@ -20,7 +20,7 @@ struct Host {
     /// The host removes a profile stored as a reserved name itself.
     tells_apart: bool,
     /// `leftovers` reserves a name `reserved_names` leaves out.
-    undeclared: bool,
+    undeclared: Option<&'static str>,
     during: RefCell<Option<Concurrent>>,
 }
 
@@ -85,8 +85,8 @@ impl ProfileHost for Host {
         for kept in self.kept.borrow().iter() {
             found.entry(StorageName::parse(kept).unwrap());
         }
-        if self.undeclared {
-            found.reserve("ledger");
+        if let Some(name) = self.undeclared {
+            found.reserve(name);
         }
         // The question is answered after this and before `remove_leftover`.
         self.concurrent_write();
@@ -629,9 +629,103 @@ fn a_host_that_tells_its_own_entries_apart_removes_the_profile() {
 #[should_panic(expected = "reserved_names")]
 fn a_name_leftovers_reserves_is_in_reserved_names() {
     let host = Host {
-        undeclared: true,
+        undeclared: Some("ledger"),
         ..Host::default()
     };
     let list = ProfilesCommand::Leftovers(LeftoversArgs::default());
     let _ = run(&list, &host, &quiet_json());
+}
+
+/// The library's own reserved name need not be declared.
+#[test]
+fn drive_is_reserved_without_being_declared() {
+    let host = Host {
+        undeclared: Some("drive"),
+        ..Host::default()
+    };
+    let list = ProfilesCommand::Leftovers(LeftoversArgs::default());
+    run(&list, &host, &quiet_json()).unwrap();
+}
+
+#[test]
+fn the_help_for_a_new_name_says_some_are_reserved() {
+    use clap::CommandFactory;
+    #[derive(clap::Parser)]
+    struct With {
+        #[command(subcommand)]
+        _cmd: ProfilesCommand,
+    }
+    #[derive(clap::Parser)]
+    struct Without {
+        #[command(subcommand)]
+        _cmd: ProfilesWithoutAdopt,
+    }
+    for (mut cli, commands) in [
+        (With::command(), &["add", "rename", "adopt"][..]),
+        (Without::command(), &["add", "rename"][..]),
+    ] {
+        for name in commands {
+            let help = cli.find_subcommand_mut(name).unwrap().render_long_help();
+            let help = help.to_string();
+            let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(help.contains("such as `drive`"), "{name}: {help}");
+        }
+    }
+}
+
+/// What `remove_data` is given spares it, so `Vault::remove_profile` does.
+#[test]
+fn a_removal_knows_the_sign_in_another_profile_adopted_beside_it() {
+    let host = Host::default();
+    *host.profiles.borrow_mut() =
+        serde_json::from_str(r#"{"work":{},"owner1":{"legacy_credential":"work/signin"}}"#)
+            .unwrap();
+    remove(&host, "work").unwrap();
+    let gone = host.removed.borrow()[0].clone();
+    assert_eq!(gone.storage().spared(), ["work/signin"]);
+    let (json, text) = removed(&n("work"), &gone, &["owner1"]);
+    assert_eq!(
+        json,
+        json!({"action": "removed", "name": "work", "kept_for": ["owner1"]})
+    );
+    assert_eq!(
+        text,
+        "removed profile `work`; `work/signin` is the sign-in profile `owner1` adopted and \
+         stays, also if `work` used it too"
+    );
+    let (json, text) = removed(&n("work"), &gone, &[]);
+    assert_eq!(json, json!({"action": "removed", "name": "work"}));
+    assert_eq!(text, "removed profile `work`");
+    assert_eq!(names(&host), ["owner1"]);
+}
+
+/// `<bin> profiles migrate <NAME>`, a command of the CLI's own.
+fn migrate(host: &Host, name: &str) -> Result<(), CliError> {
+    let name = ProfileName::parse(name)?;
+    check_new_name(host, &host.load()?, &name)?;
+    host.update(&mut |profiles| {
+        check_new_name(host, profiles, &name)?;
+        profiles.add(name.clone());
+        Ok(())
+    })
+}
+
+#[test]
+fn a_command_of_the_cli_s_own_refuses_a_reserved_name_as_add_does() {
+    let host = Host::default();
+    for reserved in ["drive", "client", "upload"] {
+        let add = ProfilesCommand::Add {
+            name: reserved.into(),
+        };
+        let by_add = run(&add, &host, &quiet_json()).unwrap_err();
+        let err = migrate(&host, reserved).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(err.to_json(), by_add.to_json());
+    }
+    assert!(names(&host).is_empty());
+    migrate(&host, "adult1").unwrap();
+    // One that has the name already keeps it.
+    *host.profiles.borrow_mut() = serde_json::from_str(r#"{"drive":{}}"#).unwrap();
+    migrate(&host, "drive").unwrap();
+    assert_eq!(names(&host), ["drive"]);
 }
