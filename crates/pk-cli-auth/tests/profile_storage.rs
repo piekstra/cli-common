@@ -5,14 +5,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pk_cli_auth::profile::{store_signin, Slot};
+use pk_cli_auth::profile::{store_signin, vault_leftovers, Slot};
 use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::{MemoryKeys, Vault};
 use pk_cli_config::profile::command::{
     run, update_in, Change, DropEntry, ProfileHost, ProfilesCommand,
 };
+use pk_cli_config::profile::leftovers::{Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{
-    require, DefaultHelp, ProfileName, Profiles, StoredProfile, NEWER_KEY,
+    require, DefaultHelp, ProfileName, Profiles, StorageName, StoredProfile, NEWER_KEY,
 };
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, CommonArgs};
@@ -103,6 +104,15 @@ impl ProfileHost for Cli<'_> {
                 || self.machine.vault.remove_profile(gone.storage()),
                 drop_entry,
             )
+            .map(drop)
+    }
+    fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
+        vault_leftovers(&self.machine.vault, args, &[], found)
+    }
+    fn remove_leftover(&self, storage: &StorageName) -> Result<(), CliError> {
+        self.machine
+            .lock()
+            .forget(|| self.machine.vault.remove_profile(storage))
             .map(drop)
     }
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {
@@ -338,6 +348,12 @@ fn what_is_left_behind_is_never_attached_to_a_new_profile() {
     assert_eq!(cli.whose("adult1"), None);
     cli.remove("adult1");
     assert_eq!(machine.vault.names().unwrap().len(), 1);
+    cli.profiles(ProfilesCommand::Leftovers(LeftoversArgs {
+        delete: Some(gone.storage().to_string()),
+        force: true,
+        ..LeftoversArgs::default()
+    }));
+    assert!(machine.vault.names().unwrap().is_empty());
 }
 
 #[test]

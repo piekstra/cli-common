@@ -41,6 +41,7 @@ use pk_cli_auth::vault::KeyStore;
 use pk_cli_auth::{key, AuthStatus, KeyArgs, LoginArgs, LogoutArgs, SetCredentialArgs};
 use pk_cli_browser::{BrowserArgs, BrowserError, Capture, Captured, Confirm, HostRule, Launch};
 use pk_cli_config::profile::command::{update_in, Change, DropEntry, ProfileHost, ProfilesCommand};
+use pk_cli_config::profile::leftovers::{Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{
     DefaultHelp, FlagHelp, ProfileArg, Profiles, StorageName, StoredProfile,
 };
@@ -92,7 +93,7 @@ enum Command {
     #[command(subcommand)]
     Auth(AuthCmd),
     /// The profiles (one account each) this CLI keeps: list, add, rename,
-    /// remove, adopt.
+    /// remove, adopt, and what earlier ones left behind.
     #[command(subcommand)]
     Profiles(ProfilesCommand),
     /// Non-secret settings.
@@ -382,6 +383,8 @@ struct Host<'a> {
     /// Removes the browser profile kept for a profile: under the per-user
     /// data dir in the binary, under a temp root in the tests.
     forget_browser: &'a dyn Fn(&StorageName) -> Result<bool, BrowserError>,
+    /// The storage names a browser profile is kept under, from the same place.
+    browsers: &'a dyn Fn() -> Result<Vec<StorageName>, BrowserError>,
 }
 
 impl ProfileHost for Host<'_> {
@@ -412,6 +415,18 @@ impl ProfileHost for Host<'_> {
             || self.creds.delete(&account),
             drop_entry,
         )?;
+        Ok(())
+    }
+    /// The browser profiles alone: a keychain cannot list its items. A CLI
+    /// with a vault calls `pk_cli_auth::profile::vault_leftovers` too.
+    fn leftovers(&self, _: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
+        for storage in (self.browsers)()? {
+            found.browser_profile(storage);
+        }
+        Ok(())
+    }
+    fn remove_leftover(&self, storage: &StorageName) -> Result<(), CliError> {
+        (self.forget_browser)(storage)?;
         Ok(())
     }
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {
@@ -503,6 +518,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 creds: &creds,
                 lock: &|| RefreshLock::for_binary(BIN),
                 forget_browser: &|storage| pk_cli_browser::forget_named_profile(BIN, storage),
+                browsers: &|| pk_cli_browser::named_profiles(BIN),
             },
             &cli.common,
         ),
@@ -1057,11 +1073,13 @@ mod tests {
         let forget =
             |storage: &StorageName| pk_cli_browser::forget_named_profile_in(&root, BIN, storage);
         let lock = || Ok(RefreshLock::at(tmp.0.join("refresh.lock")));
+        let browsers = || pk_cli_browser::named_profiles_in(&root, BIN);
         let host = || Host {
             store: &store,
             creds: &keys,
             lock: &lock,
             forget_browser: &forget,
+            browsers: &browsers,
         };
         let run = |cmd: ProfilesCommand| {
             let common = CommonArgs {
@@ -1168,6 +1186,7 @@ mod tests {
             creds: &pk_cli_auth::vault::MemoryKeys::new(),
             lock: &|| Ok(RefreshLock::at(tmp.0.join("refresh.lock"))),
             forget_browser: &forget,
+            browsers: &|| Ok(Vec::new()),
         };
         let common = CommonArgs {
             json: true,
@@ -1225,6 +1244,7 @@ mod tests {
                         creds: &keys,
                         lock: &|| Ok(RefreshLock::at(lock_dir.join("refresh.lock"))),
                         forget_browser: &|_| Ok(false),
+                        browsers: &|| Ok(Vec::new()),
                     };
                     let common = CommonArgs {
                         json: true,

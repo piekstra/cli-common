@@ -22,6 +22,8 @@
 //!   ask), removes what the CLI keeps ([`ProfileHost::remove_data`]), then
 //!   the config entry. Stopped in between, the profile is still listed and
 //!   the same command finishes it.
+//! - `leftovers` lists what is kept under storage names no profile of this
+//!   config has, and deletes one on request ([`leftovers`]).
 //! - `adopt <NAME>` names the sign-in a CLI kept before it had profiles
 //!   ([`ProfileHost::legacy_credential`]) as profile `<NAME>`, leaving the
 //!   credential where it is. A CLI that had profiles from the start uses
@@ -39,7 +41,8 @@ use pk_cli_core::{confirm, output, CliError, CommonArgs};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
-use super::{FlagHelp, ProfileName, Profiles, StoredProfile};
+use super::leftovers::{self, Leftovers, LeftoversArgs};
+use super::{FlagHelp, ProfileName, Profiles, StorageName, StoredProfile};
 use crate::ConfigStore;
 
 /// `<bin> profiles …`.
@@ -71,6 +74,9 @@ pub enum ProfilesCommand {
         #[arg(long)]
         force: bool,
     },
+    /// What is kept on this machine under storage names no profile of this
+    /// config has (profile-leftovers/v1), and deleting it by that name.
+    Leftovers(LeftoversArgs),
     /// Name the sign-in this CLI kept before it had profiles as profile
     /// <NAME>. The credential stays where it is, so the keychain asks for
     /// nothing new.
@@ -109,6 +115,9 @@ pub enum ProfilesWithoutAdopt {
         #[arg(long)]
         force: bool,
     },
+    /// What is kept on this machine under storage names no profile of this
+    /// config has (profile-leftovers/v1), and deleting it by that name.
+    Leftovers(LeftoversArgs),
 }
 
 impl From<&ProfilesWithoutAdopt> for ProfilesCommand {
@@ -118,6 +127,7 @@ impl From<&ProfilesWithoutAdopt> for ProfilesCommand {
             ProfilesWithoutAdopt::Add { name } => Self::Add { name },
             ProfilesWithoutAdopt::Rename { from, to } => Self::Rename { from, to },
             ProfilesWithoutAdopt::Remove { name, force } => Self::Remove { name, force },
+            ProfilesWithoutAdopt::Leftovers(args) => Self::Leftovers(args),
         }
     }
 }
@@ -185,6 +195,19 @@ pub trait ProfileHost {
         let _ = gone;
         drop_entry()
     }
+
+    /// Name every storage name the CLI keeps something under to `found`,
+    /// which leaves out the ones this config's profiles have:
+    /// `pk_cli_auth::profile::vault_leftovers` does a vault's, and
+    /// `pk_cli_browser::named_profiles` gives the browser profiles'. `args`
+    /// says what the read of a vault's key may ask of a person. Required, so
+    /// that a CLI never reports nothing left when it did not look.
+    fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError>;
+
+    /// Delete everything the CLI keeps under `storage`, which no profile of
+    /// this config has, with the same calls [`ProfileHost::remove_data`]
+    /// makes. `profiles leftovers --delete` has asked already.
+    fn remove_leftover(&self, storage: &StorageName) -> Result<(), CliError>;
 
     /// Where the CLI kept its one sign-in before it had profiles (a keychain
     /// account, a vault entry), when it holds one; `None` when it holds none
@@ -293,7 +316,9 @@ fn run_as(
                 common,
                 json!({"action": "added", "name": name.as_str()}),
                 &format!(
-                    "added profile `{name}`, signed out; sign it in with `{bin} {}`",
+                    "added profile `{name}`, signed out; sign it in with `{bin} {}`. What an \
+                     earlier profile or config left is not used: `{bin} profiles leftovers` \
+                     lists it",
                     sign_in(host, &name)
                 ),
             );
@@ -346,6 +371,7 @@ fn run_as(
             );
             Ok(())
         }
+        ProfilesCommand::Leftovers(args) => leftovers::run(args, host, common),
         ProfilesCommand::Adopt { name } => {
             let name = ProfileName::parse(name)?;
             let Some(legacy) = host.legacy_credential()? else {
@@ -387,7 +413,7 @@ fn done(common: &CommonArgs, payload: Value, text: &str) {
     });
 }
 
-fn encode(e: serde_json::Error) -> CliError {
+pub(super) fn encode(e: serde_json::Error) -> CliError {
     CliError::Other(format!("encoding the profile list: {e}"))
 }
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.54.0 — 2026-12-12
+
+- **`profiles leftovers`** lists what is kept on this machine under storage names no profile of
+  this config has (`profile-leftovers/v1`), and `--delete <STORAGE_NAME>` deletes one after asking
+  (`--force`; exit 6 when it cannot ask). It warns that another `--config` may have a profile
+  stored there. Listing reads the vault's key under `auth key`'s rules: `--no-dialog`, `--wait`.
+  `profiles add` names it.
+  It refuses a storage name a profile uses and an adopted sign-in's vault prefix, and refuses
+  altogether (exit 1) while a profile's `storage_name` or `legacy_credential` does not read. A
+  keychain item cannot be listed, so it does not find one an adopted profile left.
+- **Breaking: `ProfileHost` has two more required methods**, so no CLI reports nothing left without
+  looking. `leftovers(&self, args, found)` calls `pk_cli_auth::profile::vault_leftovers(&vault,
+  args, &["upload"], found)`, whose list is the first part of the CLI's own vault entries that
+  belong to no profile, and `found.browser_profile(…)` for each of
+  `pk_cli_browser::named_profiles(BIN)`. `remove_leftover(&self, storage)` deletes with the calls
+  `remove_data` makes, in `RefreshLock::forget`.
+- New `pk_cli_browser::named_profiles` (and `named_profiles_in`, for tests).
+
 ## v0.53.0 — 2026-12-12
 
 - **A profile's data is keyed by a storage name that never changes, so `profiles rename` is one

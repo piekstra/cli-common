@@ -18,14 +18,17 @@
 //! from a [`ProfileName`]. An entry [`Slot`] does not cover is
 //! `profiles.stored(&name)?.storage().entry("<entry>")`.
 
+use std::time::Duration;
+
 use pk_cli_config::profile::command::DropEntry;
+use pk_cli_config::profile::leftovers::{Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_core::CliError;
 use pk_cli_secrets::CredentialStore;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::refresh_lock::RefreshLock;
-use crate::vault::Vault;
+use crate::vault::{QuietLoad, Vault};
 
 /// Where one profile's credential lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,6 +214,54 @@ pub fn remove_with_browser<T, E: Into<CliError>>(
         forget_browser(gone.storage()).map_err(Into::into)?;
         drop_entry()
     })
+}
+
+/// What other crates keep in a CLI's vault under a first part that is no
+/// storage name: `pk-cli-drive`'s `drive/<its own profile>/…`.
+const SHARED_PREFIXES: [&str; 1] = ["drive"];
+
+/// The vault's part of `profiles leftovers`: every entry `<storage name>/…`.
+/// `not_profiles` is the first part of the CLI's own entries that belong to
+/// no profile: an upload ledger from before profiles (`upload`), or the
+/// sign-in from before profiles while no profile has adopted it. An entry
+/// with no `/`, or whose first part is no storage name (`_shared/…`), is left
+/// out already.
+///
+/// Reading the names needs the vault's key, so `args` is obeyed as `auth key`
+/// obeys it: `--no-dialog` fails with exit 3 rather than ask, `--wait` bounds
+/// the one read that may ask, and no read is tried twice. An empty vault
+/// reads nothing that could ask.
+pub fn vault_leftovers(
+    vault: &Vault,
+    args: &LeftoversArgs,
+    not_profiles: &[&str],
+    found: &mut Leftovers,
+) -> Result<(), CliError> {
+    let failure = if args.no_dialog {
+        match vault.load_key_quietly()? {
+            // Nothing is stored, which is all that is asked here.
+            QuietLoad::EmptyLocked => None,
+            other => other.failure(),
+        }
+    } else if let Some(seconds) = args.wait {
+        vault.load_key(Duration::from_secs(seconds))?.failure()
+    } else {
+        None
+    };
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    let listing = vault.list()?;
+    for (first, _) in listing.names.iter().filter_map(|n| n.split_once('/')) {
+        if SHARED_PREFIXES.contains(&first) || not_profiles.contains(&first) {
+            continue;
+        }
+        if let Ok(storage) = StorageName::parse(first) {
+            found.entry(storage);
+        }
+    }
+    found.unreadable(listing.unreadable.len());
+    Ok(())
 }
 
 #[cfg(test)]

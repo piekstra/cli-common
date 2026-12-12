@@ -14,6 +14,8 @@ struct Host {
     /// `remove_data` never runs `drop_entry`.
     forgets_to_drop: bool,
     saves: Cell<usize>,
+    /// The storage name of each thing the CLI keeps.
+    kept: RefCell<Vec<String>>,
     during: RefCell<Option<Concurrent>>,
 }
 
@@ -60,6 +62,16 @@ impl ProfileHost for Host {
             return Ok(());
         }
         drop_entry()
+    }
+    fn leftovers(&self, _: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
+        for kept in self.kept.borrow().iter() {
+            found.entry(StorageName::parse(kept).unwrap());
+        }
+        Ok(())
+    }
+    fn remove_leftover(&self, storage: &StorageName) -> Result<(), CliError> {
+        self.kept.borrow_mut().retain(|k| k != storage.as_str());
+        Ok(())
     }
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {
         Ok(self.legacy.clone())
@@ -402,4 +414,91 @@ fn the_unlocked_update_saves_only_a_change() {
     )
     .is_err());
     assert_eq!(host.saves.get(), 2);
+}
+
+#[test]
+fn leftovers_are_what_no_profile_has_and_go_only_by_name_on_request() {
+    let host = Host::default();
+    add(&host, "work");
+    host.profiles
+        .borrow_mut()
+        .adopt_legacy(n("owner1"), "threads/session")
+        .unwrap();
+    let work = stored(&host, "work").storage().to_string();
+    *host.kept.borrow_mut() = [work.as_str(), "threads", "work.0", "work.0", "old"]
+        .map(String::from)
+        .to_vec();
+    let look = || {
+        let mut found = Leftovers::new(&host.profiles.borrow()).unwrap();
+        host.leftovers(&LeftoversArgs::default(), &mut found)
+            .unwrap();
+        found.browser_profile(StorageName::parse("old").unwrap());
+        found.browser_profile(StorageName::parse(&work).unwrap());
+        serde_json::to_value(found.list()).unwrap()
+    };
+    assert_eq!(
+        look(),
+        json!({
+            "schema": "profile-leftovers/v1",
+            "leftovers": [
+                {"storage_name": "old", "entries": 1, "browser_profile": true},
+                {"storage_name": "work.0", "entries": 2, "browser_profile": false}
+            ],
+            "unreadable": 0
+        })
+    );
+
+    let delete = |storage: &str, force: bool| {
+        let args = LeftoversArgs {
+            delete: Some(storage.into()),
+            force,
+            ..LeftoversArgs::default()
+        };
+        run(&ProfilesCommand::Leftovers(args), &host, &quiet_json())
+    };
+    assert_eq!(delete("work.0", false).unwrap_err().exit_code(), 6);
+    let configured = delete(&work, true).unwrap_err();
+    assert_eq!(configured.exit_code(), 2);
+    assert!(configured.to_string().contains("profile `work`"));
+    let adopted = delete("threads", true).unwrap_err();
+    assert_eq!(adopted.exit_code(), 2);
+    assert!(adopted.to_string().contains("profile `owner1`"));
+    assert_eq!(delete("nobody", true).unwrap_err().exit_code(), 4);
+    assert_eq!(host.kept.borrow().len(), 5);
+    delete("work.0", true).unwrap();
+    assert_eq!(*host.kept.borrow(), [work.as_str(), "threads", "old"]);
+    // Listing deletes nothing.
+    run(
+        &ProfilesCommand::Leftovers(LeftoversArgs::default()),
+        &host,
+        &quiet_json(),
+    )
+    .unwrap();
+    assert_eq!(host.kept.borrow().len(), 3);
+}
+
+/// What a profile keeps whose entry was damaged by hand would look like a
+/// leftover, so nothing is listed or deleted until it is mended.
+#[test]
+fn leftovers_refuse_a_config_with_a_damaged_profile() {
+    for damaged in [
+        r#"{"work":{"storage_name":5}}"#,
+        r#"{"work":{"storage_name":"a/b"}}"#,
+        r#"{"work":{"legacy_credential":5}}"#,
+    ] {
+        let host = Host::default();
+        *host.profiles.borrow_mut() = serde_json::from_str(damaged).unwrap();
+        *host.kept.borrow_mut() = vec!["work.0".into()];
+        for delete in [None, Some("work.0".to_string())] {
+            let args = LeftoversArgs {
+                force: delete.is_some(),
+                delete,
+                ..LeftoversArgs::default()
+            };
+            let err = run(&ProfilesCommand::Leftovers(args), &host, &quiet_json()).unwrap_err();
+            assert_eq!(err.exit_code(), 1);
+            assert!(err.to_string().contains("profile `work`"), "{err}");
+        }
+        assert_eq!(host.kept.borrow().len(), 1);
+    }
 }
