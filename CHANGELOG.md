@@ -36,6 +36,9 @@ where nobody is, typed profile errors, one `auth reset`, and a way back to the r
   `RetryArgs` and `RetryDone` (`auth-retry/v1`) are for `auth retry`. For each CLI that signs in with a stored
   password by itself. An MCP tool says for each of its reasons what the user checks first, in place of
   "sign in and call again".
+  **A CLI that has a copy of this module of its own** deletes it and takes the one
+  here, and drops its own "not sent again before <time>" from the message: `send_password` adds it, so
+  the time would be said twice.
 - `pk_cli_auth::reauth::RunRenewal`: the first renewal of a run that fails is its last. `with_reauth`
   alone renews once for each request, with a stored password each time.
 - `pk_cli_auth::profile::store_signin_or_end` and `browser_signin_or_end`: a session that could not be

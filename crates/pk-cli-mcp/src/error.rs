@@ -264,6 +264,10 @@ impl From<CliError> for ToolError {
                     Some(pk_cli_core::Reason::PasswordRefused) => Some(REFUSED_CHECK),
                     Some(pk_cli_core::Reason::PasswordNeedsPerson) => Some(NEEDS_PERSON_CHECK),
                     Some(pk_cli_core::Reason::PasswordOutcomeUnknown) => {
+                        // A run sends it once more by itself then.
+                        if tool.message.contains(pk_cli_core::error::NOT_SENT_BEFORE) {
+                            return tool.with_fix(WAIT_FIX);
+                        }
                         Some(OUTCOME_UNKNOWN_CHECK)
                     }
                     _ => None,
@@ -298,10 +302,11 @@ const REFUSED_CHECK: &str = "Ask the user to check on the provider's own site wh
      the password was changed";
 const NEEDS_PERSON_CHECK: &str = "Ask the user to sign in on the provider's own site and \
      finish what it asks for, such as a code or a new password";
-/// Only the first try without an answer names a time, and it is in the message.
-const OUTCOME_UNKNOWN_CHECK: &str = "If this names a time, wait until then and call again once; \
-     the user need do nothing. If it names none, ask the user to check that signing in on the \
-     provider's own site works";
+const OUTCOME_UNKNOWN_CHECK: &str = "Ask the user to check that signing in on the provider's own \
+     site works";
+/// For a stored password that a run sends once more by itself.
+const WAIT_FIX: &str = "Wait until the time this names, then call again once. The user need do \
+     nothing";
 
 /// The fix for a key the keychain did not give: the dialog is the person's to
 /// answer, and what is stored is fine.
@@ -488,16 +493,17 @@ mod tests {
     #[test]
     fn each_password_reason_has_its_own_fix() {
         use pk_cli_core::Reason;
-        let text = |reason, server: &Server| {
-            let e = CliError::Auth("not sent again before 10:15".into())
+        let render = |message: &str, reason, server: &Server| {
+            let e = CliError::Auth(message.into())
                 .because(reason)
                 .with_remedy("run `old init`");
             let text = ToolError::from(e).render(server);
-            assert!(text.contains("not sent again before 10:15"), "{text}");
+            assert!(text.contains(message), "{text}");
             assert!(!text.contains("old init"), "{text}");
             assert!(!text.contains("then call the tool again"), "{text}");
             text
         };
+        let text = |reason, server: &Server| render("it was not sent", reason, server);
         let local = server("svc").with_profiles();
         let locked = text(Reason::AccountLocked, &local);
         assert!(locked.contains("unlock it there first"), "{locked}");
@@ -505,7 +511,10 @@ mod tests {
         for (reason, check) in [
             (Reason::PasswordRefused, "whether the password was changed"),
             (Reason::PasswordNeedsPerson, "finish what it asks for"),
-            (Reason::PasswordOutcomeUnknown, "wait until then"),
+            (
+                Reason::PasswordOutcomeUnknown,
+                "signing in on the provider's own site works",
+            ),
         ] {
             let said = text(reason, &local);
             for part in [
@@ -522,7 +531,18 @@ mod tests {
             );
             assert!(hosted.contains("sign in at the host"), "{hosted}");
             assert!(!hosted.contains("`svc auth"), "{hosted}");
+            assert!(!said.contains("Wait until"), "{said}");
         }
+        // With a time named there is one thing to do, and no command.
+        assert_eq!(
+            render(
+                "no answer; the stored password is not sent again before 2026-01-02T03:04:05Z",
+                Reason::PasswordOutcomeUnknown,
+                &local
+            ),
+            "auth: no answer; the stored password is not sent again before 2026-01-02T03:04:05Z. \
+             Wait until the time this names, then call again once. The user need do nothing."
+        );
     }
 
     #[test]

@@ -806,9 +806,11 @@ tell the model not to call again with other arguments, since the profile is none
 The reasons of a stored password that did not sign in (§2.5) tell it not to call again
 before the user has acted: `password_refused` to check whether the password was changed,
 `password_needs_person` to see what the provider asks for, `password_outcome_unknown` to
-wait for the time the message names, if it names one, and each then names `auth retry`
-and `auth login` with the server's profile. `account_locked` names neither: the user
-checks and unlocks the account with the provider first.
+check that signing in on the provider's own site works; each then names `auth retry` and
+`auth login` with the server's profile. `account_locked` names neither: the user checks
+and unlocks the account with the provider first. The exception is a
+`password_outcome_unknown` whose message names a time: wait until then and call once. The
+user need do nothing, and no command is named.
 `key_not_read` asks the user to answer the keychain's dialog with
 Always Allow, then to call again. `account_mismatch` says that the profile may
 be signed in to another account now and to call again once if the user wants
@@ -1445,7 +1447,7 @@ written before the password goes, so that a run that is killed is on record:
 | the provider refused it | `password_refused` | sends nothing, exit 3, until a person stores a password or confirms a retry |
 | it said that the account is locked | `account_locked` | the same |
 | it asked for a code or a reset | `password_needs_person` | the same |
-| no answer says what came of it | `password_outcome_unknown` | sends it once more after 15 minutes, and until then says that it is not sent again before that time (`again_at`, in the message and not in the remedy, which an MCP server replaces); a second such try in a row stops the same way |
+| no answer says what came of it | `password_outcome_unknown` | sends it once more after 15 minutes, and until then says that it is not sent again before that time (`again_at`; `send_password` puts it into the message, so no CLI writes it); a second such try in a row stops the same way |
 | it was not judged: nothing was sent, a rate limit, a server error | | tries again as before |
 
 A CLI that sends its password to two hosts keeps a record for each, so that an
@@ -1662,8 +1664,9 @@ other means than `ConfigStore` leaves the key out and loses this protection.
 **Going back to an older release.** Either finish on the new one, or put
 back the copy of the config file made before the first `add`, `adopt` or
 `rename` on v0.53.0 or later. With that copy, **a profile added since is not
-there and needs a new sign-in**, and one removed since is listed with no
-sign-in. Without a copy, removing every profile added or adopted since, and
+there and needs a new sign-in**. One removed since is not in the copy
+`<file>.before-storage-names` either (removing the adopted one deletes that copy); a
+copy you made yourself still lists it, with no sign-in. Without a copy, removing every profile added or adopted since, and
 renaming the others back, makes the file readable again. A profile that had a
 reserved name cannot be renamed back to it; do that last, by hand, below.
 **Removing an adopted profile deletes the sign-in from before profiles**,

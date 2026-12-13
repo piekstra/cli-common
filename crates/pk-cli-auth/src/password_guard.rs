@@ -71,6 +71,7 @@
 //! # }
 //! ```
 
+use pk_cli_core::error::NOT_SENT_BEFORE;
 use pk_cli_core::{CliError, Reason};
 use serde::{Deserialize, Serialize};
 
@@ -123,9 +124,8 @@ pub struct PasswordBlock {
     pub why: Why,
     /// RFC 3339, UTC.
     pub at: String,
-    /// When a run may send the password once more by itself, RFC 3339, UTC. A message
-    /// then says "not sent again before" it, not that it is not sent by itself.
-    /// `None`: not before a person decides.
+    /// When a run may send the password once more by itself, RFC 3339, UTC
+    /// ([`send_password`] puts it into the message). `None`: not before a person decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again_at: Option<String>,
     /// The id of the password it is about.
@@ -290,6 +290,16 @@ pub enum Sender<'a> {
     Person(&'a PasswordBlock),
 }
 
+/// `e`, with the time from which a run sends the password once more by itself.
+fn with_time(e: CliError, block: &PasswordBlock) -> CliError {
+    match &block.again_at {
+        Some(time) => e.with_note(format_args!(
+            "the stored password is {NOT_SENT_BEFORE}{time}"
+        )),
+        None => e,
+    }
+}
+
 /// The record a person was asked about is another one by now, or gone. The call was
 /// right and nothing was sent, so this is no usage error. `now` is the error of the
 /// record that is there.
@@ -316,9 +326,10 @@ fn state_changed(now: Option<CliError>) -> CliError {
 /// `guard` finds the record in the entry. `save` writes the entry under the
 /// lock: before the password goes (a failure sends nothing), and again when it
 /// did not sign in. After `Ok` the record is clear and the caller saves the entry
-/// with what the sign-in gave. `now` is in Unix seconds. `blocked` makes the error of a run that sends
-/// nothing, with the CLI's own command as the remedy ([`Why::reason`] as its
-/// reason).
+/// with what the sign-in gave. `now` is in Unix seconds. `blocked` makes the error
+/// of a run that sends nothing, with the CLI's own command as the remedy
+/// ([`Why::reason`] as its reason). The time from which a run sends the password once
+/// more is added to that error, and to the one of the try that set it: no CLI says it.
 pub fn send_password<L, T>(
     login: &mut L,
     guard: impl Fn(&mut L) -> &mut PasswordGuard,
@@ -331,11 +342,13 @@ pub fn send_password<L, T>(
     match (sender, guard(login).record()) {
         (Sender::Run, _) => {
             if let Some(block) = guard(login).blocked(now) {
-                return Err(blocked(block));
+                return Err(with_time(blocked(block), block));
             }
         }
         (Sender::Person(seen), Some(block)) if block == seen => {}
-        (Sender::Person(_), now) => return Err(state_changed(now.map(blocked))),
+        (Sender::Person(_), now) => {
+            return Err(state_changed(now.map(|b| with_time(blocked(b), b))));
+        }
     }
     let before = guard(login).record().cloned();
     guard(login).block(Why::OutcomeUnknown, now, before.as_ref());
@@ -352,6 +365,10 @@ pub fn send_password<L, T>(
                 Some(why) => guard(login).block(why, now, before.as_ref()),
                 None => guard(login).password_block = before,
             }
+            let error = match guard(login).record() {
+                Some(block) if why.is_some() => with_time(error, block),
+                _ => error,
+            };
             match save(login) {
                 Ok(()) => Err(error),
                 // The record says "unknown" then, which stops the next run as well.
@@ -460,18 +477,20 @@ mod tests {
     fn a_try_without_an_answer_allows_one_more_after_a_pause() {
         let stored = entry(PasswordGuard::default());
         let unknown = || failed(Why::OutcomeUnknown);
-        assert!(run(&stored, NOW, unknown()).0);
-        assert!(!run(&stored, NOW + PAUSE_SECS - 1, unknown()).0);
+        let said = |done: Result<(), CliError>| done.unwrap_err().message().to_string();
+        let time = format!("not sent again before {}", rfc3339(NOW + PAUSE_SECS));
+        let (sent, first) = run(&stored, NOW, unknown());
+        assert!(sent && said(first).contains(&time));
+        let (sent, held) = run(&stored, NOW + PAUSE_SECS - 1, unknown());
+        assert!(!sent && said(held).contains(&time));
         let second = NOW + PAUSE_SECS;
         let untried = Unsigned::untried(CliError::Upstream("no route".into()));
         assert!(run(&stored, second, Err(untried)).0);
         assert!(run(&stored, second, unknown()).0);
         let (sent, done) = run(&stored, second + 400 * 86_400, unknown());
-        assert!(!sent);
-        assert_eq!(
-            done.unwrap_err().reason(),
-            Some(Why::OutcomeUnknown.reason())
-        );
+        let e = done.unwrap_err();
+        assert!(!sent && !e.message().contains("again before"));
+        assert_eq!(e.reason(), Some(Why::OutcomeUnknown.reason()));
 
         // A good one in between starts over.
         let stored = entry(PasswordGuard::default());

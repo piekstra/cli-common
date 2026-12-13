@@ -52,6 +52,11 @@ pub enum CliError {
     Detailed(Box<Detail>),
 }
 
+/// What `pk_cli_auth::password_guard` writes before the time from which a run may send a
+/// stored password once more by itself. `pk-cli-mcp` looks for it: with a time there is
+/// nothing for the user to do.
+pub const NOT_SENT_BEFORE: &str = "not sent again before ";
+
 /// Why a failure happened, for a caller that answers differently by cause.
 /// Carried by any kind of error; the kind still sets the exit code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

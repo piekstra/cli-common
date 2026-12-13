@@ -30,8 +30,9 @@ pub struct LeftoversArgs {
     /// Raise no keychain dialog: exit 3 if reading the key would need one.
     #[arg(long)]
     pub no_dialog: bool,
-    /// Wait this long for the keychain dialog to be answered (default: until it
-    /// is at a terminal, 60 s without one).
+    /// Wait this long for the keychain dialog to be answered (default: at a
+    /// terminal, until it is answered; without one, 60 s; `<PREFIX>_KEYCHAIN_WAIT`
+    /// changes that).
     #[arg(
         long,
         value_name = "SECONDS",
