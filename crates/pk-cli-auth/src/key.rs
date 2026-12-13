@@ -45,8 +45,9 @@ pub struct KeyArgs {
     /// Raise no keychain dialog: exit 3 if reading the key would need one.
     #[arg(long)]
     pub no_dialog: bool,
-    /// Wait this long for the keychain dialog to be answered (default: until
-    /// it is).
+    /// Wait this long for the keychain dialog to be answered (default: at a
+    /// terminal, until it is answered; without one, 60 s; `<PREFIX>_KEYCHAIN_WAIT`
+    /// changes that).
     #[arg(
         long,
         value_name = "SECONDS",
@@ -260,8 +261,12 @@ enum End {
 /// says what is wrong with what was found (`None`: no such item), if
 /// anything.
 ///
+/// Without `--wait` the read that may ask waits as long as the store's own
+/// ([`KeyStore::read_wait`]): 60 s for a CLI's keychain where no terminal is.
+///
 /// An error is a usage error, before anything is read: `--no-dialog` on a
-/// store that cannot be read without possibly asking. Every other failure is
+/// store that cannot be read without possibly asking, or a
+/// `<PREFIX>_KEYCHAIN_WAIT` that does not read. Every other failure is
 /// in the [`KeyCheck`].
 pub fn check_item(
     keys: &Arc<dyn KeyStore>,
@@ -269,20 +274,24 @@ pub fn check_item(
     args: &KeyArgs,
     judge: impl FnOnce(Option<&Secret>) -> Result<(), CliError>,
 ) -> Result<KeyCheck, CliError> {
+    let wait = match args.wait {
+        None if !args.no_dialog => keys.read_wait()?.map(|w| w.as_secs().max(1)),
+        given => given,
+    };
     let started = Instant::now();
     let (answer, dialog_needed) =
         match keys.get_quiet(account) {
             Ok(QuietRead::Found(item)) => (End::Found(item), Some(false)),
             Ok(QuietRead::Absent | QuietRead::AbsentLocked) => (End::Absent, Some(false)),
             Ok(QuietRead::NeedsPerson) if args.no_dialog => (End::NeedsDialog, Some(true)),
-            Ok(QuietRead::NeedsPerson) => (ask(keys, account, args.wait), Some(true)),
+            Ok(QuietRead::NeedsPerson) => (ask(keys, account, wait), Some(true)),
             // `Unsupported`, as any answer not known here is taken to be.
             Ok(_) if args.no_dialog => return Err(CliError::Usage(
                 "--no-dialog needs a keychain that can be read without possibly asking; this one \
                  cannot"
                     .into(),
             )),
-            Ok(_) => (ask(keys, account, args.wait), None),
+            Ok(_) => (ask(keys, account, wait), None),
             Err(e) => (End::Failed(not_read(e)), None),
         };
     let elapsed = started.elapsed();

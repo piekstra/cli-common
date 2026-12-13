@@ -52,6 +52,11 @@ pub enum CliError {
     Detailed(Box<Detail>),
 }
 
+/// What `pk_cli_auth::password_guard` writes before the time from which a run may send a
+/// stored password once more by itself. `pk-cli-mcp` looks for it: with a time there is
+/// nothing for the user to do.
+pub const NOT_SENT_BEFORE: &str = "not sent again before ";
+
 /// Why a failure happened, for a caller that answers differently by cause.
 /// Carried by any kind of error; the kind still sets the exit code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +97,30 @@ pub enum Reason {
     /// reads it, and signing out or in again only loses it.
     /// `pk_cli_secrets::reach::unreachable` gives it, with exit 5.
     KeychainUnreachable,
+    /// The command acts on an account and no `--profile` was given (exit 2).
+    ProfileRequired,
+    /// `--profile` names a profile the CLI does not have (exit 2).
+    ProfileUnknown,
+    /// What was given as a profile cannot be the name of one (exit 2).
+    ProfileInvalid,
+    /// The profile a server was started with was removed while it ran (exit 1).
+    ProfileRemoved,
+    /// The provider said that the stored user name or password is wrong. No run sends
+    /// it again before a person decides (`pk_cli_auth::password_guard`), for this one
+    /// and the two after it. After a first
+    /// [`PasswordOutcomeUnknown`](Self::PasswordOutcomeUnknown) a run may send it once
+    /// more, 15 minutes later.
+    PasswordRefused,
+    /// The provider said that the account is locked, or past its limit of tries.
+    AccountLocked,
+    /// The stored password alone does not sign in: the provider asked for a code, or
+    /// for a reset.
+    PasswordNeedsPerson,
+    /// The stored password was sent, and no answer says what came of it.
+    PasswordOutcomeUnknown,
+    /// A person confirmed one more try of the stored password, and another command
+    /// signed in or stored one meanwhile (exit 1). Nothing was sent.
+    PasswordStateChanged,
     /// A cause only this CLI has. Name it once as a `const`, and compare with that.
     Provider(&'static str),
 }
@@ -113,6 +142,15 @@ impl Reason {
             Reason::BadRequest => "bad_request",
             Reason::ClientBlocked => "client_blocked",
             Reason::KeychainUnreachable => "keychain_unreachable",
+            Reason::ProfileRequired => "profile_required",
+            Reason::ProfileUnknown => "profile_unknown",
+            Reason::ProfileInvalid => "profile_invalid",
+            Reason::ProfileRemoved => "profile_removed",
+            Reason::PasswordRefused => "password_refused",
+            Reason::AccountLocked => "account_locked",
+            Reason::PasswordNeedsPerson => "password_needs_person",
+            Reason::PasswordOutcomeUnknown => "password_outcome_unknown",
+            Reason::PasswordStateChanged => "password_state_changed",
             Reason::Provider(slug) => slug,
         }
     }
@@ -143,6 +181,18 @@ impl CliError {
         matches!(
             self.reason(),
             Some(Reason::KeyNotRead | Reason::KeychainUnreachable)
+        )
+    }
+
+    /// Whether the command stopped for want of a usable `--profile`: none was
+    /// given ([`Reason::ProfileRequired`]), the CLI has none of that name
+    /// ([`Reason::ProfileUnknown`]), or it is no profile name
+    /// ([`Reason::ProfileInvalid`]). Nothing was read or sent. A caller that runs
+    /// another family CLI tells it from every other exit 2 by `error.reason`.
+    pub fn profile_not_usable(&self) -> bool {
+        matches!(
+            self.reason(),
+            Some(Reason::ProfileRequired | Reason::ProfileUnknown | Reason::ProfileInvalid)
         )
     }
 
@@ -435,6 +485,15 @@ mod tests {
             (Reason::BadRequest, "bad_request"),
             (Reason::ClientBlocked, "client_blocked"),
             (Reason::KeychainUnreachable, "keychain_unreachable"),
+            (Reason::ProfileRequired, "profile_required"),
+            (Reason::ProfileUnknown, "profile_unknown"),
+            (Reason::ProfileInvalid, "profile_invalid"),
+            (Reason::ProfileRemoved, "profile_removed"),
+            (Reason::PasswordRefused, "password_refused"),
+            (Reason::AccountLocked, "account_locked"),
+            (Reason::PasswordNeedsPerson, "password_needs_person"),
+            (Reason::PasswordOutcomeUnknown, "password_outcome_unknown"),
+            (Reason::PasswordStateChanged, "password_state_changed"),
         ];
         for (reason, slug) in slugs {
             assert_eq!(reason.slug(), slug);

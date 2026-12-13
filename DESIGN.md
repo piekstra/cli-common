@@ -49,6 +49,10 @@ spellings are kept one major version):
 <bin> auth key          # read the credential's key from the keychain once and say what the
                         #   keychain did (see 1.4). --no-dialog, --wait <SECONDS>. For a CLI
                         #   with a keychain credential: the first call after an install.
+<bin> auth retry        # one more try of a stored password that did not sign in (auth-retry/v1,
+                        #   §2.5). Asks; --force. For a CLI that sends one by itself.
+<bin> auth reset        # every sign-in on this machine, of every profile and --config, and the
+                        #   vault's key (auth-reset/v1, §2.5). Asks; --force. For a lost key.
 
 <bin> config path|show|init         # non-secret settings
 <bin> config set <key> <value>      # e.g. `config set account 1234567-0`
@@ -165,7 +169,7 @@ with this schema, below.) This retires utiman's
 | Field | |
 |---|---|
 | `read`, `source` | whether the keychain gave the item, and `keychain` or `none`. The command has no cache, so what it read never came from one |
-| `outcome` | `read`, `absent` (no such item; no dialog is raised for one), `refused` (denied, or it could not ask), `needs_dialog` (`--no-dialog`), `no_answer` (`--wait` ran out), `failed` |
+| `outcome` | `read`, `absent` (no such item; no dialog is raised for one), `refused` (denied, or it could not ask), `needs_dialog` (`--no-dialog`), `no_answer` (`--wait` ran out, or without it the vault's own limit: 60 s with no terminal, `<PREFIX>_KEYCHAIN_WAIT`; §2.5), `failed` |
 | `dialog_needed` | whether reading the item needed a dialog: with `read`, that one was raised and answered. Absent off macOS |
 | `grant` | `always` (no dialog was needed, or it was answered Always Allow) or `once` (Allow: the next read asks again). Absent off macOS and when nothing was read |
 | `signing` | the running binary's signature: `kind` (`certificate`, `ad-hoc`, `unsigned`), the certificate's name, the identifier, the team ID and the `cdhash` a keychain item's partition list holds. macOS only |
@@ -235,9 +239,9 @@ which gets reworded with no compile error. Neither changes the exit code or the 
 `Provider` reason as spelled, so spell it `snake_case`) and `error.remedy`, so a script
 branches on the cause too (v0.33.4). A
 pattern such as `CliError::Auth(_)` does not see through this detail: such a caller
-uses `is_auth()` or matches on `base()`. The shared crates' own errors stay plain, so a
-CLI's patterns over them keep working; a CLI that types a cause checks its own patterns
-when it does.
+uses `is_auth()` or matches on `base()`. A shared crate's error may carry a reason (the
+`--profile` errors do since v0.57.0, §2.5), so match on `e.base()` or ask the accessor
+(`is_auth()`, `profile_not_usable()`), not a bare variant pattern.
 
 ### 1.6 `info` — machine discovery (v1.1, enables manifest auto-generation)
 
@@ -795,8 +799,19 @@ Only an unknown tool name is a protocol error (JSON-RPC `-32602`).
 | 6 | `confirmation_required` | nothing was changed |
 | 1 | `other` | to have the user check `<bin> auth status` |
 
-Two reasons replace these, whatever the exit code, and neither starts with a
-sign-in: `key_not_read` asks the user to answer the keychain's dialog with
+Some reasons replace these, whatever the exit code, and none starts with a
+sign-in. `profile_required`, `profile_unknown`, `profile_invalid` and
+`profile_removed` ask the user to set the server's `--profile` and restart it, and
+tell the model not to call again with other arguments, since the profile is none.
+The reasons of a stored password that did not sign in (§2.5) tell it not to call again
+before the user has acted: `password_refused` to check whether the password was changed,
+`password_needs_person` to see what the provider asks for, `password_outcome_unknown` to
+check that signing in on the provider's own site works; each then names `auth retry` and
+`auth login` with the server's profile. `account_locked` names neither: the user checks
+and unlocks the account with the provider first. The exception is a
+`password_outcome_unknown` whose message names a time: wait until then and call once. The
+user need do nothing, and no command is named.
+`key_not_read` asks the user to answer the keychain's dialog with
 Always Allow, then to call again. `account_mismatch` says that the profile may
 be signed in to another account now and to call again once if the user wants
 that one; if it says so again, the stored sign-in and the CLI's record disagree,
@@ -806,7 +821,7 @@ A tool may replace the remedy with its own (`ToolError::with_fix`: "call
 coinbase_accounts to see the account names"). The `auth` and `other`
 remedies above are the local host's. A CLI whose sign-in is not plain
 `<bin> auth login` names its command with `Server::sign_in_command`, which the
-instructions and every auth error but those two use. A host where that fixes nothing (a
+instructions and every auth error but those use. A host where that fixes nothing (a
 Worker) sets its own with `Server::hosted`, which replaces it.
 
 A tool's text carries one remedy. An error's `with_remedy` (§1.5) is for a terminal and
@@ -837,6 +852,18 @@ host-specific sentences (where the credentials live, how to sign in) are
 the local host's by default; another host replaces them
 together (`Server::hosted(note, sign_in_remedy)`) rather than tell the model
 something untrue about where the user's credentials are.
+
+A CLI with profiles calls `Server::with_profiles`: the commands named to the model
+then take `--profile <NAME>`. The instructions keep the `<NAME>`, since they are
+given once and a profile can be renamed while the server runs. An error names the
+profile the server acts as at that moment, from `Toolset::profile`.
+
+The server acts as one profile for as long as it runs: `<bin> mcp --profile
+<NAME>`, held in `pk_cli_config::profile::Pinned`. It keeps the storage name, so a
+rename is followed, and a profile that was removed is refused (exit 1, reason
+`profile_removed`) even where another now has its name. A server with no profile, or
+one that is not configured yet, starts and lists its tools; each call that needs the
+account says what is missing.
 
 #### Packaging (path A)
 
@@ -1361,6 +1388,101 @@ keychain item. `Vault::before_signin` asks before a sign-in starts whether its
 result can be stored. It reads a key that is there even with no entry left, as a
 logout leaves it, and makes none.
 
+**Waiting for the keychain, and what each end of it exits with.** A read by a
+program with no grant raises a dialog. Where a terminal is on standard input,
+output or error, somebody is there and the read waits for the answer, however
+long. Without one it waits 60 s (`pk_cli_secrets::wait::UNATTENDED_WAIT`).
+`<PREFIX>_KEYCHAIN_WAIT` changes that: whole seconds, `0` for no limit, anything
+else is exit 2. `Vault::for_binary`, `keychain_for` and
+`CredentialStore::for_binary` apply it; a server calls `bound_key_reads` with its
+own wait, and `unbound_key_reads` takes it away. `auth key` without `--wait` waits
+as long as the store it reads (`KeyStore::read_wait`). A process raises one dialog:
+its bounded reads go one at a time, and after a wait ran out the later ones fail at
+once until that dialog is answered. What it gave then is not kept, since the item
+can have changed: the next read asks the keychain.
+
+| What happened | Exit | Reason |
+|---|---|---|
+| the dialog is open and nobody has answered, with no limit | the command waits | |
+| the dialog was denied, or the keychain is locked and there is nobody to ask | 1 | `key_not_read` |
+| a read with a limit ran out; `auth key` refused, denied, over its `--wait` or with `--no-dialog`; `profiles leftovers --no-dialog`, or over its `--wait` | 3 | `key_not_read` |
+| the keychain is out of reach: the process outlived its login session, or has another `HOME` | 5 | `keychain_unreachable` |
+
+A CLI's own documents name only the rows it can reach. **Do not run a command
+again at once after `key_not_read`: each run raises another dialog.** The error
+says so, and names `auth key` for the person at the screen. The dialog of a
+process that ended may be gone; that of `pk-keyread`, a process of its own, stays,
+and "Always Allow" there still grants it.
+
+**`auth reset`** (`pk_cli_auth::reset::Reset`) removes everything the vault holds
+and its key, under the refresh lock, reading no key: it is for the key that is
+lost, when no entry reads. It is not a logout, which is one profile's. One vault
+serves every `--config`, so it removes their sign-ins too. The question and the
+document say that, that nothing is ended at the provider, and what else goes: the
+Drive sign-ins of `pk-cli-drive`, the entries the CLI registers as shared
+(`shared`), and what it keeps beside the vault (`also`). What the names of the
+entries would tell is counted only when that needs no dialog. A part that fails
+does not stop the rest; the error, exit 1, names what is left. A lock that stays
+held is exit 5 (`deleted_lock_held`), last.
+
+| Field of `auth-reset/v1` | |
+|---|---|
+| `entries_removed` | every vault entry: sign-ins, Drive's and shared ones |
+| `entries_of_no_profile` | how many of them no profile of this config had. Absent when the names could not be read |
+| `drive_sign_ins_removed` | absent when it could not be counted, or the CLI has none |
+| `shared_removed` | what went that is no profile's, in words |
+| `also` | `what` and `removed` of each part beside the vault |
+| `ended_at_provider` | always `false` |
+| the CLI's own | `count_as("sessions_removed")` repeats `entries_removed` under the name its document had before; `also_as` does it for a part |
+
+**A stored password that a run sends by itself** (a CLI that signs in again when its
+session ends, or on every run) is sent through
+`pk_cli_auth::password_guard::send_password`. Without it a password that was
+changed at the provider is sent again by every later run, and some providers lock
+the account after a few refusals. What came of a try is kept beside the password,
+written before the password goes, so that a run that is killed is on record:
+
+| Outcome (`Why`) | Reason | A later run |
+|---|---|---|
+| the provider refused it | `password_refused` | sends nothing, exit 3, until a person stores a password or confirms a retry |
+| it said that the account is locked | `account_locked` | the same |
+| it asked for a code or a reset | `password_needs_person` | the same |
+| no answer says what came of it | `password_outcome_unknown` | sends it once more after 15 minutes, and until then says that it is not sent again before that time (`again_at`; `send_password` puts it into the message, so no CLI writes it); a second such try in a row stops the same way |
+| it was not judged: nothing was sent, a rate limit, a server error | | tries again as before |
+
+A CLI that sends its password to two hosts keeps a record for each, so that an
+outage at the second does not stop the first. The record holds no password and no hash of one: a random id, new with each stored
+password, says which one it is about. The call is made with the refresh lock held,
+after the entry was read again, and through one `reauth::RunRenewal` for the whole
+run: a renewal that failed once, a lock that was not had included, is not tried again
+for the run's later requests. They get its error at once. `auth login` stores a new `PasswordGuard` with the
+password, and a script cannot repeat it with the stored one: an `auth login` that
+uses what is stored goes through the same call. A person confirms one more try with
+`auth retry` (asks; `--force`; with neither a terminal nor `--force` exit 6, decided
+before the vault is opened, with a record or without one): it passes
+`Sender::Person` for that one send, with the record the person was shown, and clears
+nothing, so the record stands until the password signs in or is judged again. With
+another record there by then, or none, nothing is sent and the error is exit 1,
+reason `password_state_changed`; it repeats what another record says, with its
+remedy. A question left open, or two `auth retry --force` at once, would otherwise
+send a password that was refused meanwhile. With no record from the start it asks
+nothing and sends nothing: exit 0, "nothing to retry". It sends the password itself:
+a refresh that works says nothing of it. This lowers the risk of a locked account and does not
+end it: after a rate limit, a server error or no connection a later run sends the
+password again, and no text of a CLI may promise more. `auth status` has
+`password_block` while there is one.
+
+| Document | Fields |
+|---|---|
+| `password_block` in `auth-status/v1` (`PasswordBlock::status`) | `reason`, the slug of the table above, `at`, and `again_at` where a run may try once more by itself. Absent without a record |
+| `auth-retry/v1` (`RetryArgs`, `RetryDone`) | `sent`: whether the password was sent, `false` with nothing to retry; `signed_in`: `true` after a try that worked, and with `sent: false` only whether a sign-in is stored; `org` for a CLI whose sign-ins are for an organization each. One that did not is the error |
+
+**A sign-in that could not be stored** is live at the provider and known to nobody.
+A CLI that can end one there uses `store_signin_or_end` and
+`browser_signin_or_end`: as `store_signin` and `browser_signin`, with `on_lost`,
+which ends the session once the store failed. The error says whether the provider
+confirmed it.
+
 **Ending a sign-in.** `auth logout` and `profiles remove` of a CLI that also ends
 the session at its provider go through `pk_cli_auth::sign_out::SignOut`, whose
 order is the point: read what is stored (a key not given stops here); for a
@@ -1375,6 +1497,11 @@ returned. A sign-in the provider did not end is deleted too, and the CLI has to
 say so (`SignedOut::ended` is `Some(false)`). `RefreshLock::forget_settling` tells
 "deleted, and the lock was not had" from "not deleted" for a CLI that does this
 itself.
+
+**The errors of `--profile`** are exit 2 with a reason, so a caller need not read
+the message: `profile_required` (none was given), `profile_unknown` (not
+configured) and `profile_invalid` (no profile name).
+`CliError::profile_not_usable` answers for all three.
 
 **The storage name.** A profile has a name, which its owner chooses and may
 change, and a storage name, which never changes and which no other profile
@@ -1400,6 +1527,19 @@ command read wrongly, up to one person's sign-in under another's name.
   A key a CLI formats itself is its own to change.
 - A `storage_name` that is not one, or that two profiles have, can only come
   from an edit by hand; those profiles are refused (exit 1), the others work.
+
+**Going back to an older release.** One from before storage names refuses the
+config once a profile records one. The write that adds the first keeps the file as
+it was, as `<file>.before-storage-names`, `0600`, and the command names it once on
+stderr. A copy that exists is never written over. To go back, install the older
+release and put the copy in the config's place: what was added since is not in it,
+and the sign-ins of the profiles in it are where they were. The copy holds what the
+config held, so a profile that is removed goes from it too
+(`ConfigStore::forget_in_copy`, which `update_in` calls for `profiles remove`); for
+the profile that adopted the sign-in from before profiles the whole copy goes. A
+CLI calls it itself where a command of its own takes something of a profile out of
+the config. An `auth logout --forget` that deletes a vault entry alone does not.
+Each CLI's SECURITY.md names the copy among what it keeps.
 
 **What is left behind.** A config made anew, a removal interrupted at the
 wrong moment or an older release can leave entries no profile finds.
@@ -1524,8 +1664,9 @@ other means than `ConfigStore` leaves the key out and loses this protection.
 **Going back to an older release.** Either finish on the new one, or put
 back the copy of the config file made before the first `add`, `adopt` or
 `rename` on v0.53.0 or later. With that copy, **a profile added since is not
-there and needs a new sign-in**, and one removed since is listed with no
-sign-in. Without a copy, removing every profile added or adopted since, and
+there and needs a new sign-in**. One removed since is not in the copy
+`<file>.before-storage-names` either (removing the adopted one deletes that copy); a
+copy you made yourself still lists it, with no sign-in. Without a copy, removing every profile added or adopted since, and
 renaming the others back, makes the file readable again. A profile that had a
 reserved name cannot be renamed back to it; do that last, by hand, below.
 **Removing an adopted profile deletes the sign-in from before profiles**,

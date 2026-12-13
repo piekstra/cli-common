@@ -88,6 +88,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use pk_cli_config::profile::{is_library_entry, StoredProfile};
 use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::{CliError, Reason, StorageName};
+use pk_cli_secrets::wait::{self, GivenUp, NotNow, OneRead};
 use pk_cli_secrets::{AskedRead, CredentialStore, QuietRead, Reach, Secret};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -163,6 +164,21 @@ pub trait KeyStore: Send + Sync {
         None
     }
 
+    /// How long a read of this store waits for its answer, `None` without a limit:
+    /// what `auth key` waits where no `--wait` is given ([`CredentialStore::read_wait`]).
+    /// An error is a setting of it that does not read.
+    ///
+    /// A store that names a [`keychain_service`](Self::keychain_service) and does not
+    /// forward this has that CLI's wait
+    /// ([`wait::key_wait_of`](pk_cli_secrets::wait::key_wait_of)), so a wrapper that
+    /// forgets it does not wait for ever where nobody is. Any other store has none.
+    fn read_wait(&self) -> Result<Option<Duration>, CliError> {
+        match self.keychain_service() {
+            Some(service) => wait::key_wait_of(service),
+            None => Ok(None),
+        }
+    }
+
     /// What `pk-keyread` said to the last read of the vault key through it,
     /// for `auth key` to report; `None` when no read went to it.
     fn helper(&self) -> Option<crate::keyread::HelperReport> {
@@ -206,6 +222,10 @@ impl KeyStore for CredentialStore {
         Some(self.service())
     }
 
+    fn read_wait(&self) -> Result<Option<Duration>, CliError> {
+        CredentialStore::read_wait(self)
+    }
+
     fn reach(&self) -> Reach {
         CredentialStore::reach(self)
     }
@@ -247,7 +267,7 @@ impl Refusal {
                 "reading credential: the dialog was denied".into(),
             )),
             Self::Refused => key::refused(REFUSED_STATUS),
-            Self::Unanswered => waiting_for_keychain(),
+            Self::Unanswered => wait::unanswered(None, None),
         }
     }
 }
@@ -404,6 +424,10 @@ impl<K: KeyStore + ?Sized> KeyStore for std::sync::Arc<K> {
         (**self).keychain_service()
     }
 
+    fn read_wait(&self) -> Result<Option<Duration>, CliError> {
+        (**self).read_wait()
+    }
+
     fn helper(&self) -> Option<crate::keyread::HelperReport> {
         (**self).helper()
     }
@@ -509,7 +533,7 @@ impl KeyLoad {
         match self {
             Self::Loaded | Self::Empty => None,
             Self::Missing => Some(lost("the vault")),
-            Self::Waiting => Some(waiting_for_keychain()),
+            Self::Waiting => Some(wait::unanswered(None, None)),
         }
     }
 }
@@ -609,6 +633,7 @@ impl QuietLoad {
 struct Pending {
     id: Option<String>,
     rx: mpsc::Receiver<KeyRead>,
+    caller: Option<GivenUp>,
 }
 
 /// Whether a bounded key read is still waiting on the keychain.
@@ -684,12 +709,23 @@ pub struct Vault {
     /// [`Vault::bound_key_reads`]: how long a keychain read of the key may
     /// take before it is left to answer in the background.
     read_bound: Option<Duration>,
+    /// The CLI whose `auth key` an unanswered read names.
+    bin: Option<String>,
 }
 
 /// The keychain store `bin`'s vault keeps its key in: the service
 /// `piekstra.<bin>`, or the one `<PREFIX>_KEYCHAIN_SERVICE` names (a test's
 /// empty service), `<PREFIX>` being `bin` uppercased with `-` as `_`.
+///
+/// Its reads are bounded where nobody may be there to answer a dialog
+/// ([`pk_cli_secrets::wait::key_wait`]).
 pub fn keychain_for(bin: &str) -> CredentialStore {
+    store_of(bin).bound_reads_for(bin)
+}
+
+/// [`keychain_for`] with no bound: the vault has its own, which answers other
+/// threads meanwhile.
+fn store_of(bin: &str) -> CredentialStore {
     let prefix: String = bin
         .chars()
         .map(|c| match c {
@@ -699,7 +735,7 @@ pub fn keychain_for(bin: &str) -> CredentialStore {
         .collect();
     match std::env::var(format!("{prefix}_KEYCHAIN_SERVICE")) {
         Ok(s) if !s.is_empty() => CredentialStore::new(s),
-        _ => CredentialStore::for_binary(bin),
+        _ => CredentialStore::new(format!("piekstra.{bin}")),
     }
 }
 
@@ -719,13 +755,25 @@ impl Vault {
     /// signed as `bin`, the key is read through the `pk-keyread` helper
     /// first ([`crate::keyread`]), so a release-signed build reads it
     /// without a dialog. A test's `<PREFIX>_KEYCHAIN_SERVICE` never reaches it.
+    ///
+    /// Where nobody may be there to answer a dialog, a read of the key waits 60 s
+    /// at most, as [`bound_key_reads`](Self::bound_key_reads) does it
+    /// (`<PREFIX>_KEYCHAIN_WAIT` changes that;
+    /// [`pk_cli_secrets::wait::key_wait`]). A server calls `bound_key_reads` with
+    /// its own wait.
     pub fn for_binary(bin: &str) -> Result<Self, CliError> {
-        let keys = keychain_for(bin);
+        let wait = pk_cli_secrets::wait::key_wait(bin)?;
+        let keys = store_of(bin);
         let dir = default_dir(bin)?;
-        Ok(if crate::keyread::applies(bin, keys.service()) {
+        let mut vault = if crate::keyread::applies(bin, keys.service()) {
             Self::new(crate::keyread::ViaHelper::new(keys), dir)
         } else {
             Self::new(keys, dir)
+        };
+        vault.bin = Some(bin.to_string());
+        Ok(match wait {
+            Some(wait) => vault.bound_key_reads(wait),
+            None => vault,
         })
     }
 
@@ -739,6 +787,7 @@ impl Vault {
             loading: Mutex::new(None),
             wait: KEY_WAIT,
             read_bound: None,
+            bin: None,
         }
     }
 
@@ -746,9 +795,10 @@ impl Vault {
     /// holds the first: the first read for an entry, the read again after
     /// another process replaced the key, and a write's. Each runs on a
     /// thread of its own. One that does not answer in time fails with exit
-    /// 3, naming the dialog, and is left to answer in the background; until
-    /// it does, the vault's reads and writes that need the key fail at once
-    /// instead of blocking or asking again. For a process nobody may be
+    /// 3 ([`pk_cli_secrets::wait::unanswered`]), and is left to answer in the
+    /// background. Until it is answered, this vault's reads and writes that need the
+    /// key, and every other bounded read in the process, fail at once instead of
+    /// blocking or asking again. For a process nobody may be
     /// watching: a server, a scheduled run. Without it a read waits for the
     /// keychain's answer, as a command run at the screen should.
     pub fn bound_key_reads(mut self, wait: Duration) -> Self {
@@ -756,7 +806,15 @@ impl Vault {
         self
     }
 
-    /// The bound [`Vault::bound_key_reads`] set, if it did: for a caller that
+    /// Take the bound away: a read waits for the person, however long. For a
+    /// command that is run at the screen in a way
+    /// [`for_binary`](Self::for_binary) cannot see.
+    pub fn unbound_key_reads(mut self) -> Self {
+        self.read_bound = None;
+        self
+    }
+
+    /// The bound on this vault's reads, if it has one: for a caller that
     /// opens a second vault and holds its reads to the same wait.
     pub fn key_read_bound(&self) -> Option<Duration> {
         self.read_bound
@@ -772,35 +830,40 @@ impl Vault {
     /// has no entries.
     pub fn load_key(&self, wait: Duration) -> Result<KeyLoad, CliError> {
         let deadline = Instant::now() + wait;
-        {
-            let mut cached = self.key.lock().unwrap();
-            if let Settled::Idle = self.settle(&mut cached)? {
-                if cached.is_some() {
-                    return Ok(KeyLoad::Loaded);
-                }
-                if self.entry_files()?.is_empty() {
-                    return Ok(KeyLoad::Empty);
-                }
-                let id = self.current_id()?;
-                *self.loading.lock().unwrap() = Some(Pending {
-                    id,
-                    rx: self.spawn_read(),
-                });
-            }
-        }
+        let mut started = false;
         loop {
             {
                 let mut cached = self.key.lock().unwrap();
-                if let Settled::Idle = self.settle(&mut cached)? {
-                    if cached.is_some() {
-                        return Ok(KeyLoad::Loaded);
-                    }
+                let idle = matches!(self.settle(&mut cached)?, Settled::Idle);
+                if cached.is_some() {
+                    return Ok(KeyLoad::Loaded);
+                }
+                if idle && started {
                     self.refuse_unreachable()?;
                     return Ok(KeyLoad::Missing);
                 }
+                if idle {
+                    if self.entry_files()?.is_empty() {
+                        return Ok(KeyLoad::Empty);
+                    }
+                    // No lock is held while another read of the process has its turn.
+                    match self.turn(None) {
+                        Ok(one) => {
+                            let id = self.current_id()?;
+                            let (rx, caller) = self.spawn_read(one);
+                            *self.loading.lock().unwrap() = Some(Pending { id, rx, caller });
+                        }
+                        Err(NotNow::Unanswered) => return Ok(KeyLoad::Waiting),
+                        Err(NotNow::Running) => {}
+                    }
+                }
+                started |= self.loading.lock().unwrap().is_some();
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                if let Some(pending) = self.loading.lock().unwrap().as_ref() {
+                    given_up(&pending.caller);
+                }
                 return Ok(KeyLoad::Waiting);
             }
             std::thread::sleep(left.min(Duration::from_millis(20)));
@@ -851,8 +914,15 @@ impl Vault {
     /// the keychain's answer. A key that is missing while there are entries,
     /// or is not a key, is the report's failure (exit 1), and with neither
     /// key nor entries there is none.
+    ///
+    /// Without `--wait` it waits as long as the vault's reads do: for ever at a
+    /// terminal, and where nobody may be there, [`key_read_bound`](Self::key_read_bound).
     pub fn check_key(&self, args: &KeyArgs) -> Result<KeyCheck, CliError> {
-        key::check_item(&self.keys, KEY_ACCOUNT, args, |found| match found {
+        let mut args = args.clone();
+        if args.wait.is_none() && !args.no_dialog {
+            args.wait = self.read_bound.map(|bound| bound.as_secs().max(1));
+        }
+        key::check_item(&self.keys, KEY_ACCOUNT, &args, |found| match found {
             Some(item) => parse_key(item).map(drop),
             None if self.entry_files()?.is_empty() => Ok(()),
             None => Err(self.lost_key()),
@@ -867,14 +937,37 @@ impl Vault {
     }
 
     /// A keychain read of the key on a thread of its own, holding none of
-    /// the vault's locks.
-    fn spawn_read(&self) -> mpsc::Receiver<KeyRead> {
+    /// the vault's locks, in the turn `one`.
+    fn spawn_read(&self, one: Option<OneRead>) -> (mpsc::Receiver<KeyRead>, Option<GivenUp>) {
         let (tx, rx) = mpsc::channel();
         let keys = Arc::clone(&self.keys);
+        let caller = one.as_ref().map(OneRead::caller);
         std::thread::spawn(move || {
-            let _ = tx.send(read_key_from(&*keys));
+            let read = || read_key_from(&*keys);
+            let key = match one {
+                Some(one) => one.run(read),
+                None => read(),
+            };
+            let _ = tx.send(key);
         });
-        rx
+        (rx, caller)
+    }
+
+    /// This process's turn to read the keychain, waited for until `deadline`. A store
+    /// that is no keychain raises no dialog and needs none.
+    fn turn(&self, deadline: Option<Instant>) -> Result<Option<OneRead>, NotNow> {
+        if self.keys.keychain_service().is_none() {
+            return Ok(None);
+        }
+        match deadline {
+            Some(deadline) => OneRead::begin(deadline),
+            None => OneRead::try_begin(),
+        }
+        .map(Some)
+    }
+
+    fn unanswered(&self) -> CliError {
+        wait::unanswered(self.read_bound, self.bin.as_deref())
     }
 
     /// The keychain's key, for a caller holding the key lock: read on the
@@ -885,12 +978,19 @@ impl Vault {
         let Some(bound) = self.read_bound else {
             return self.ask_for_key();
         };
-        let rx = self.spawn_read();
-        match rx.recv_timeout(bound) {
+        let deadline = Instant::now() + bound;
+        let one = self.turn(Some(deadline)).map_err(|_| self.unanswered())?;
+        let (rx, caller) = self.spawn_read(one);
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(read) => read,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                *self.loading.lock().unwrap() = Some(Pending { id: id.clone(), rx });
-                Err(waiting_for_keychain())
+                given_up(&caller);
+                *self.loading.lock().unwrap() = Some(Pending {
+                    id: id.clone(),
+                    rx,
+                    caller,
+                });
+                Err(self.unanswered())
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(key::not_read(CliError::Keychain(
                 "the keychain read of the vault's key ended without an answer".into(),
@@ -1058,6 +1158,12 @@ impl Vault {
         );
         let sealed = seal(&key, &file_stem(&path), &plain)?;
         write_atomically(&path, &sealed)
+    }
+
+    /// How many entries there are, whosever. It counts the files, so it reads no key
+    /// and raises no dialog.
+    pub fn entry_count(&self) -> Result<usize, CliError> {
+        Ok(self.entry_files()?.len())
     }
 
     /// Whether an entry `name` is stored. It looks for the entry's file and
@@ -1445,7 +1551,7 @@ impl Vault {
     fn read_side_key(&self) -> Result<Option<Key>, CliError> {
         let mut cached = self.key.lock().unwrap();
         if let Settled::Waiting = self.settle(&mut cached)? {
-            return Err(waiting_for_keychain());
+            return Err(self.unanswered());
         }
         if let Some(c) = cached.as_ref() {
             return Ok(Some(c.key.clone()));
@@ -1467,7 +1573,7 @@ impl Vault {
     fn reload_if_replaced(&self) -> Result<Option<Key>, CliError> {
         let mut cached = self.key.lock().unwrap();
         if let Settled::Waiting = self.settle(&mut cached)? {
-            return Err(waiting_for_keychain());
+            return Err(self.unanswered());
         }
         let id = self.current_id()?;
         if cached.as_ref().is_some_and(|c| c.id == id) {
@@ -1490,7 +1596,7 @@ impl Vault {
     fn write_side_key(&self) -> Result<Key, CliError> {
         let mut cached = self.key.lock().unwrap();
         if let Settled::Waiting = self.settle(&mut cached)? {
-            return Err(waiting_for_keychain());
+            return Err(self.unanswered());
         }
         let id = self.current_id()?;
         if let Some(c) = cached.as_ref().filter(|c| c.id == id) {
@@ -1656,6 +1762,12 @@ impl Vault {
     }
 }
 
+fn given_up(caller: &Option<GivenUp>) {
+    if let Some(caller) = caller {
+        caller.now();
+    }
+}
+
 /// `~/.config/<bin>/vault`.
 pub fn default_dir(bin: &str) -> Result<PathBuf, CliError> {
     let home = crate::refresh_lock::home_from(|name| std::env::var_os(name)).ok_or_else(|| {
@@ -1798,16 +1910,6 @@ pub(crate) fn damaged() -> CliError {
 /// Whether `e`, of a read here, says that what is stored can never be read.
 fn is_lost(e: &CliError) -> bool {
     matches!(e.reason(), Some(r) if r == KEY_UNUSABLE || r == Reason::CredentialUnreadable)
-}
-
-fn waiting_for_keychain() -> CliError {
-    key::unread(
-        "the keychain has not yet answered whether this program may read the vault's key; \
-         on macOS a dialog asking for it is open"
-            .into(),
-        "answer the keychain dialog, choosing Always Allow so it does not ask again, then try \
-         again",
-    )
 }
 
 /// What `keys` says of its reach; when it cannot say and it keeps its

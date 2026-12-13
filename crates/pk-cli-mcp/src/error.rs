@@ -82,6 +82,9 @@ pub struct ToolError {
     kind: ErrorKind,
     message: String,
     fix: Option<String>,
+    /// What the user checks first, for a stored password that did not sign in. The
+    /// commands that follow it are the server's.
+    check_first: Option<&'static str>,
 }
 
 impl ToolError {
@@ -90,6 +93,7 @@ impl ToolError {
             kind,
             message: message.into(),
             fix: None,
+            check_first: None,
         }
     }
 
@@ -151,6 +155,18 @@ impl ToolError {
 
     fn standard_fix(&self, server: &Server) -> String {
         let bin = &server.bin;
+        if let Some(check) = self.check_first {
+            let then = match server.is_local() {
+                true => format!(
+                    "to run `{}` in a terminal, for one more try of the stored password, or \
+                     `{}` to store another",
+                    server.command("auth retry"),
+                    server.login_command()
+                ),
+                false => format!("this: {}", server.sign_in()),
+            };
+            return format!("{check}, and then {then}. Do not call again before that");
+        }
         match self.kind {
             ErrorKind::Usage => "Fix the arguments as described and call the tool again".into(),
             ErrorKind::Auth => format!(
@@ -168,8 +184,8 @@ impl ToolError {
                 "Nothing was changed: this needs the user's confirmation".into()
             }
             ErrorKind::Other if server.is_local() => format!(
-                "If it persists, ask the user to check `{bin} auth status` and `{bin} --version` \
-                 in a terminal"
+                "If it persists, ask the user to check `{}` and `{bin} --version` in a terminal",
+                server.command("auth status")
             ),
             ErrorKind::Other => "If it persists, tell the user what failed".into(),
         }
@@ -225,6 +241,13 @@ impl From<CliError> for ToolError {
                 // Both are exit 3, and neither is mended by the sign-in that
                 // the standard fix of an auth error asks for.
                 let fix = match reason {
+                    Some(
+                        pk_cli_core::Reason::ProfileRequired
+                        | pk_cli_core::Reason::ProfileUnknown
+                        | pk_cli_core::Reason::ProfileInvalid
+                        | pk_cli_core::Reason::ProfileRemoved,
+                    ) => Some(PROFILE_FIX),
+                    Some(pk_cli_core::Reason::AccountLocked) => Some(ACCOUNT_LOCKED_FIX),
                     Some(pk_cli_core::Reason::KeyNotRead) => Some(KEY_NOT_READ_FIX),
                     Some(pk_cli_core::Reason::AccountMismatch) => Some(ACCOUNT_MISMATCH_FIX),
                     _ => None,
@@ -232,11 +255,24 @@ impl From<CliError> for ToolError {
                 if let Some(fix) = fix {
                     return Self::from(detailed.into_base()).with_fix(fix);
                 }
-                match detailed.into_base() {
+                let mut tool = match detailed.into_base() {
                     CliError::Auth(m) if remedy_apart => Self::auth(m),
                     plain if unreachable => Self::from(plain).with_fix(KEYCHAIN_UNREACHABLE_FIX),
                     plain => plain.into(),
-                }
+                };
+                tool.check_first = match reason {
+                    Some(pk_cli_core::Reason::PasswordRefused) => Some(REFUSED_CHECK),
+                    Some(pk_cli_core::Reason::PasswordNeedsPerson) => Some(NEEDS_PERSON_CHECK),
+                    Some(pk_cli_core::Reason::PasswordOutcomeUnknown) => {
+                        // A run sends it once more by itself then.
+                        if tool.message.contains(pk_cli_core::error::NOT_SENT_BEFORE) {
+                            return tool.with_fix(WAIT_FIX);
+                        }
+                        Some(OUTCOME_UNKNOWN_CHECK)
+                    }
+                    _ => None,
+                };
+                tool
             }
         }
     }
@@ -249,6 +285,28 @@ const KEYCHAIN_UNREACHABLE_FIX: &str = "Nothing stored is lost: this server's pr
      reach the keychain, as happens when it outlived the login session it started in or runs \
      with another HOME. Ask the user to restart the MCP server from their current session, then \
      call again. Do not ask them to sign out or sign in again";
+
+/// The fix for a server with no profile, or one that does not exist (any more): the
+/// profile is what the server was started with and no argument of a tool.
+const PROFILE_FIX: &str = "No argument of a tool changes this, so do not call again with others: \
+     the profile is part of how this server was started. Ask the user to set `--profile <NAME>` \
+     in the server's command to one of the CLI's own (`profiles list` shows the names), and to \
+     restart the MCP server";
+
+/// The fix for an account the provider locked: one more try does the most harm here.
+const ACCOUNT_LOCKED_FIX: &str = "Do not call again, and do not ask the user to sign in here \
+     yet: each try can keep the account locked. Ask them to check the account with the provider \
+     and unlock it there first";
+
+const REFUSED_CHECK: &str = "Ask the user to check on the provider's own site whether \
+     the password was changed";
+const NEEDS_PERSON_CHECK: &str = "Ask the user to sign in on the provider's own site and \
+     finish what it asks for, such as a code or a new password";
+const OUTCOME_UNKNOWN_CHECK: &str = "Ask the user to check that signing in on the provider's own \
+     site works";
+/// For a stored password that a run sends once more by itself.
+const WAIT_FIX: &str = "Wait until the time this names, then call again once. The user need do \
+     nothing";
 
 /// The fix for a key the keychain did not give: the dialog is the person's to
 /// answer, and what is stored is fine.
@@ -401,6 +459,90 @@ mod tests {
             let again = text.contains("says this again, ask them to sign the profile in");
             assert_eq!(again, reason == Reason::AccountMismatch, "{text}");
         }
+    }
+
+    /// A server's profile is no argument: the model neither tries others nor asks for a
+    /// sign-in.
+    #[test]
+    fn a_profile_error_asks_for_the_servers_own_flag() {
+        use pk_cli_core::Reason;
+        for reason in [
+            Reason::ProfileRequired,
+            Reason::ProfileUnknown,
+            Reason::ProfileInvalid,
+            Reason::ProfileRemoved,
+        ] {
+            let e = CliError::Usage("no such profile".into())
+                .because(reason)
+                .with_remedy("add it with `svc profiles add work`");
+            let text = ToolError::from(e).render(&server("svc").with_profiles());
+            assert!(text.contains("no such profile"), "{text}");
+            assert!(
+                text.contains("do not call again with others")
+                    && text.contains("restart the MCP server"),
+                "{text}"
+            );
+            for wrong in ["Fix the arguments", "auth login", "auth status"] {
+                assert!(!text.contains(wrong), "{text}");
+            }
+        }
+    }
+
+    /// A stored password that did not sign in is not answered with "sign in and call
+    /// again": each reason has the check that comes first.
+    #[test]
+    fn each_password_reason_has_its_own_fix() {
+        use pk_cli_core::Reason;
+        let render = |message: &str, reason, server: &Server| {
+            let e = CliError::Auth(message.into())
+                .because(reason)
+                .with_remedy("run `old init`");
+            let text = ToolError::from(e).render(server);
+            assert!(text.contains(message), "{text}");
+            assert!(!text.contains("old init"), "{text}");
+            assert!(!text.contains("then call the tool again"), "{text}");
+            text
+        };
+        let text = |reason, server: &Server| render("it was not sent", reason, server);
+        let local = server("svc").with_profiles();
+        let locked = text(Reason::AccountLocked, &local);
+        assert!(locked.contains("unlock it there first"), "{locked}");
+        assert!(!locked.contains("`svc auth"), "{locked}");
+        for (reason, check) in [
+            (Reason::PasswordRefused, "whether the password was changed"),
+            (Reason::PasswordNeedsPerson, "finish what it asks for"),
+            (
+                Reason::PasswordOutcomeUnknown,
+                "signing in on the provider's own site works",
+            ),
+        ] {
+            let said = text(reason, &local);
+            for part in [
+                check,
+                "`svc auth retry --profile <NAME>`",
+                "`svc auth login --profile <NAME>`",
+                "Do not call again before that",
+            ] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+            let hosted = text(
+                reason,
+                &server("svc").hosted("a host", "sign in at the host"),
+            );
+            assert!(hosted.contains("sign in at the host"), "{hosted}");
+            assert!(!hosted.contains("`svc auth"), "{hosted}");
+            assert!(!said.contains("Wait until"), "{said}");
+        }
+        // With a time named there is one thing to do, and no command.
+        assert_eq!(
+            render(
+                "no answer; the stored password is not sent again before 2026-01-02T03:04:05Z",
+                Reason::PasswordOutcomeUnknown,
+                &local
+            ),
+            "auth: no answer; the stored password is not sent again before 2026-01-02T03:04:05Z. \
+             Wait until the time this names, then call again once. The user need do nothing."
+        );
     }
 
     #[test]

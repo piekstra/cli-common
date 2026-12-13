@@ -32,6 +32,10 @@ pub struct Server {
     pub extra_instructions: Option<String>,
     /// The command a person signs in with, where it is not `<bin> auth login`.
     sign_in_command: Option<String>,
+    /// [`Server::with_profiles`].
+    profiles: bool,
+    /// The profile the server acts as now, for an error ([`Toolset::profile`]).
+    profile: Option<String>,
     /// A non-local host's wording, set by [`Server::hosted`]; `None` for
     /// the local host. One field for one fact, so the two sentences can
     /// never disagree about which host this is.
@@ -59,6 +63,8 @@ impl Server {
             tool_prefix: tool_prefix.into(),
             extra_instructions: None,
             sign_in_command: None,
+            profiles: false,
+            profile: None,
             hosted: None,
         }
     }
@@ -70,6 +76,39 @@ impl Server {
     pub fn sign_in_command(mut self, command: impl Into<String>) -> Self {
         self.sign_in_command = Some(command.into());
         self
+    }
+
+    /// The CLI's account commands take `--profile <NAME>` (DESIGN.md §2.5): the
+    /// commands named to the model do too. A command given to
+    /// [`sign_in_command`](Self::sign_in_command) is used as it is.
+    ///
+    /// The instructions say `<NAME>`: they are given once, at the start, and a
+    /// profile can be renamed. An error puts [`Toolset::profile`] in its place, in a
+    /// given command as well.
+    pub fn with_profiles(mut self) -> Self {
+        self.profiles = true;
+        self
+    }
+
+    /// This server with the name an error fills in.
+    fn acting_as(mut self, profile: Option<String>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// `<bin> <command>`, with the profile where the CLI has them.
+    pub(crate) fn command(&self, command: &str) -> String {
+        match self.profiles {
+            true => self.named(&format!("{} {command} --profile <NAME>", self.bin)),
+            false => format!("{} {command}", self.bin),
+        }
+    }
+
+    fn named(&self, command: &str) -> String {
+        match &self.profile {
+            Some(name) => command.replace("<NAME>", name),
+            None => command.to_string(),
+        }
     }
 
     /// Run on a host other than the user's own copy of the CLI (a Worker
@@ -106,18 +145,25 @@ impl Server {
         }
     }
 
+    /// The local command that signs in.
+    pub(crate) fn login_command(&self) -> String {
+        match &self.sign_in_command {
+            Some(command) => self.named(command),
+            None => self.command("auth login"),
+        }
+    }
+
     /// What the model asks of the user when a credential is missing or
     /// rejected.
     pub(crate) fn sign_in(&self) -> String {
         match &self.hosted {
             Some(h) => h.sign_in_remedy.clone(),
-            None => match &self.sign_in_command {
-                Some(command) => format!("ask the user to run `{command}` in a terminal"),
-                None => format!(
-                    "ask the user to run `{} auth login` in a terminal",
-                    self.bin
-                ),
-            },
+            None => {
+                format!(
+                    "ask the user to run `{}` in a terminal",
+                    self.login_command()
+                )
+            }
         }
     }
 
@@ -179,6 +225,13 @@ pub trait Toolset {
     fn server(&self) -> Server;
     fn tools(&self) -> Vec<ToolDef>;
     async fn call(&self, name: &str, args: Value) -> Result<ToolOutput, ToolError>;
+
+    /// The name the server's profile has now, asked when a call failed, for the
+    /// commands an error names (`pk_cli_config::profile::Pinned::name`). `None`, as
+    /// by default, leaves `<NAME>` in them.
+    fn profile(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A borrowed toolset is a toolset, so a wrapper (a host's own wording,
@@ -194,6 +247,10 @@ impl<T: Toolset + ?Sized> Toolset for &T {
 
     async fn call(&self, name: &str, args: Value) -> Result<ToolOutput, ToolError> {
         (**self).call(name, args).await
+    }
+
+    fn profile(&self) -> Option<String> {
+        (**self).profile()
     }
 }
 
@@ -299,7 +356,7 @@ pub async fn call_tool<T: Toolset + ?Sized>(
             .render(&server),
         ),
         Ok(output) => CallToolResult::success(output),
-        Err(e) => CallToolResult::error(e.render(&server)),
+        Err(e) => CallToolResult::error(e.render(&server.acting_as(toolset.profile()))),
     })
 }
 
@@ -449,6 +506,48 @@ mod tests {
         let r = call("demo_items", json!({"limit": 5}));
         assert!(!r.is_error(), "{}", r.text());
         assert_eq!(r.structured().unwrap()["returned"], 5);
+    }
+
+    /// The instructions name no profile: they are given once, and it can be renamed.
+    /// An error names the one the server acts as now, also in the CLI's own command.
+    #[test]
+    fn the_profile_is_named_in_errors_and_not_in_the_instructions() {
+        struct Pinned(Server, Option<&'static str>);
+        impl Toolset for Pinned {
+            fn server(&self) -> Server {
+                self.0.clone()
+            }
+            fn tools(&self) -> Vec<ToolDef> {
+                Demo.tools()
+            }
+            async fn call(&self, name: &str, args: Value) -> Result<ToolOutput, ToolError> {
+                Demo.call(name, args).await
+            }
+            fn profile(&self) -> Option<String> {
+                self.1.map(str::to_string)
+            }
+        }
+        let plain = Demo.server().with_profiles();
+        let own = plain
+            .clone()
+            .sign_in_command("demo auth login --browser --profile <NAME>");
+        for (server, command) in [
+            (plain, "demo auth login --profile"),
+            (own, "demo auth login --browser --profile"),
+        ] {
+            let pinned = Pinned(server.clone(), Some("work"));
+            let says = instructions(&pinned);
+            assert!(says.contains(&format!("`{command} <NAME>`")), "{says}");
+            assert!(!says.contains("work"), "{says}");
+            let failed = |t: &Pinned| {
+                let r = block_on(call_tool(t, "demo_fail", None)).unwrap();
+                r.text().to_string()
+            };
+            let text = failed(&pinned);
+            assert!(text.contains(&format!("`{command} work`")), "{text}");
+            let text = failed(&Pinned(server, None));
+            assert!(text.contains(&format!("`{command} <NAME>`")), "{text}");
+        }
     }
 
     #[test]

@@ -469,6 +469,46 @@ fn a_removal_during_a_browser_sign_in_leaves_no_browser_profile() {
     assert!(cli.load().unwrap().is_empty());
 }
 
+/// A session that was not stored is ended, once and only then, and the error says
+/// whether the provider confirmed it.
+#[test]
+fn a_sign_in_that_could_not_be_stored_is_ended_at_the_provider() {
+    for (confirmed, says) in [(true, "was ended"), (false, "may still be live")] {
+        let cli = Browsing::new();
+        let ended = RefCell::new(Vec::new());
+        let sign_in = |removed: bool| {
+            browser_signin_or_end(
+                &lock(&cli.dir),
+                || cli.load(),
+                &cli.started,
+                || {
+                    if removed {
+                        cli.drop_entry()?;
+                    }
+                    Ok("one")
+                },
+                |now, session| {
+                    cli.stored.set(Some(*session));
+                    Ok(now.clone())
+                },
+                |storage| cli.forget(storage),
+                |session| {
+                    ended.borrow_mut().push(*session);
+                    confirmed
+                },
+            )
+        };
+        sign_in(false).unwrap();
+        assert!(ended.borrow().is_empty());
+        let lost = sign_in(true).unwrap_err().to_string();
+        assert!(
+            lost.contains("was removed") && lost.contains(says),
+            "{lost}"
+        );
+        assert_eq!(*ended.borrow(), ["one"]);
+    }
+}
+
 #[test]
 fn a_browser_profile_that_cannot_be_forgotten_is_said_after_the_first_error() {
     let cli = Browsing::new();

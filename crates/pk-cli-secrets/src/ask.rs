@@ -3,8 +3,9 @@
 //! failure ([`AskedRead`]).
 //!
 //! On macOS a binary that is not yet in a keychain item's lists raises a
-//! dialog when it reads the item, and [`CredentialStore::get`] waits on it
-//! for as long as it takes. A quiet read turns that off
+//! dialog when it reads the item, and [`CredentialStore::get`] waits on it: for as
+//! long as it takes, unless the store's reads are bounded ([`crate::wait`]), as those
+//! of `for_binary` are where no terminal is. A quiet read turns that off
 //! (`SecKeychainSetUserInteractionAllowed`): macOS answers "refused" in
 //! milliseconds instead, whether it is the access list, the partition list
 //! (a newly built binary) or a locked keychain that would have needed the

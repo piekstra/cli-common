@@ -30,11 +30,13 @@ pub mod command;
 mod file;
 mod flag;
 pub mod leftovers;
+mod pinned;
 mod reserved;
 
 pub(crate) use file::for_file;
 pub use file::NEWER_KEY;
 pub use flag::{DefaultHelp, FlagHelp, ProfileFlag};
+pub use pinned::{Pinned, PROFILE_REMOVED};
 pub use pk_cli_core::StorageName;
 pub use reserved::is_library_entry;
 
@@ -91,7 +93,8 @@ impl ProfileName {
                 "`{}` is not a profile name: use 1 to {MAX_LEN} lowercase letters, digits, \
                  `-` or `_`, starting with a letter or a digit",
                 name.escape_debug()
-            )))
+            ))
+            .because(Reason::ProfileInvalid))
         }
     }
 
@@ -449,6 +452,35 @@ fn kept_under<'a>(name: &'a ProfileName, entry: &'a Map<String, Value>) -> Optio
     }
 }
 
+/// Take the profile kept under `storage` out of each `profiles` object in `config`,
+/// a config as JSON. Whether there was one.
+pub(crate) fn forget_in(config: &mut Value, storage: &StorageName) -> bool {
+    let mut found = false;
+    match config {
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                if let ("profiles", Value::Object(profiles)) = (key.as_str(), &mut *value) {
+                    let count = profiles.len();
+                    profiles.retain(|name, entry| {
+                        let recorded = entry.get(STORAGE_KEY).map(Value::as_str);
+                        recorded.unwrap_or(Some(name)) != Some(storage.as_str())
+                    });
+                    found |= profiles.len() < count;
+                } else {
+                    found |= forget_in(value, storage);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                found |= forget_in(item, storage);
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
 fn record(entry: &mut Map<String, Value>, storage: &StorageName) {
     entry.insert(STORAGE_KEY.into(), Value::String(storage.to_string()));
 }
@@ -564,9 +596,11 @@ fn missing(configured: &Profiles, bin: &str, adopts: bool) -> CliError {
                 there is no default profile";
     if configured.is_empty() {
         CliError::Usage(format!("{base}; no profile is configured"))
+            .because(Reason::ProfileRequired)
             .with_remedy(first_profile(bin, adopts))
     } else {
         CliError::Usage(format!("{base}; profiles: {}", configured.joined()))
+            .because(Reason::ProfileRequired)
             .with_remedy(format!("pass one, e.g. `{bin} --profile <NAME> …`"))
     }
 }
@@ -607,20 +641,18 @@ pub fn resolve_from(
         (None, Some(value)) => Err(CliError::Usage(format!(
             "{env_var} is no longer read: a profile is named on the command line only"
         ))
+        .because(Reason::ProfileRequired)
         .with_remedy(format!("pass `--profile {}` instead", value.escape_debug()))),
         (given, _) => require(given, configured, bin),
     }
 }
 
 fn unknown(name: &ProfileName, configured: &Profiles) -> CliError {
-    if configured.is_empty() {
-        CliError::Usage(format!("no profile `{name}`; no profile is configured"))
-    } else {
-        CliError::Usage(format!(
-            "no profile `{name}`; configured: {}",
-            configured.joined()
-        ))
-    }
+    let configured = match configured.is_empty() {
+        true => "no profile is configured".to_string(),
+        false => format!("configured: {}", configured.joined()),
+    };
+    CliError::Usage(format!("no profile `{name}`; {configured}")).because(Reason::ProfileUnknown)
 }
 
 /// `profiles list --json`. Fields are added within `/v1` only as optional

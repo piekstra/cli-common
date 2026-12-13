@@ -48,6 +48,7 @@ pub mod reach;
 pub mod resolve;
 pub mod signing;
 mod split;
+pub mod wait;
 
 pub use ask::{AskedRead, QuietRead};
 pub use op::{OnePassword, OpArgs, OpRef};
@@ -209,18 +210,56 @@ impl Drop for Secret {
 /// `for_binary("fpl")` yields the family service name `piekstra.fpl`.
 pub struct CredentialStore {
     service: String,
+    bound: Bound,
+    /// The CLI whose `auth key` an unanswered read names.
+    bin: Option<String>,
+}
+
+/// How long [`CredentialStore::get`] may wait.
+#[derive(Clone)]
+enum Bound {
+    None,
+    Wait(std::time::Duration),
+    /// The variable that sets it does not read. Said by the first read, as making a
+    /// store cannot fail.
+    Bad(CliError),
 }
 
 impl CredentialStore {
     pub fn new(service: impl Into<String>) -> Self {
         CredentialStore {
             service: service.into(),
+            bound: Bound::None,
+            bin: None,
         }
     }
 
-    /// Family convention: service name `piekstra.<binary>` (SPEC v1 §1.7).
+    /// Family convention: service name `piekstra.<binary>` (SPEC v1 §1.7). Its
+    /// reads are bounded where nobody may be there to answer a dialog
+    /// ([`wait::key_wait`]).
     pub fn for_binary(binary: &str) -> Self {
-        CredentialStore::new(format!("piekstra.{binary}"))
+        CredentialStore::new(format!("piekstra.{binary}")).bound_reads_for(binary)
+    }
+
+    /// Hold every [`get`](Self::get) to `wait`; `None` waits for the answer. A read
+    /// that runs out is exit 3, reason `key_not_read` ([`wait::unanswered`]). Until its
+    /// dialog is answered no bounded read of this process asks again, and what it gives
+    /// then is not kept ([`wait`]).
+    pub fn bound_reads(mut self, wait: Option<std::time::Duration>) -> Self {
+        self.bound = wait.map_or(Bound::None, Bound::Wait);
+        self
+    }
+
+    /// [`bound_reads`](Self::bound_reads) with the bound `bin`'s reads have
+    /// ([`wait::key_wait`]).
+    pub fn bound_reads_for(mut self, bin: &str) -> Self {
+        self.bound = match wait::key_wait(bin) {
+            Ok(None) => Bound::None,
+            Ok(Some(wait)) => Bound::Wait(wait),
+            Err(e) => Bound::Bad(e),
+        };
+        self.bin = Some(bin.to_string());
+        self
     }
 
     pub fn service(&self) -> &str {
@@ -243,7 +282,24 @@ impl CredentialStore {
     /// an error naming the item. A keychain this process cannot reach is an error
     /// ([`reach::unreachable`], exit 5), never `None`.
     pub fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
-        split::get(&OsItems(self), account, split::ITEM_LIMIT)
+        let wait = match &self.bound {
+            Bound::None => return split::get(&OsItems(self), account, split::ITEM_LIMIT),
+            Bound::Wait(wait) => *wait,
+            Bound::Bad(e) => return Err(e.clone()),
+        };
+        let store = CredentialStore::new(self.service.clone());
+        let account = account.to_string();
+        wait::bounded(wait, self.bin.as_deref(), move || store.get(&account))
+    }
+
+    /// How long [`get`](Self::get) waits: what [`bound_reads`](Self::bound_reads) or
+    /// the CLI's variable set. An error for a variable that does not read (exit 2).
+    pub fn read_wait(&self) -> Result<Option<std::time::Duration>, CliError> {
+        match &self.bound {
+            Bound::None => Ok(None),
+            Bound::Wait(wait) => Ok(Some(*wait)),
+            Bound::Bad(e) => Err(e.clone()),
+        }
     }
 
     /// Store (or overwrite) a credential in the keychain. On Windows, a value over
