@@ -11,7 +11,8 @@
 //!
 //! One try without an answer must not sign anyone out for good, so after the
 //! first a run may send the password once more, [`PAUSE_SECS`] later. The second
-//! in a row stops like the rest.
+//! in a row stops like the rest. A try that the provider did not judge (a rate
+//! limit, a server error, no connection) leaves what was on record.
 //!
 //! [`send_password`] is the one way to send a stored password without a person.
 //! The caller holds its refresh lock and has read the entry again under it. The
@@ -52,6 +53,7 @@
 //!         &mut login,
 //!         |l| &mut l.guard,
 //!         now,
+//!         Sender::Run,
 //!         save,
 //!         |block| {
 //!             CliError::Auth(format!("the stored password was not sent: svc {}", block.why.said()))
@@ -160,15 +162,11 @@ impl PasswordGuard {
             .filter(|b| !b.again_at.as_deref().is_some_and(due))
     }
 
-    /// A person confirmed one more try, or the password just signed in.
-    pub fn clear(&mut self) {
-        self.password_block = None;
-    }
-
-    /// Another try at `now` came to `why`, after `before`.
+    /// A try at `now` came to `why`, after `before`. Only the first without an
+    /// answer lets a run send the password again: one that a person confirmed
+    /// comes after another record, and earns no more.
     fn block(&mut self, why: Why, now: u64, before: Option<&PasswordBlock>) {
-        let second = before.is_some_and(|b| b.why == Why::OutcomeUnknown);
-        let pause = why == Why::OutcomeUnknown && !second;
+        let pause = why == Why::OutcomeUnknown && before.is_none();
         self.password_block = Some(PasswordBlock {
             why,
             at: rfc3339(now),
@@ -206,8 +204,18 @@ impl Unsigned {
     }
 }
 
+/// Who decided that the stored password goes out now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sender {
+    /// The run itself, which a record stops.
+    Run,
+    /// A person confirmed one try. The record stays until the password signs in
+    /// or is judged again.
+    Person,
+}
+
 /// Send the password that `login`, as it was just read under the caller's lock,
-/// holds: once, and not when an earlier try stops it.
+/// holds: once, and not when an earlier try stops `sender`.
 ///
 /// `guard` finds the record in the entry. `save` writes the entry under the
 /// lock: before the password goes (a failure sends nothing), and again when it
@@ -219,11 +227,12 @@ pub fn send_password<L, T>(
     login: &mut L,
     guard: impl Fn(&mut L) -> &mut PasswordGuard,
     now: u64,
+    sender: Sender,
     save: impl Fn(&L) -> Result<(), CliError>,
     blocked: impl FnOnce(&PasswordBlock) -> CliError,
     send: impl FnOnce(&L) -> Result<T, Unsigned>,
 ) -> Result<T, CliError> {
-    if let Some(block) = guard(login).blocked(now) {
+    if let (Sender::Run, Some(block)) = (sender, guard(login).blocked(now)) {
         return Err(blocked(block));
     }
     let before = guard(login).record().cloned();
@@ -233,7 +242,7 @@ pub fn send_password<L, T>(
     })?;
     match send(login) {
         Ok(signed_in) => {
-            guard(login).clear();
+            guard(login).password_block = None;
             Ok(signed_in)
         }
         Err(Unsigned { error, why }) => {
@@ -274,6 +283,15 @@ mod tests {
         now: u64,
         answer: Result<(), Unsigned>,
     ) -> (bool, Result<(), CliError>) {
+        run_as(Sender::Run, stored, now, answer)
+    }
+
+    fn run_as(
+        sender: Sender,
+        stored: &RefCell<String>,
+        now: u64,
+        answer: Result<(), Unsigned>,
+    ) -> (bool, Result<(), CliError>) {
         let mut login: Entry = serde_json::from_str(&stored.borrow()).unwrap();
         let sent = Cell::new(false);
         let save = |l: &Entry| {
@@ -284,6 +302,7 @@ mod tests {
             &mut login,
             |l| &mut l.guard,
             now,
+            sender,
             save,
             |b| CliError::Auth(format!("the provider {}", b.why.said())).because(b.why.reason()),
             |_| {
@@ -374,10 +393,10 @@ mod tests {
         assert!(run(&stored, NOW, Ok(())).0);
     }
 
-    /// Storing a password again clears it, the same one too, and so does a
-    /// person who confirms a retry. A record of the password before is none.
+    /// Storing a password again clears it, the same one too. A record of the
+    /// password before is none.
     #[test]
-    fn a_person_clears_it() {
+    fn a_password_stored_again_has_no_record() {
         let mut old = PasswordGuard::for_new_password().unwrap();
         old.block(Why::Refused, NOW, None);
         assert!(old.blocked(NOW).is_some());
@@ -385,8 +404,32 @@ mod tests {
         assert_eq!(again.record(), None);
         again.password_block = old.password_block.clone();
         assert_eq!(again.record(), None, "that is the password before");
-        old.clear();
-        assert_eq!(old.record(), None);
+    }
+
+    /// A try that a person confirmed goes out past the record, which stays when
+    /// the provider did not judge it. One without an answer earns no other.
+    #[test]
+    fn a_confirmed_try_keeps_the_record_until_it_is_judged() {
+        let stored = entry(PasswordGuard::default());
+        assert!(run(&stored, NOW, failed(Why::Refused)).0);
+        let on_record = stored.borrow().clone();
+        let untried = Err(Unsigned::untried(CliError::Upstream("busy".into())));
+        assert!(run_as(Sender::Person, &stored, NOW + 9, untried).0);
+        assert_eq!(*stored.borrow(), on_record);
+        assert!(!run(&stored, NOW + 9, Ok(())).0);
+
+        assert!(
+            run_as(
+                Sender::Person,
+                &stored,
+                NOW + 9,
+                failed(Why::OutcomeUnknown)
+            )
+            .0
+        );
+        assert!(!run(&stored, NOW + 9 + 400 * 86_400, Ok(())).0);
+        assert!(run_as(Sender::Person, &stored, NOW + 10, Ok(())).1.is_ok());
+        assert!(run(&stored, NOW + 10, Ok(())).0);
     }
 
     /// What cannot be put on record is not sent.
@@ -397,6 +440,7 @@ mod tests {
             &mut login,
             |g| g,
             NOW,
+            Sender::Run,
             |_| Err(CliError::Other("read-only".into())),
             |_| unreachable!(),
             |_| -> Result<(), Unsigned> { panic!("sent") },

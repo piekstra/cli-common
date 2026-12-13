@@ -1441,7 +1441,12 @@ run: a renewal that failed once, a lock that was not had included, is not tried 
 for the run's later requests. They get its error at once. `auth login` stores a new `PasswordGuard` with the
 password, and a script cannot repeat it with the stored one: an `auth login` that
 uses what is stored goes through the same call. A person confirms one more try with
-`auth retry` (asks; `--force`; exit 6 when it cannot ask). `auth status` has
+`auth retry` (asks; `--force`; exit 6 when it cannot ask): it passes
+`Sender::Person` for that one send and clears nothing, so the record stands until
+the password signs in or is judged again. It sends the password itself: a refresh
+that works says nothing of it. This lowers the risk of a locked account and does not
+end it: after a rate limit, a server error or no connection a later run sends the
+password again, and no text of a CLI may promise more. `auth status` has
 `password_block` while there is one.
 
 **A sign-in that could not be stored** is live at the provider and known to nobody.
