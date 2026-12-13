@@ -103,8 +103,7 @@ lasts for that binary, while "Allow" covers one read. An upgrade is a new
 binary too, even signed with the same identity: without an Apple team ID
 the item's partition list names each build's code hash. So every install of
 a rebuilt CLI costs the owner one "Always Allow" per item, and until it is
-answered an unattended run waits on the dialog, or gets `KeyLoad::Waiting`
-from a bounded read (below). A release-signed build installed by
+answered an unattended run ends with exit 3 (below). A release-signed build installed by
 `self-update` reads the key through `pk-keyread` instead, which holds the
 grant for every vault, so it asks nothing after the CLI's one migration
 dialog (cli-common's `docs/keyread.md`). A process that builds
@@ -115,13 +114,16 @@ more than once) shares one vault, so it reads the key once: keep
 answers, call `load_key(wait)` on that vault before the first sign-in is
 read. It reads on a thread of its own and holds none of the vault's locks,
 so an unanswered dialog is `KeyLoad::Waiting`. Until it is answered, the
-vault's reads and writes that need the key fail at once with exit 3. A
-process nobody may be watching (a server, a scheduled run) also builds its
-vault with `bound_key_reads(wait)`. That holds every later read of the key
-to the same bound: the read again after another process replaced the key
-(a reset and a new sign-in in a terminal), and a write's. Without it such a
-read waits on the dialog holding the vault's key lock, and every other user
-of the shared vault waits behind it.
+reads and writes of every vault in the process that need the key fail at
+once with exit 3.
+
+Without a terminal, a `for_binary` vault waits 60 s at most
+(`<PREFIX>_KEYCHAIN_WAIT`; `0` for none), then fails with exit 3,
+`key_not_read`; DESIGN.md §2.5. A server or scheduled run may set its own
+limit with `bound_key_reads(wait)`, which also covers one started at a
+terminal. Either holds every later read of the key to the same bound: the
+read again after another process replaced the key (a reset and a new sign-in
+in a terminal), and a write's.
 
 ## Mounting the commands
 
@@ -155,7 +157,7 @@ exist or none does.
 | Command | Does | Output |
 |---|---|---|
 | `login --profile <NAME>` | Opens the browser to Google's consent (PKCE, loopback redirect on 127.0.0.1), checks a refresh token came back and every scope asked for was granted, reads the account's email from Drive, then stores the client, the tokens and the profile together. `--no-browser` prints the address; `--wait <MINUTES>` (default 5) | `auth-login/v1` plus `profile`, `username`, `scopes` |
-| `status [--local]` | The stored sign-in, and one `about` call to Drive unless `--local` (which reads no keychain) | `auth-status/v1` plus `profile`, `scopes`, `client`, `signed_in_at` |
+| `status [--local]` | The stored sign-in, and one `about` call to Drive unless `--local` (which reads no keychain). Writes the account into a sign-in from before v0.56.0 that names none | `auth-status/v1` plus `profile`, `scopes`, `client`, `signed_in_at` |
 | `logout [--revoke] [--forget]` | Removes the token set. `--revoke` then also revokes the grant at Google, which ends every sign-in of that account through any client of the Cloud project (a web app's too), on every machine. `--forget` removes the profile and its client too, and the vault's key item once the vault holds no entry at all | `drive-logout/v1` |
 | `about` | The account's email and storage quota | `drive-about/v1` |
 | `client import --file <PATH> \| --stdin \| --from-profile <NAME> \| --from-cli <CLI> [--cli-profile <NAME>] [--overwrite]` | Stores a Desktop client's JSON (`--client-file`, `--client-stdin` as on `login` work too), or copies the client another profile of this CLI holds, without its sign-in (`from_profile` in the output), or the one another family CLI's profile holds (`from_cli`, and the profile it came from as `cli_profile`; `--cli-profile` is required, never inferred). Replacing a different client needs `--overwrite` and drops the profile's sign-in | `drive-client/v1` |
@@ -191,7 +193,9 @@ A store or command that started for one Google account sends nothing once
 another command has signed the profile in to a different one: exit 3, reason
 `account_mismatch`. Run it again to use the account signed in now. The account
 is kept in the token's own vault entry, written with it; an entry from before
-v0.56.0 has none, and the profile's record in `drive.json` is asked. Where the
+v0.56.0 has none, and the profile's record in `drive.json` is asked. `status`
+(not `--local`) writes the account into such an entry once Google has
+confirmed it is the profile's. Where the
 two differ, a sign-in stored its token and not its record: nothing is sent
 either, with the same reason, until the profile is signed in again.
 

@@ -49,6 +49,8 @@ spellings are kept one major version):
 <bin> auth key          # read the credential's key from the keychain once and say what the
                         #   keychain did (see 1.4). --no-dialog, --wait <SECONDS>. For a CLI
                         #   with a keychain credential: the first call after an install.
+<bin> auth retry        # one more try of a stored password that did not sign in (auth-retry/v1,
+                        #   §2.5). Asks; --force. For a CLI that sends one by itself.
 <bin> auth reset        # every sign-in on this machine, of every profile and --config, and the
                         #   vault's key (auth-reset/v1, §2.5). Asks; --force. For a lost key.
 
@@ -167,7 +169,7 @@ with this schema, below.) This retires utiman's
 | Field | |
 |---|---|
 | `read`, `source` | whether the keychain gave the item, and `keychain` or `none`. The command has no cache, so what it read never came from one |
-| `outcome` | `read`, `absent` (no such item; no dialog is raised for one), `refused` (denied, or it could not ask), `needs_dialog` (`--no-dialog`), `no_answer` (`--wait` ran out), `failed` |
+| `outcome` | `read`, `absent` (no such item; no dialog is raised for one), `refused` (denied, or it could not ask), `needs_dialog` (`--no-dialog`), `no_answer` (`--wait` ran out, or without it the vault's own limit: 60 s with no terminal, `<PREFIX>_KEYCHAIN_WAIT`; §2.5), `failed` |
 | `dialog_needed` | whether reading the item needed a dialog: with `read`, that one was raised and answered. Absent off macOS |
 | `grant` | `always` (no dialog was needed, or it was answered Always Allow) or `once` (Allow: the next read asks again). Absent off macOS and when nothing was read |
 | `signing` | the running binary's signature: `kind` (`certificate`, `ad-hoc`, `unsigned`), the certificate's name, the identifier, the team ID and the `cdhash` a keychain item's partition list holds. macOS only |
@@ -237,9 +239,9 @@ which gets reworded with no compile error. Neither changes the exit code or the 
 `Provider` reason as spelled, so spell it `snake_case`) and `error.remedy`, so a script
 branches on the cause too (v0.33.4). A
 pattern such as `CliError::Auth(_)` does not see through this detail: such a caller
-uses `is_auth()` or matches on `base()`. The shared crates' own errors stay plain, so a
-CLI's patterns over them keep working; a CLI that types a cause checks its own patterns
-when it does.
+uses `is_auth()` or matches on `base()`. A shared crate's error may carry a reason (the
+`--profile` errors do since v0.57.0, §2.5), so match on `e.base()` or ask the accessor
+(`is_auth()`, `profile_not_usable()`), not a bare variant pattern.
 
 ### 1.6 `info` — machine discovery (v1.1, enables manifest auto-generation)
 
@@ -797,8 +799,10 @@ Only an unknown tool name is a protocol error (JSON-RPC `-32602`).
 | 6 | `confirmation_required` | nothing was changed |
 | 1 | `other` | to have the user check `<bin> auth status` |
 
-Two reasons replace these, whatever the exit code, and neither starts with a
-sign-in: `key_not_read` asks the user to answer the keychain's dialog with
+Some reasons replace these, whatever the exit code, and none starts with a
+sign-in. `profile_required`, `profile_unknown`, `profile_invalid` and
+`profile_removed` ask the user to set the server's `--profile` and restart it, and
+tell the model not to call again with other arguments, since the profile is none. `key_not_read` asks the user to answer the keychain's dialog with
 Always Allow, then to call again. `account_mismatch` says that the profile may
 be signed in to another account now and to call again once if the user wants
 that one; if it says so again, the stored sign-in and the CLI's record disagree,
@@ -808,7 +812,7 @@ A tool may replace the remedy with its own (`ToolError::with_fix`: "call
 coinbase_accounts to see the account names"). The `auth` and `other`
 remedies above are the local host's. A CLI whose sign-in is not plain
 `<bin> auth login` names its command with `Server::sign_in_command`, which the
-instructions and every auth error but those two use. A host where that fixes nothing (a
+instructions and every auth error but those use. A host where that fixes nothing (a
 Worker) sets its own with `Server::hosted`, which replaces it.
 
 A tool's text carries one remedy. An error's `with_remedy` (§1.5) is for a terminal and
@@ -1382,8 +1386,11 @@ long. Without one it waits 60 s (`pk_cli_secrets::wait::UNATTENDED_WAIT`).
 `<PREFIX>_KEYCHAIN_WAIT` changes that: whole seconds, `0` for no limit, anything
 else is exit 2. `Vault::for_binary`, `keychain_for` and
 `CredentialStore::for_binary` apply it; a server calls `bound_key_reads` with its
-own wait, and `unbound_key_reads` takes it away. A process raises one dialog:
-after a wait ran out, its later reads fail at once until that one is answered.
+own wait, and `unbound_key_reads` takes it away. `auth key` without `--wait` waits
+as long as the store it reads (`KeyStore::read_wait`). A process raises one dialog:
+its bounded reads go one at a time, and after a wait ran out the later ones fail at
+once until that dialog is answered. What it gave then is not kept, since the item
+can have changed: the next read asks the keychain.
 
 | What happened | Exit | Reason |
 |---|---|---|
@@ -1448,6 +1455,11 @@ that works says nothing of it. This lowers the risk of a locked account and does
 end it: after a rate limit, a server error or no connection a later run sends the
 password again, and no text of a CLI may promise more. `auth status` has
 `password_block` while there is one.
+
+| Document | Fields |
+|---|---|
+| `password_block` in `auth-status/v1` (`PasswordBlock::status`) | `reason`, the slug of the table above, `at`, and `again_at` where a run may try once more by itself. Absent without a record |
+| `auth-retry/v1` (`RetryArgs`, `RetryDone`), after a sign-in that worked | `signed_in` (`true`), and `org` for a CLI whose sign-ins are for an organization each. One that did not is the error |
 
 **A sign-in that could not be stored** is live at the provider and known to nobody.
 A CLI that can end one there uses `store_signin_or_end` and

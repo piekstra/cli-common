@@ -290,13 +290,20 @@ impl<'a> Reset<'a> {
         let mut own = Map::new();
         let mut failed: Vec<(String, CliError)> = Vec::new();
         let mut unsettled = None;
-        let mut entries_removed = 0;
+        let entries_removed;
         match self.lock.forget_settling(|| self.vault.clear(), || Ok(())) {
             Ok(gone) => {
                 entries_removed = gone.found + gone.again.unwrap_or(0);
                 unsettled = gone.unsettled;
             }
-            Err(e) => failed.push(("the vault".into(), e)),
+            // Entries go one by one, and the key last: some can be gone.
+            Err(e) => {
+                entries_removed = match self.vault.entry_count() {
+                    Ok(left) => contents.entries.saturating_sub(left),
+                    Err(_) => 0,
+                };
+                failed.push(("all of the vault".into(), e));
+            }
         }
         if let Some(field) = self.count_as {
             own.insert(field.into(), json!(entries_removed));
@@ -336,17 +343,19 @@ impl<'a> Reset<'a> {
             .iter()
             .map(|(what, e)| format!("{what} ({e})"))
             .collect();
-        let removed: Vec<String> = match failed.iter().any(|(what, _)| what == "the vault") {
-            true => Vec::new(),
-            false => vec![format!("{entries_removed} vault entries and the key")],
-        }
-        .into_iter()
-        .chain(
-            done.also
-                .iter()
-                .map(|a| format!("{} ({})", a.what, a.removed)),
-        )
-        .collect();
+        let vault = match failed.iter().any(|(what, _)| what == "all of the vault") {
+            true if entries_removed == 0 => None,
+            true => Some(format!("{entries_removed} vault entries")),
+            false => Some(format!("{entries_removed} vault entries and the key")),
+        };
+        let removed: Vec<String> = vault
+            .into_iter()
+            .chain(
+                done.also
+                    .iter()
+                    .map(|a| format!("{} ({})", a.what, a.removed)),
+            )
+            .collect();
         let removed = match removed.is_empty() {
             true => "nothing was removed".to_string(),
             false => format!("removed: {}", removed.join(", ")),

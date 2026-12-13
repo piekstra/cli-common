@@ -7,8 +7,14 @@
 //! reason `key_not_read` ([`unanswered`]).
 //!
 //! **One process asks once.** Every read of a program that has no grant raises a
-//! dialog of its own, so while one is open ([`one_is_open`]) each later bounded
-//! read fails at once. Once it is answered the next read runs as usual.
+//! dialog of its own, so the bounded reads of a process go one at a time. One that
+//! comes while another runs waits for it, as long as its own bound, and then reads.
+//! Once a read has run out with its dialog unanswered ([`one_is_open`]) each later one
+//! fails at once, until that dialog is answered.
+//!
+//! **What a late answer gave is not kept.** Between the dialog and the next read the
+//! item can have been replaced or deleted, by this process or another, so only that it
+//! was answered is remembered, and the next read asks the keychain itself.
 //!
 //! **The dialog after the process ended.** The `pk-keyread` helper is a process of
 //! its own and goes on waiting, so its dialog stays and "Always Allow" there still
@@ -16,11 +22,11 @@
 //! is the system's to close once the process is gone. So the error says "if it is
 //! still open", and names `auth key` for when it is not.
 
+use std::cell::Cell;
 use std::io::IsTerminal;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use pk_cli_core::{CliError, Reason};
 
@@ -97,104 +103,152 @@ pub fn unanswered(wait: Option<Duration>, bin: Option<&str>) -> CliError {
         ))
 }
 
-/// How many reads ran out with their dialog unanswered.
-static OPEN: AtomicUsize = AtomicUsize::new(0);
+/// The bounded read that runs, of the whole process: a CLI may make a store for each
+/// read, and the dialogs are one person's.
+#[derive(Default)]
+struct Gate {
+    /// The read that runs, by number, and whether its caller gave up on it.
+    running: Option<(u64, bool)>,
+    next: u64,
+}
+
+static GATE: Mutex<Gate> = Mutex::new(Gate {
+    running: None,
+    next: 0,
+});
+static CHANGED: Condvar = Condvar::new();
+
+thread_local! {
+    /// This thread is inside [`OneRead::run`]: a store with a bound of its own under a
+    /// vault with one reads within the vault's.
+    static WITHIN: Cell<bool> = const { Cell::new(false) };
+}
+
+fn gate() -> MutexGuard<'static, Gate> {
+    GATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Whether a bounded read of this process ran out and is still unanswered, so that
 /// another would raise a second dialog.
 pub fn one_is_open() -> bool {
-    OPEN.load(Ordering::SeqCst) > 0
+    matches!(gate().running, Some((_, true)))
 }
 
-/// One keychain read on a thread of its own, for [`one_is_open`].
-#[derive(Clone, Default)]
-pub struct OneRead(Arc<Mutex<Progress>>);
+/// The process's one bounded keychain read, from before it starts until it ended,
+/// however long after its caller gave up. Dropping it ends it.
+#[derive(Debug)]
+pub struct OneRead(u64);
 
-#[derive(Default, PartialEq)]
-enum Progress {
-    #[default]
-    Asking,
-    RanOut,
-    Answered,
+/// Why a read may not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotNow {
+    /// Another one runs, and its caller still waits for it.
+    Running,
+    /// One ran out, and nobody has answered its dialog.
+    Unanswered,
 }
 
 impl OneRead {
-    /// Nobody waits for it any more, and it has not answered.
-    pub fn ran_out(&self) {
-        let mut now = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if *now == Progress::Asking {
-            *now = Progress::RanOut;
-            OPEN.fetch_add(1, Ordering::SeqCst);
+    /// Take the turn, if no other bounded read has it.
+    pub fn try_begin() -> Result<Self, NotNow> {
+        let mut gate = gate();
+        match gate.running {
+            Some((_, true)) => Err(NotNow::Unanswered),
+            Some((_, false)) => Err(NotNow::Running),
+            None => {
+                gate.next += 1;
+                gate.running = Some((gate.next, false));
+                Ok(Self(gate.next))
+            }
         }
     }
 
-    /// Run `read`, and count it as answered however it ends.
-    pub fn run<T>(self, read: impl FnOnce() -> T) -> T {
-        struct Answered(OneRead);
-        impl Drop for Answered {
-            fn drop(&mut self) {
-                let mut now = self.0 .0.lock().unwrap_or_else(PoisonError::into_inner);
-                if *now == Progress::RanOut {
-                    OPEN.fetch_sub(1, Ordering::SeqCst);
-                }
-                *now = Progress::Answered;
+    /// [`try_begin`](Self::try_begin), waiting for a running read until `deadline`.
+    pub fn begin(deadline: Instant) -> Result<Self, NotNow> {
+        loop {
+            match Self::try_begin() {
+                Err(NotNow::Running) => {}
+                done => return done,
+            }
+            let held = gate();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(NotNow::Running);
+            }
+            if matches!(held.running, Some((_, false))) {
+                let woken = CHANGED.wait_timeout(held, left);
+                drop(woken.unwrap_or_else(PoisonError::into_inner));
             }
         }
-        let _answered = Answered(self);
-        read()
+    }
+
+    /// For its caller: [`GivenUp::now`] once it stops waiting for the read.
+    pub fn caller(&self) -> GivenUp {
+        GivenUp(self.0)
+    }
+
+    /// Run `read`, on a thread of its own, and end the turn however it ends.
+    pub fn run<T>(self, read: impl FnOnce() -> T) -> T {
+        WITHIN.set(true);
+        let answer = read();
+        WITHIN.set(false);
+        answer
+    }
+}
+
+impl Drop for OneRead {
+    fn drop(&mut self) {
+        gate().running = None;
+        CHANGED.notify_all();
+    }
+}
+
+/// The caller's end of a [`OneRead`].
+#[derive(Debug, Clone, Copy)]
+pub struct GivenUp(u64);
+
+impl GivenUp {
+    /// Nobody waits for the read any more. Nothing when it has ended meanwhile.
+    pub fn now(&self) {
+        let mut gate = gate();
+        if let Some((running, given_up)) = &mut gate.running {
+            if *running == self.0 {
+                *given_up = true;
+                CHANGED.notify_all();
+            }
+        }
     }
 }
 
 type Answer = Result<Option<Secret>, CliError>;
 
-/// A keychain item: its service and its account.
-type Item = (String, String);
-
-/// The reads left to answer in the background, by service and account. The
-/// process's, not a store's: a CLI may make a store for each read, and a second
-/// read of the same item would raise a second dialog.
-static PENDING: Mutex<Vec<(Item, Receiver<Answer>)>> = Mutex::new(Vec::new());
-
-/// Run `read` on a thread of its own and wait at most `wait` for it. One still on
-/// its way from before is not asked again: its answer is taken when it has come,
-/// and until then this fails at once, for any item.
+/// Run `read` in this process's turn, on a thread of its own, waiting at most `wait`
+/// for both.
 pub(crate) fn bounded(
-    item: Item,
     wait: Duration,
     bin: Option<&str>,
     read: impl FnOnce() -> Answer + Send + 'static,
 ) -> Answer {
-    let ended = || {
-        CliError::Keychain("the keychain read ended without an answer".into())
-            .because(Reason::KeyNotRead)
-    };
-    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(at) = pending.iter().position(|(held, _)| *held == item) {
-        return match pending[at].1.try_recv() {
-            Err(TryRecvError::Empty) => Err(unanswered(Some(wait), bin)),
-            answered => {
-                pending.swap_remove(at);
-                answered.unwrap_or_else(|_| Err(ended()))
-            }
-        };
+    if WITHIN.get() {
+        return read();
     }
-    drop(pending);
-    if one_is_open() {
-        return Err(unanswered(Some(wait), bin));
-    }
+    let deadline = Instant::now() + wait;
+    let one = OneRead::begin(deadline).map_err(|_| unanswered(Some(wait), bin))?;
+    let caller = one.caller();
     let (tx, rx) = mpsc::channel();
-    let one = OneRead::default();
-    let running = one.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(running.run(read));
+        // The turn ends first, so that who hears the answer can read again at once.
+        let answer = one.run(read);
+        let _ = tx.send(answer);
     });
-    match rx.recv_timeout(wait) {
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(answer) => answer,
-        Err(RecvTimeoutError::Disconnected) => Err(ended()),
+        Err(RecvTimeoutError::Disconnected) => Err(CliError::Keychain(
+            "the keychain read ended without an answer".into(),
+        )
+        .because(Reason::KeyNotRead)),
         Err(RecvTimeoutError::Timeout) => {
-            let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-            pending.push((item, rx));
-            one.ran_out();
+            caller.now();
             Err(unanswered(Some(wait), bin))
         }
     }
@@ -223,42 +277,101 @@ mod tests {
         assert_eq!(variable("example-cli"), "EXAMPLE_CLI_KEYCHAIN_WAIT");
     }
 
-    /// One dialog, however often the item is read: the second read fails at once,
-    /// and the answer is taken by the first read after it came.
+    /// The gate is the process's, so the tests that use it take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    const SHORT: Duration = Duration::from_millis(30);
+    const LONG: Duration = Duration::from_secs(20);
+
+    fn text(answer: Answer) -> Option<String> {
+        answer.unwrap().map(|s| s.expose().to_string())
+    }
+
+    fn until(done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < LONG);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// One dialog: each later read fails at once while it is unanswered. What it gave
+    /// when it was answered is not handed out: the item was stored anew or deleted
+    /// since, here or by another process, and the next read sees that.
     #[test]
-    fn a_read_that_ran_out_is_not_asked_again_and_its_answer_is_kept() {
-        let item = || ("piekstra.demo".to_string(), "pending".to_string());
-        let (answer, dialog) = mpsc::channel::<()>();
-        let short = Duration::from_millis(20);
-        let e = bounded(item(), short, Some("demo"), move || {
-            let _ = dialog.recv();
-            Ok(Some(Secret::new("the key")))
-        })
-        .unwrap_err();
-        assert_eq!((e.exit_code(), e.reason()), (3, Some(Reason::KeyNotRead)));
-        let remedy = e.remedy().unwrap();
-        assert!(
-            remedy.starts_with("do not run this again yet") && remedy.contains("`demo auth key`"),
-            "{remedy}"
-        );
-        let again = || bounded(item(), short, Some("demo"), || panic!("a second dialog"));
-        assert!(again().unwrap_err().key_not_given());
-        // Nor is any other item: that would be a second dialog too.
-        let other = ("piekstra.demo".to_string(), "other".to_string());
-        let other = || bounded(other.clone(), short, None, || Ok(None));
-        assert!(one_is_open() && other().unwrap_err().key_not_given());
-        answer.send(()).unwrap();
-        let key = loop {
-            match again() {
-                Ok(key) => break key.unwrap(),
-                Err(e) => assert!(e.key_not_given()),
+    fn a_late_answer_is_not_kept() {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        for now in [Some("new"), None] {
+            let (answer, dialog) = mpsc::channel::<()>();
+            let e = bounded(SHORT, Some("demo"), move || {
+                let _ = dialog.recv();
+                Ok(Some(Secret::new("old")))
+            })
+            .unwrap_err();
+            assert_eq!((e.exit_code(), e.reason()), (3, Some(Reason::KeyNotRead)));
+            let remedy = e.remedy().unwrap();
+            assert!(
+                remedy.starts_with("do not run this again yet")
+                    && remedy.contains("`demo auth key`"),
+                "{remedy}"
+            );
+            let started = Instant::now();
+            let e = bounded(LONG, None, || panic!("a second dialog")).unwrap_err();
+            assert!(one_is_open() && e.key_not_given());
+            assert!(started.elapsed() < LONG / 2, "it did not wait");
+            answer.send(()).unwrap();
+            until(|| !one_is_open());
+            let read = bounded(LONG, None, move || Ok(now.map(Secret::new)));
+            assert_eq!(text(read).as_deref(), now);
+        }
+    }
+
+    /// Two reads at once: the second waits for the first, so no two dialogs are open,
+    /// and fails with it when nobody answers that one.
+    #[test]
+    fn overlapping_reads_raise_one_dialog() {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        for answered in [true, false] {
+            let (answer, dialog) = mpsc::channel::<()>();
+            let (opened, open) = mpsc::channel::<()>();
+            let wait = if answered { LONG } else { SHORT * 3 };
+            let first = std::thread::spawn(move || {
+                bounded(wait, None, move || {
+                    opened.send(()).unwrap();
+                    let _ = dialog.recv();
+                    Ok(Some(Secret::new("first")))
+                })
+            });
+            open.recv_timeout(LONG).unwrap();
+            let (asked, second_asked) = mpsc::channel::<()>();
+            let second = std::thread::spawn(move || {
+                bounded(LONG, None, move || {
+                    asked.send(()).unwrap();
+                    Ok(Some(Secret::new("second")))
+                })
+            });
+            assert!(second_asked.recv_timeout(SHORT).is_err(), "two dialogs");
+            if answered {
+                answer.send(()).unwrap();
+                assert_eq!(text(first.join().unwrap()).as_deref(), Some("first"));
+                assert_eq!(text(second.join().unwrap()).as_deref(), Some("second"));
+            } else {
+                for read in [first, second] {
+                    assert!(read.join().unwrap().unwrap_err().key_not_given());
+                }
+                drop(answer);
+                until(|| !one_is_open());
             }
-        };
-        assert_eq!(key.expose(), "the key");
-        // Settled: the next one reads for itself.
-        assert!(!one_is_open() && other().unwrap().is_none());
-        assert!(bounded(item(), short, Some("demo"), || Ok(None))
-            .unwrap()
-            .is_none());
+        }
+    }
+
+    /// A vault's own bound over a store that has one too is one read.
+    #[test]
+    fn a_bounded_read_within_one_takes_no_turn_of_its_own() {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = bounded(LONG, None, || {
+            bounded(SHORT, None, || Ok(Some(Secret::new("the key"))))
+        });
+        assert_eq!(text(read).as_deref(), Some("the key"));
     }
 }

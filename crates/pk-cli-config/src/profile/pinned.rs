@@ -7,7 +7,7 @@ use pk_cli_core::{CliError, Reason};
 use super::{require, Profiles, StoredProfile};
 
 /// The profile a server was started with was removed while it ran.
-pub const PROFILE_REMOVED: Reason = Reason::Provider("profile_removed");
+pub const PROFILE_REMOVED: Reason = Reason::ProfileRemoved;
 
 /// `<bin> mcp --profile <NAME>`: the one profile the server acts as, however long
 /// it runs. A name can be given to another profile meanwhile, so it is the storage

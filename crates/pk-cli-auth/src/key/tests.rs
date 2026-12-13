@@ -633,3 +633,47 @@ fn what_the_helper_did_is_a_word_a_driver_can_match_and_a_detail_for_a_person() 
         .to_json();
     assert!(json.get("helper").is_none() && json.get("helper_detail").is_none());
 }
+
+/// Without `--wait` a bare item waits as long as its store does, and a setting of that
+/// wait which does not read is told before anything is read.
+#[test]
+fn an_item_waits_as_long_as_its_store() {
+    use std::sync::Mutex;
+    struct Blocks(
+        Result<Option<Duration>, CliError>,
+        Mutex<mpsc::Receiver<()>>,
+    );
+    impl KeyStore for Blocks {
+        fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+            panic!("`auth key` asks with `get_asking`")
+        }
+        fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<bool, CliError> {
+            unreachable!()
+        }
+        fn get_quiet(&self, _: &str) -> Result<QuietRead, CliError> {
+            assert!(self.0.is_ok(), "read with a setting that does not read");
+            Ok(QuietRead::NeedsPerson)
+        }
+        fn get_asking(&self, _: &str) -> Result<AskedRead, CliError> {
+            let _ = self.1.lock().unwrap().recv();
+            Ok(AskedRead::Absent)
+        }
+        fn read_wait(&self) -> Result<Option<Duration>, CliError> {
+            self.0.clone()
+        }
+    }
+    let store = |wait| {
+        let (hold, dialog) = mpsc::channel();
+        let keys: Arc<dyn KeyStore> = Arc::new(Blocks(wait, Mutex::new(dialog)));
+        (keys, hold)
+    };
+    let (keys, _hold) = store(Ok(Some(Duration::from_secs(1))));
+    let check = check_item(&keys, "item", &KeyArgs::default(), |_| Ok(())).unwrap();
+    assert_eq!(check.outcome, KeyOutcome::NoAnswer);
+    let (keys, _hold) = store(Err(CliError::Usage("SVC_KEYCHAIN_WAIT is `soon`".into())));
+    let e = check_item(&keys, "item", &KeyArgs::default(), |_| Ok(())).unwrap_err();
+    assert_eq!(e.exit_code(), 2);
+}

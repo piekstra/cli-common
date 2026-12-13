@@ -98,6 +98,19 @@ pub enum Reason {
     ProfileUnknown,
     /// What was given as a profile cannot be the name of one (exit 2).
     ProfileInvalid,
+    /// The profile a server was started with was removed while it ran (exit 1).
+    ProfileRemoved,
+    /// The provider said that the stored user name or password is wrong. No run sends
+    /// it again before a person decides (`pk_cli_auth::password_guard`), for this one
+    /// and the three after it.
+    PasswordRefused,
+    /// The provider said that the account is locked, or past its limit of tries.
+    AccountLocked,
+    /// The stored password alone does not sign in: the provider asked for a code, or
+    /// for a reset.
+    PasswordNeedsPerson,
+    /// The stored password was sent, and no answer says what came of it.
+    PasswordOutcomeUnknown,
     /// A cause only this CLI has. Name it once as a `const`, and compare with that.
     Provider(&'static str),
 }
@@ -122,6 +135,11 @@ impl Reason {
             Reason::ProfileRequired => "profile_required",
             Reason::ProfileUnknown => "profile_unknown",
             Reason::ProfileInvalid => "profile_invalid",
+            Reason::ProfileRemoved => "profile_removed",
+            Reason::PasswordRefused => "password_refused",
+            Reason::AccountLocked => "account_locked",
+            Reason::PasswordNeedsPerson => "password_needs_person",
+            Reason::PasswordOutcomeUnknown => "password_outcome_unknown",
             Reason::Provider(slug) => slug,
         }
     }

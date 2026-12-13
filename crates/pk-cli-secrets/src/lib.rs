@@ -242,9 +242,9 @@ impl CredentialStore {
     }
 
     /// Hold every [`get`](Self::get) to `wait`; `None` waits for the answer. A read
-    /// that runs out is exit 3, reason `key_not_read` ([`wait::unanswered`]). It goes
-    /// on in the background: until it is answered no bounded read of this process
-    /// asks again, and then the next read of the item takes its answer.
+    /// that runs out is exit 3, reason `key_not_read` ([`wait::unanswered`]). Until its
+    /// dialog is answered no bounded read of this process asks again, and what it gives
+    /// then is not kept ([`wait`]).
     pub fn bound_reads(mut self, wait: Option<std::time::Duration>) -> Self {
         self.bound = wait.map_or(Bound::None, Bound::Wait);
         self
@@ -289,8 +289,17 @@ impl CredentialStore {
         };
         let store = CredentialStore::new(self.service.clone());
         let account = account.to_string();
-        let item = (self.service.clone(), account.clone());
-        wait::bounded(item, wait, self.bin.as_deref(), move || store.get(&account))
+        wait::bounded(wait, self.bin.as_deref(), move || store.get(&account))
+    }
+
+    /// How long [`get`](Self::get) waits: what [`bound_reads`](Self::bound_reads) or
+    /// the CLI's variable set. An error for a variable that does not read (exit 2).
+    pub fn read_wait(&self) -> Result<Option<std::time::Duration>, CliError> {
+        match &self.bound {
+            Bound::None => Ok(None),
+            Bound::Wait(wait) => Ok(Some(*wait)),
+            Bound::Bad(e) => Err(e.clone()),
+        }
     }
 
     /// Store (or overwrite) a credential in the keychain. On Windows, a value over

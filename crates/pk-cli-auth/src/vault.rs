@@ -88,7 +88,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use pk_cli_config::profile::{is_library_entry, StoredProfile};
 use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::{CliError, Reason, StorageName};
-use pk_cli_secrets::wait::{self, OneRead};
+use pk_cli_secrets::wait::{self, GivenUp, NotNow, OneRead};
 use pk_cli_secrets::{AskedRead, CredentialStore, QuietRead, Reach, Secret};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -164,6 +164,13 @@ pub trait KeyStore: Send + Sync {
         None
     }
 
+    /// How long a read of this store waits for its answer, `None` without a limit:
+    /// what `auth key` waits where no `--wait` is given ([`CredentialStore::read_wait`]).
+    /// An error is a setting of it that does not read.
+    fn read_wait(&self) -> Result<Option<Duration>, CliError> {
+        Ok(None)
+    }
+
     /// What `pk-keyread` said to the last read of the vault key through it,
     /// for `auth key` to report; `None` when no read went to it.
     fn helper(&self) -> Option<crate::keyread::HelperReport> {
@@ -205,6 +212,10 @@ impl KeyStore for CredentialStore {
 
     fn keychain_service(&self) -> Option<&str> {
         Some(self.service())
+    }
+
+    fn read_wait(&self) -> Result<Option<Duration>, CliError> {
+        CredentialStore::read_wait(self)
     }
 
     fn reach(&self) -> Reach {
@@ -403,6 +414,10 @@ impl<K: KeyStore + ?Sized> KeyStore for std::sync::Arc<K> {
 
     fn keychain_service(&self) -> Option<&str> {
         (**self).keychain_service()
+    }
+
+    fn read_wait(&self) -> Result<Option<Duration>, CliError> {
+        (**self).read_wait()
     }
 
     fn helper(&self) -> Option<crate::keyread::HelperReport> {
@@ -610,7 +625,7 @@ impl QuietLoad {
 struct Pending {
     id: Option<String>,
     rx: mpsc::Receiver<KeyRead>,
-    one: OneRead,
+    caller: Option<GivenUp>,
 }
 
 /// Whether a bounded key read is still waiting on the keychain.
@@ -712,7 +727,7 @@ fn store_of(bin: &str) -> CredentialStore {
         .collect();
     match std::env::var(format!("{prefix}_KEYCHAIN_SERVICE")) {
         Ok(s) if !s.is_empty() => CredentialStore::new(s),
-        _ => CredentialStore::for_binary(bin),
+        _ => CredentialStore::new(format!("piekstra.{bin}")),
     }
 }
 
@@ -807,38 +822,39 @@ impl Vault {
     /// has no entries.
     pub fn load_key(&self, wait: Duration) -> Result<KeyLoad, CliError> {
         let deadline = Instant::now() + wait;
-        {
-            let mut cached = self.key.lock().unwrap();
-            if let Settled::Idle = self.settle(&mut cached)? {
-                if cached.is_some() {
-                    return Ok(KeyLoad::Loaded);
-                }
-                if self.entry_files()?.is_empty() {
-                    return Ok(KeyLoad::Empty);
-                }
-                if self.another_is_open() {
-                    return Ok(KeyLoad::Waiting);
-                }
-                let id = self.current_id()?;
-                let (rx, one) = self.spawn_read();
-                *self.loading.lock().unwrap() = Some(Pending { id, rx, one });
-            }
-        }
+        let mut started = false;
         loop {
             {
                 let mut cached = self.key.lock().unwrap();
-                if let Settled::Idle = self.settle(&mut cached)? {
-                    if cached.is_some() {
-                        return Ok(KeyLoad::Loaded);
-                    }
+                let idle = matches!(self.settle(&mut cached)?, Settled::Idle);
+                if cached.is_some() {
+                    return Ok(KeyLoad::Loaded);
+                }
+                if idle && started {
                     self.refuse_unreachable()?;
                     return Ok(KeyLoad::Missing);
                 }
+                if idle {
+                    if self.entry_files()?.is_empty() {
+                        return Ok(KeyLoad::Empty);
+                    }
+                    // No lock is held while another read of the process has its turn.
+                    match self.turn(None) {
+                        Ok(one) => {
+                            let id = self.current_id()?;
+                            let (rx, caller) = self.spawn_read(one);
+                            *self.loading.lock().unwrap() = Some(Pending { id, rx, caller });
+                        }
+                        Err(NotNow::Unanswered) => return Ok(KeyLoad::Waiting),
+                        Err(NotNow::Running) => {}
+                    }
+                }
+                started |= self.loading.lock().unwrap().is_some();
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 if let Some(pending) = self.loading.lock().unwrap().as_ref() {
-                    self.ran_out(&pending.one);
+                    given_up(&pending.caller);
                 }
                 return Ok(KeyLoad::Waiting);
             }
@@ -913,27 +929,33 @@ impl Vault {
     }
 
     /// A keychain read of the key on a thread of its own, holding none of
-    /// the vault's locks.
-    fn spawn_read(&self) -> (mpsc::Receiver<KeyRead>, OneRead) {
+    /// the vault's locks, in the turn `one`.
+    fn spawn_read(&self, one: Option<OneRead>) -> (mpsc::Receiver<KeyRead>, Option<GivenUp>) {
         let (tx, rx) = mpsc::channel();
-        let (keys, one) = (Arc::clone(&self.keys), OneRead::default());
-        let running = one.clone();
+        let keys = Arc::clone(&self.keys);
+        let caller = one.as_ref().map(OneRead::caller);
         std::thread::spawn(move || {
-            let _ = tx.send(running.run(|| read_key_from(&*keys)));
+            let read = || read_key_from(&*keys);
+            let key = match one {
+                Some(one) => one.run(read),
+                None => read(),
+            };
+            let _ = tx.send(key);
         });
-        (rx, one)
+        (rx, caller)
     }
 
-    /// Whether a read of the keychain elsewhere in this process still waits on its
-    /// dialog. A store that is no keychain raises none.
-    fn another_is_open(&self) -> bool {
-        self.keys.keychain_service().is_some() && wait::one_is_open()
-    }
-
-    fn ran_out(&self, one: &OneRead) {
-        if self.keys.keychain_service().is_some() {
-            one.ran_out();
+    /// This process's turn to read the keychain, waited for until `deadline`. A store
+    /// that is no keychain raises no dialog and needs none.
+    fn turn(&self, deadline: Option<Instant>) -> Result<Option<OneRead>, NotNow> {
+        if self.keys.keychain_service().is_none() {
+            return Ok(None);
         }
+        match deadline {
+            Some(deadline) => OneRead::begin(deadline),
+            None => OneRead::try_begin(),
+        }
+        .map(Some)
     }
 
     fn unanswered(&self) -> CliError {
@@ -948,18 +970,17 @@ impl Vault {
         let Some(bound) = self.read_bound else {
             return self.ask_for_key();
         };
-        if self.another_is_open() {
-            return Err(self.unanswered());
-        }
-        let (rx, one) = self.spawn_read();
-        match rx.recv_timeout(bound) {
+        let deadline = Instant::now() + bound;
+        let one = self.turn(Some(deadline)).map_err(|_| self.unanswered())?;
+        let (rx, caller) = self.spawn_read(one);
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(read) => read,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.ran_out(&one);
+                given_up(&caller);
                 *self.loading.lock().unwrap() = Some(Pending {
                     id: id.clone(),
                     rx,
-                    one,
+                    caller,
                 });
                 Err(self.unanswered())
             }
@@ -1730,6 +1751,12 @@ impl Vault {
                 .map_err(|e| io_error("restricting", &self.dir, &e))?;
         }
         Ok(())
+    }
+}
+
+fn given_up(caller: &Option<GivenUp>) {
+    if let Some(caller) = caller {
+        caller.now();
     }
 }
 

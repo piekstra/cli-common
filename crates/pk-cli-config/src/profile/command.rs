@@ -327,14 +327,24 @@ where
         change(profiles)?;
         let left = |p: &StoredProfile| profiles.holder(p).is_err();
         // One whose entry does not read names nothing to look for.
-        Ok(before
+        let gone: Vec<_> = before
             .names()
             .filter_map(|name| before.stored(name).ok())
             .filter(left)
-            .collect::<Vec<_>>())
+            .collect();
+        // With the config's lock held and before it is written: two removals take
+        // turns, and one that fails here leaves the profile listed.
+        for gone in &gone {
+            store.forget_in_copy(gone)?;
+        }
+        Ok(gone)
     })?;
-    for gone in &gone {
-        store.forget_in_copy(gone)?;
+    // A change that removes one profile and is the first to record a storage name
+    // made the copy only now.
+    if crate::copied_now() {
+        for gone in &gone {
+            store.forget_in_copy(gone)?;
+        }
     }
     Ok(())
 }

@@ -378,7 +378,8 @@ impl ConfigStore {
     /// whole copy goes: its settings are the file's own there, not under a name.
     ///
     /// `profile::command::update_in` calls this for each profile a change removes, so
-    /// `profiles remove` does too. A CLI calls it where a command of its own takes
+    /// `profiles remove` does too. A CLI calls it, inside its own
+    /// [`update`](Self::update) so that the config's lock is held, where a command of its own takes
     /// something of a profile out of the config, as an `auth logout --forget` that
     /// clears the account kept there. One that deletes a vault entry alone does not.
     pub fn forget_in_copy(&self, gone: &profile::StoredProfile) -> Result<bool, CliError> {
@@ -435,6 +436,10 @@ thread_local! {
 /// The copy made since this was last asked, for the command to name once.
 pub(crate) fn just_copied() -> Option<PathBuf> {
     COPIED.take()
+}
+
+pub(crate) fn copied_now() -> bool {
+    COPIED.with_borrow(Option::is_some)
 }
 
 fn still_there(copy: &Path, gone: &profile::StoredProfile, e: &std::io::Error) -> CliError {
@@ -1429,5 +1434,82 @@ mod tests {
         remove("first");
         assert!(!store.storage_names_copy().unwrap().exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The copy goes with the config, also when it is all there is.
+    #[test]
+    fn clear_removes_the_copy_too() {
+        let (dir, store) = before("copy-clear");
+        change(&store, &mut |p| {
+            p.add(name("new"));
+            Ok(())
+        });
+        let copy = store.storage_names_copy().unwrap();
+        assert!(copy.exists());
+        assert!(store.clear().unwrap());
+        assert!(!copy.exists() && !dir.join("config.json").exists());
+        fs::write(&copy, BEFORE).unwrap();
+        assert!(store.clear().unwrap(), "the copy alone");
+        assert!(!copy.exists());
+        assert!(!store.clear().unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Nothing changes when the copy cannot be kept, and a removal that cannot take
+    /// the profile out of it leaves the profile listed, for the same command again.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_cannot_be_written_stops_the_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, store) = before("copy-refused");
+        // The copy is beside the link, and the config beside what it leads to.
+        let links = fresh_dir("copy-refused-link");
+        fs::create_dir_all(&links).unwrap();
+        let link = links.join("config.json");
+        std::os::unix::fs::symlink(dir.join("config.json"), &link).unwrap();
+        let store = ConfigStore {
+            override_path: Some(link),
+            ..store
+        };
+        let mode = |m| fs::set_permissions(&links, fs::Permissions::from_mode(m)).unwrap();
+        let try_change =
+            |change: Change<'_>| update_in(&store, |c: &mut WithProfiles| &mut c.profiles, change);
+        let add = |p: &mut Profiles| {
+            p.add(name("new"));
+            Ok(())
+        };
+        mode(0o500);
+        let refused = try_change(&mut { add });
+        mode(0o700);
+        // Root writes into a 0500 directory; the refusal is then not testable.
+        if refused.is_err() {
+            assert_eq!(fs::read_to_string(dir.join("config.json")).unwrap(), BEFORE);
+        }
+        let _ = try_change(&mut { add });
+        assert!(store.storage_names_copy().unwrap().exists());
+        let remove = |p: &mut Profiles| {
+            p.remove(&name("work"));
+            Ok(())
+        };
+        mode(0o500);
+        let refused = try_change(&mut { remove });
+        mode(0o700);
+        let listed = || {
+            store
+                .load::<WithProfiles>()
+                .unwrap()
+                .profiles
+                .contains(&name("work"))
+        };
+        if refused.is_err() {
+            assert!(listed(), "to be removed again");
+            try_change(&mut { remove }).unwrap();
+        }
+        assert!(!listed());
+        let copy = fs::read_to_string(store.storage_names_copy().unwrap()).unwrap();
+        assert!(!copy.contains("\"work\""), "{copy}");
+        for dir in [dir, links] {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }

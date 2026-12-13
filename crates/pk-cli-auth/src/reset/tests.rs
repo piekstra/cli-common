@@ -196,3 +196,35 @@ fn nothing_goes_while_the_keychain_is_out_of_reach() {
     assert_eq!(reset.run(&args, &common).unwrap_err().exit_code(), 5);
     assert_eq!(h.vault.entry_count().unwrap(), 6);
 }
+
+/// The entries go before the key. When the key stays, what went is said.
+#[test]
+fn a_vault_that_is_cleared_in_part_is_told_as_that() {
+    struct Keeps(Arc<MemoryKeys>);
+    impl crate::vault::KeyStore for Keeps {
+        fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
+            self.0.get(account)
+        }
+        fn set(&self, account: &str, value: &Secret) -> Result<(), CliError> {
+            self.0.set(account, value)
+        }
+        fn delete(&self, _: &str) -> Result<bool, CliError> {
+            Err(CliError::Keychain("deleting the key was denied".into()))
+        }
+        fn reach(&self) -> pk_cli_secrets::Reach {
+            self.0.reach()
+        }
+    }
+    let h = home();
+    let vault = Vault::new(Keeps(Arc::clone(&h.keys)), h.vault.dir());
+    let reset = Reset::new("svc", "Google", &vault, &h.lock);
+    let (args, common) = forced();
+    let said = reset.run(&args, &common).unwrap_err().to_string();
+    assert!(
+        said.contains("not removed: all of the vault (")
+            && said.contains("deleting the key was denied")
+            && said.contains("removed: 6 vault entries"),
+        "{said}"
+    );
+    assert!(!said.contains("nothing was removed"), "{said}");
+}

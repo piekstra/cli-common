@@ -91,12 +91,12 @@ pub enum Why {
 impl Why {
     /// `error.reason` of a run that stops for it.
     pub const fn reason(self) -> Reason {
-        Reason::Provider(match self {
-            Why::Refused => "password_refused",
-            Why::Locked => "account_locked",
-            Why::NeedsPerson => "password_needs_person",
-            Why::OutcomeUnknown => "password_outcome_unknown",
-        })
+        match self {
+            Why::Refused => Reason::PasswordRefused,
+            Why::Locked => Reason::AccountLocked,
+            Why::NeedsPerson => Reason::PasswordNeedsPerson,
+            Why::OutcomeUnknown => Reason::PasswordOutcomeUnknown,
+        }
     }
 
     /// `<provider> <said>`, for a message.
@@ -127,6 +127,62 @@ pub struct PasswordBlock {
     /// The id of the password it is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password_id: Option<String>,
+}
+
+impl PasswordBlock {
+    /// What `auth status` prints.
+    pub fn status(&self) -> PasswordStatus {
+        PasswordStatus {
+            reason: self.why.reason().slug().to_string(),
+            at: self.at.clone(),
+            again_at: self.again_at.clone(),
+        }
+    }
+}
+
+/// `password_block` of `auth-status/v1`, there only while a record is
+/// ([`PasswordGuard::record`]). Not the record itself, which is for the entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordStatus {
+    /// As `error.reason` of a run that stops for it ([`Why::reason`]).
+    pub reason: String,
+    /// When the password was last sent, RFC 3339, UTC.
+    pub at: String,
+    /// When a run may send it once more by itself. Absent when none may before a
+    /// person decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again_at: Option<String>,
+}
+
+/// The `auth retry` flags: one more try of the stored password, which a person
+/// confirms ([`Sender::Person`]).
+#[derive(clap::Args, Debug, Default, Clone)]
+pub struct RetryArgs {
+    /// Retry without asking.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// `auth retry --json`, after the password signed in. One that did not is the error.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryDone {
+    pub schema: String,
+    pub signed_in: bool,
+    /// For a CLI whose sign-ins are for an organization each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+}
+
+impl RetryDone {
+    pub const SCHEMA: &'static str = "auth-retry/v1";
+
+    pub fn new(org: Option<&str>) -> Self {
+        Self {
+            schema: Self::SCHEMA.into(),
+            signed_in: true,
+            org: org.map(str::to_string),
+        }
+    }
 }
 
 /// The record beside a stored password. `#[serde(flatten)]` it into the entry.
@@ -391,6 +447,34 @@ mod tests {
         assert!(run(&stored, NOW, Ok(())).1.is_ok());
         assert!(!stored.borrow().contains("password_block"), "{stored:?}");
         assert!(run(&stored, NOW, Ok(())).0);
+    }
+
+    /// What is printed names the reason as an error does, and no id.
+    #[test]
+    fn the_status_and_the_retry_have_their_own_documents() {
+        let status = |why| {
+            let mut guard = PasswordGuard::for_new_password().unwrap();
+            guard.block(why, NOW, None);
+            serde_json::to_value(guard.record().unwrap().status()).unwrap()
+        };
+        let at = rfc3339(NOW);
+        assert_eq!(
+            status(Why::Refused),
+            serde_json::json!({"reason": "password_refused", "at": at})
+        );
+        assert_eq!(
+            status(Why::OutcomeUnknown),
+            serde_json::json!({
+                "reason": "password_outcome_unknown", "at": at,
+                "again_at": rfc3339(NOW + PAUSE_SECS)
+            })
+        );
+        let done = |org| serde_json::to_value(RetryDone::new(org)).unwrap();
+        assert_eq!(
+            done(None),
+            serde_json::json!({"schema": "auth-retry/v1", "signed_in": true})
+        );
+        assert_eq!(done(Some("example"))["org"], "example");
     }
 
     /// Storing a password again clears it, the same one too. A record of the

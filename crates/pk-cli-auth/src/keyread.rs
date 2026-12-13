@@ -249,6 +249,10 @@ impl<K: KeyStore> KeyStore for ViaHelper<K> {
         self.direct.keychain_service()
     }
 
+    fn read_wait(&self) -> Result<Option<std::time::Duration>, CliError> {
+        self.direct.read_wait()
+    }
+
     fn helper(&self) -> Option<HelperReport> {
         self.last
             .lock()

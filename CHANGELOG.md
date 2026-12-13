@@ -20,7 +20,7 @@ where nobody is, typed profile errors, one `auth reset`, and a way back to the r
   `--wait`. At a terminal nothing changes. `Vault::unbound_key_reads` takes the limit away.
 - **The error of an unanswered dialog tells a caller not to run the command again at once**, since each
   run raises another dialog. While one is unanswered, every later bounded read of the process fails at
-  once, in any vault or item.
+  once, in any vault or item. Bounded reads go one at a time, and what a late answer gave is not kept.
 - **The first storage name written to a config leaves a copy of the file** beside it,
   `<file>.before-storage-names`. `profiles add`, `adopt` and `rename` name it once on stderr. Add it to
   SECURITY.md, and to a check that lists the config directory.
@@ -32,17 +32,21 @@ where nobody is, typed profile errors, one `auth reset`, and a way back to the r
   keeps the name of its count with `count_as`.
 - `pk_cli_auth::password_guard`: what came of sending a stored password is kept beside it, and one
   that was refused, or that the provider answered with a lock or a code, is not sent again before a
-  person decides (DESIGN.md §2.5). For each CLI that signs in with a stored password by itself.
+  person decides (DESIGN.md §2.5). `PasswordBlock::status` is `password_block` of `auth status`, and
+  `RetryArgs` and `RetryDone` (`auth-retry/v1`) are for `auth retry`. For each CLI that signs in with a stored password by itself.
 - `pk_cli_auth::reauth::RunRenewal`: the first renewal of a run that fails is its last. `with_reauth`
   alone renews once for each request, with a stored password each time.
 - `pk_cli_auth::profile::store_signin_or_end` and `browser_signin_or_end`: a session that could not be
   stored is ended at the provider, and the error says whether that was confirmed.
 - `pk_cli_config::profile::Pinned`: the profile an MCP server was started with, through a rename.
   `pk_cli_mcp::Server::with_profiles` and `Toolset::profile` (`None` by default) put `--profile` into
-  the commands the model is told.
+  the commands the model is told. A profile error tells the model to ask for the server's own
+  `--profile` and a restart, and not to try other arguments.
 - `ConfigStore::storage_names_copy` and `forget_in_copy`. `update_in` calls the second for each profile
   a change removes.
-- `Vault::entry_count`, which reads no key. `pk_cli_secrets::wait`: `key_wait`, `unanswered`.
+- `Vault::entry_count`, which reads no key. `pk_cli_secrets::wait`: `key_wait`, `unanswered`, `OneRead`.
+  `KeyStore::read_wait`, `None` by default: a CLI's own store around a `CredentialStore` forwards it, or
+  its `auth key` waits for ever without a terminal.
 - pk-cli-drive: `status` writes the Google account into a sign-in stored before v0.56.0, which names
   none, once Google has confirmed that it is the profile's.
 

@@ -225,6 +225,12 @@ impl From<CliError> for ToolError {
                 // Both are exit 3, and neither is mended by the sign-in that
                 // the standard fix of an auth error asks for.
                 let fix = match reason {
+                    Some(
+                        pk_cli_core::Reason::ProfileRequired
+                        | pk_cli_core::Reason::ProfileUnknown
+                        | pk_cli_core::Reason::ProfileInvalid
+                        | pk_cli_core::Reason::ProfileRemoved,
+                    ) => Some(PROFILE_FIX),
                     Some(pk_cli_core::Reason::KeyNotRead) => Some(KEY_NOT_READ_FIX),
                     Some(pk_cli_core::Reason::AccountMismatch) => Some(ACCOUNT_MISMATCH_FIX),
                     _ => None,
@@ -249,6 +255,13 @@ const KEYCHAIN_UNREACHABLE_FIX: &str = "Nothing stored is lost: this server's pr
      reach the keychain, as happens when it outlived the login session it started in or runs \
      with another HOME. Ask the user to restart the MCP server from their current session, then \
      call again. Do not ask them to sign out or sign in again";
+
+/// The fix for a server with no profile, or one that does not exist (any more): the
+/// profile is what the server was started with and no argument of a tool.
+const PROFILE_FIX: &str = "No argument of a tool changes this, so do not call again with others: \
+     the profile is part of how this server was started. Ask the user to set `--profile <NAME>` \
+     in the server's command to one of the CLI's own (`profiles list` shows the names), and to \
+     restart the MCP server";
 
 /// The fix for a key the keychain did not give: the dialog is the person's to
 /// answer, and what is stored is fine.
@@ -400,6 +413,33 @@ mod tests {
             // A sign-in that was cut off fails the same way each time.
             let again = text.contains("says this again, ask them to sign the profile in");
             assert_eq!(again, reason == Reason::AccountMismatch, "{text}");
+        }
+    }
+
+    /// A server's profile is no argument: the model neither tries others nor asks for a
+    /// sign-in.
+    #[test]
+    fn a_profile_error_asks_for_the_servers_own_flag() {
+        use pk_cli_core::Reason;
+        for reason in [
+            Reason::ProfileRequired,
+            Reason::ProfileUnknown,
+            Reason::ProfileInvalid,
+            Reason::ProfileRemoved,
+        ] {
+            let e = CliError::Usage("no such profile".into())
+                .because(reason)
+                .with_remedy("add it with `svc profiles add work`");
+            let text = ToolError::from(e).render(&server("svc").with_profiles());
+            assert!(text.contains("no such profile"), "{text}");
+            assert!(
+                text.contains("do not call again with others")
+                    && text.contains("restart the MCP server"),
+                "{text}"
+            );
+            for wrong in ["Fix the arguments", "auth login", "auth status"] {
+                assert!(!text.contains(wrong), "{text}");
+            }
         }
     }
 
