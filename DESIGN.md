@@ -1473,7 +1473,7 @@ password again, and no text of a CLI may promise more. `auth status` has
 | Document | Fields |
 |---|---|
 | `password_block` in `auth-status/v1` (`PasswordBlock::status`) | `reason`, the slug of the table above, `at`, and `again_at` where a run may try once more by itself. Absent without a record |
-| `auth-retry/v1` (`RetryArgs`, `RetryDone`) | `signed_in`: `true` after a sign-in that worked, and with nothing to retry whether a sign-in is stored; `org` for a CLI whose sign-ins are for an organization each. One that did not is the error |
+| `auth-retry/v1` (`RetryArgs`, `RetryDone`) | `sent`: whether the password was sent, `false` with nothing to retry; `signed_in`: `true` after a try that worked, and with `sent: false` only whether a sign-in is stored; `org` for a CLI whose sign-ins are for an organization each. One that did not is the error |
 
 **A sign-in that could not be stored** is live at the provider and known to nobody.
 A CLI that can end one there uses `store_signin_or_end` and

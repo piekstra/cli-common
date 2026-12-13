@@ -172,7 +172,9 @@ pub struct RetryArgs {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryDone {
     pub schema: String,
-    /// With nothing to retry: whether a sign-in is stored.
+    /// Whether the password was sent: `false` with nothing to retry.
+    pub sent: bool,
+    /// After a try: it signed in. With `sent: false` only that a sign-in is stored.
     pub signed_in: bool,
     /// For a CLI whose sign-ins are for an organization each.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +187,7 @@ impl RetryDone {
     pub fn new(org: Option<&str>) -> Self {
         Self {
             schema: Self::SCHEMA.into(),
+            sent: true,
             signed_in: true,
             org: org.map(str::to_string),
         }
@@ -194,6 +197,7 @@ impl RetryDone {
     /// "nothing to retry". `signed_in` is as the stored sign-in is.
     pub fn nothing(signed_in: bool, org: Option<&str>) -> Self {
         Self {
+            sent: false,
             signed_in,
             ..Self::new(org)
         }
@@ -514,11 +518,15 @@ mod tests {
         let done = |org| serde_json::to_value(RetryDone::new(org)).unwrap();
         assert_eq!(
             done(None),
-            serde_json::json!({"schema": "auth-retry/v1", "signed_in": true})
+            serde_json::json!({"schema": "auth-retry/v1", "sent": true, "signed_in": true})
         );
         assert_eq!(done(Some("example"))["org"], "example");
-        let nothing = serde_json::to_value(RetryDone::nothing(false, None)).unwrap();
-        assert_eq!(nothing["signed_in"], false);
+        for stored in [false, true] {
+            assert_eq!(
+                serde_json::to_value(RetryDone::nothing(stored, None)).unwrap(),
+                serde_json::json!({"schema": "auth-retry/v1", "sent": false, "signed_in": stored})
+            );
+        }
     }
 
     /// Storing a password again clears it, the same one too. A record of the

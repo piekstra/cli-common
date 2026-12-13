@@ -84,7 +84,7 @@ pub struct ToolError {
     fix: Option<String>,
     /// What the user checks first, for a stored password that did not sign in. The
     /// commands that follow it are the server's.
-    password_check: Option<&'static str>,
+    check_first: Option<&'static str>,
 }
 
 impl ToolError {
@@ -93,7 +93,7 @@ impl ToolError {
             kind,
             message: message.into(),
             fix: None,
-            password_check: None,
+            check_first: None,
         }
     }
 
@@ -155,7 +155,7 @@ impl ToolError {
 
     fn standard_fix(&self, server: &Server) -> String {
         let bin = &server.bin;
-        if let Some(check) = self.password_check {
+        if let Some(check) = self.check_first {
             let then = match server.is_local() {
                 true => format!(
                     "to run `{}` in a terminal, for one more try of the stored password, or \
@@ -260,11 +260,11 @@ impl From<CliError> for ToolError {
                     plain if unreachable => Self::from(plain).with_fix(KEYCHAIN_UNREACHABLE_FIX),
                     plain => plain.into(),
                 };
-                tool.password_check = match reason {
-                    Some(pk_cli_core::Reason::PasswordRefused) => Some(PASSWORD_REFUSED_CHECK),
-                    Some(pk_cli_core::Reason::PasswordNeedsPerson) => Some(PASSWORD_PERSON_CHECK),
+                tool.check_first = match reason {
+                    Some(pk_cli_core::Reason::PasswordRefused) => Some(REFUSED_CHECK),
+                    Some(pk_cli_core::Reason::PasswordNeedsPerson) => Some(NEEDS_PERSON_CHECK),
                     Some(pk_cli_core::Reason::PasswordOutcomeUnknown) => {
-                        Some(PASSWORD_UNKNOWN_CHECK)
+                        Some(OUTCOME_UNKNOWN_CHECK)
                     }
                     _ => None,
                 };
@@ -294,12 +294,12 @@ const ACCOUNT_LOCKED_FIX: &str = "Do not call again, and do not ask the user to 
      yet: each try can keep the account locked. Ask them to check the account with the provider \
      and unlock it there first";
 
-const PASSWORD_REFUSED_CHECK: &str = "Ask the user to check on the provider's own site whether \
+const REFUSED_CHECK: &str = "Ask the user to check on the provider's own site whether \
      the password was changed";
-const PASSWORD_PERSON_CHECK: &str = "Ask the user to sign in on the provider's own site and \
+const NEEDS_PERSON_CHECK: &str = "Ask the user to sign in on the provider's own site and \
      finish what it asks for, such as a code or a new password";
 /// Only the first try without an answer names a time, and it is in the message.
-const PASSWORD_UNKNOWN_CHECK: &str = "If this names a time, wait until then and call again once; \
+const OUTCOME_UNKNOWN_CHECK: &str = "If this names a time, wait until then and call again once; \
      the user need do nothing. If it names none, ask the user to check that signing in on the \
      provider's own site works";
 
