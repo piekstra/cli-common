@@ -23,6 +23,9 @@
 //! answer means. One that asks for a code is [`Why::NeedsPerson`] where no mailbox
 //! can read it: each try would send another.
 //!
+//! **A password that is sent to two hosts** has a record for each. An outage at the
+//! second then does not stop what needs only the first.
+//!
 //! **Where the password is kept alone**, as a bare keychain item, the record needs
 //! an entry of its own, or the password moves into a vault entry with it. `auth
 //! login` writes the id with the password in one step. **A CLI with no session**,
@@ -120,7 +123,8 @@ pub struct PasswordBlock {
     pub why: Why,
     /// RFC 3339, UTC.
     pub at: String,
-    /// When a run may send the password once more by itself, RFC 3339, UTC.
+    /// When a run may send the password once more by itself, RFC 3339, UTC. A message
+    /// then says "not sent again before" it, not that it is not sent by itself.
     /// `None`: not before a person decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again_at: Option<String>,
@@ -262,12 +266,13 @@ impl Unsigned {
 
 /// Who decided that the stored password goes out now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sender {
+pub enum Sender<'a> {
     /// The run itself, which a record stops.
     Run,
-    /// A person confirmed one try. The record stays until the password signs in
-    /// or is judged again.
-    Person,
+    /// A person confirmed one try, having seen this record. It stays until the
+    /// password signs in or is judged again. With another one there by now, which
+    /// a run wrote while the question was open, nothing is sent.
+    Person(&'a PasswordBlock),
 }
 
 /// Send the password that `login`, as it was just read under the caller's lock,
@@ -283,13 +288,27 @@ pub fn send_password<L, T>(
     login: &mut L,
     guard: impl Fn(&mut L) -> &mut PasswordGuard,
     now: u64,
-    sender: Sender,
+    sender: Sender<'_>,
     save: impl Fn(&L) -> Result<(), CliError>,
     blocked: impl FnOnce(&PasswordBlock) -> CliError,
     send: impl FnOnce(&L) -> Result<T, Unsigned>,
 ) -> Result<T, CliError> {
-    if let (Sender::Run, Some(block)) = (sender, guard(login).blocked(now)) {
-        return Err(blocked(block));
+    match (sender, guard(login).record()) {
+        (Sender::Run, _) => {
+            if let Some(block) = guard(login).blocked(now) {
+                return Err(blocked(block));
+            }
+        }
+        (Sender::Person(seen), Some(block)) if block == seen => {}
+        (Sender::Person(_), Some(block)) => {
+            return Err(blocked(block)
+                .with_note("another command tried it since this was asked, so nothing was sent"));
+        }
+        (Sender::Person(_), None) => {
+            return Err(CliError::Usage(
+                "another command signed in, or a password was stored, since this was asked; nothing was sent".into(),
+            ));
+        }
     }
     let before = guard(login).record().cloned();
     guard(login).block(Why::OutcomeUnknown, now, before.as_ref());
@@ -343,7 +362,7 @@ mod tests {
     }
 
     fn run_as(
-        sender: Sender,
+        sender: Sender<'_>,
         stored: &RefCell<String>,
         now: u64,
         answer: Result<(), Unsigned>,
@@ -497,23 +516,63 @@ mod tests {
         let stored = entry(PasswordGuard::default());
         assert!(run(&stored, NOW, failed(Why::Refused)).0);
         let on_record = stored.borrow().clone();
+        let seen = || {
+            let login: Entry = serde_json::from_str(&stored.borrow()).unwrap();
+            login.guard.record().cloned().unwrap()
+        };
+        let first = seen();
         let untried = Err(Unsigned::untried(CliError::Upstream("busy".into())));
-        assert!(run_as(Sender::Person, &stored, NOW + 9, untried).0);
+        assert!(run_as(Sender::Person(&first), &stored, NOW + 9, untried).0);
         assert_eq!(*stored.borrow(), on_record);
         assert!(!run(&stored, NOW + 9, Ok(())).0);
 
-        assert!(
-            run_as(
-                Sender::Person,
-                &stored,
-                NOW + 9,
-                failed(Why::OutcomeUnknown)
-            )
-            .0
-        );
+        let unknown = failed(Why::OutcomeUnknown);
+        assert!(run_as(Sender::Person(&first), &stored, NOW + 9, unknown).0);
         assert!(!run(&stored, NOW + 9 + 400 * 86_400, Ok(())).0);
-        assert!(run_as(Sender::Person, &stored, NOW + 10, Ok(())).1.is_ok());
+
+        // What was confirmed is the record before that one, and after the next
+        // try there is none.
+        let (sent, done) = run_as(Sender::Person(&first), &stored, NOW + 10, Ok(()));
+        assert_eq!(
+            (sent, done.unwrap_err().reason()),
+            (false, Some(Why::OutcomeUnknown.reason()))
+        );
+        let now = seen();
+        assert!(run_as(Sender::Person(&now), &stored, NOW + 10, Ok(()))
+            .1
+            .is_ok());
+        let (sent, done) = run_as(Sender::Person(&now), &stored, NOW + 10, Ok(()));
+        assert_eq!((sent, done.unwrap_err().exit_code()), (false, 2));
         assert!(run(&stored, NOW + 10, Ok(())).0);
+    }
+
+    /// An entry can hold a record for each host its password goes to, one flattened and
+    /// one under a key of its own. What one says stops only that one.
+    #[test]
+    fn an_entry_holds_a_record_for_each_host() {
+        #[derive(Serialize, Deserialize)]
+        struct Two {
+            password: String,
+            #[serde(flatten)]
+            first: PasswordGuard,
+            #[serde(default)]
+            second: PasswordGuard,
+        }
+        let mut login: Two = serde_json::from_str(r#"{"password": "dummy-password"}"#).unwrap();
+        let outage = send_password(
+            &mut login,
+            |l| &mut l.second,
+            NOW,
+            Sender::Run,
+            |_| Ok(()),
+            |_| unreachable!(),
+            |_| failed(Why::OutcomeUnknown),
+        );
+        assert!(outage.is_err());
+        let kept = serde_json::to_string(&login).unwrap();
+        let login: Two = serde_json::from_str(&kept).unwrap();
+        assert!(login.first.blocked(NOW).is_none());
+        assert!(login.second.blocked(NOW).is_some());
     }
 
     /// What cannot be put on record is not sent.

@@ -45,8 +45,8 @@ where nobody is, typed profile errors, one `auth reset`, and a way back to the r
 - `ConfigStore::storage_names_copy` and `forget_in_copy`. `update_in` calls the second for each profile
   a change removes.
 - `Vault::entry_count`, which reads no key. `pk_cli_secrets::wait`: `key_wait`, `unanswered`, `OneRead`.
-  `KeyStore::read_wait`, `None` by default: a CLI's own store around a `CredentialStore` forwards it, or
-  its `auth key` waits for ever without a terminal.
+  `KeyStore::read_wait`: a CLI's own store around a `CredentialStore` forwards it. One that does not, and
+  names its `keychain_service`, has that CLI's wait.
 - pk-cli-drive: `status` writes the Google account into a sign-in stored before v0.56.0, which names
   none, once Google has confirmed that it is the profile's.
 

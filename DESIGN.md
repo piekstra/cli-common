@@ -1438,10 +1438,11 @@ written before the password goes, so that a run that is killed is on record:
 | the provider refused it | `password_refused` | sends nothing, exit 3, until a person stores a password or confirms a retry |
 | it said that the account is locked | `account_locked` | the same |
 | it asked for a code or a reset | `password_needs_person` | the same |
-| no answer says what came of it | `password_outcome_unknown` | sends it once more after 15 minutes; a second such try in a row stops the same way |
+| no answer says what came of it | `password_outcome_unknown` | sends it once more after 15 minutes, and until then says that it is not sent again before that time (`again_at`); a second such try in a row stops the same way |
 | it was not judged: nothing was sent, a rate limit, a server error | | tries again as before |
 
-The record holds no password and no hash of one: a random id, new with each stored
+A CLI that sends its password to two hosts keeps a record for each, so that an
+outage at the second does not stop the first. The record holds no password and no hash of one: a random id, new with each stored
 password, says which one it is about. The call is made with the refresh lock held,
 after the entry was read again, and through one `reauth::RunRenewal` for the whole
 run: a renewal that failed once, a lock that was not had included, is not tried again
@@ -1449,8 +1450,11 @@ for the run's later requests. They get its error at once. `auth login` stores a 
 password, and a script cannot repeat it with the stored one: an `auth login` that
 uses what is stored goes through the same call. A person confirms one more try with
 `auth retry` (asks; `--force`; exit 6 when it cannot ask): it passes
-`Sender::Person` for that one send and clears nothing, so the record stands until
-the password signs in or is judged again. It sends the password itself: a refresh
+`Sender::Person` for that one send, with the record the person was shown, and clears
+nothing, so the record stands until the password signs in or is judged again. With
+another record there by then nothing is sent, and the new state is reported: a
+question left open, or two `auth retry --force` at once, would send a password that
+was refused meanwhile. It sends the password itself: a refresh
 that works says nothing of it. This lowers the risk of a locked account and does not
 end it: after a rate limit, a server error or no connection a later run sends the
 password again, and no text of a CLI may promise more. `auth status` has

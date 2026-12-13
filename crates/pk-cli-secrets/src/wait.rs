@@ -56,6 +56,12 @@ pub fn key_wait(bin: &str) -> Result<Option<Duration>, CliError> {
     key_wait_from(&name, set.as_deref(), terminal)
 }
 
+/// [`key_wait`] for the keychain service `service`, `piekstra.<bin>`. Another
+/// service has no variable: no limit at a terminal and [`UNATTENDED_WAIT`] without.
+pub fn key_wait_of(service: &str) -> Result<Option<Duration>, CliError> {
+    key_wait(service.strip_prefix("piekstra.").unwrap_or(service))
+}
+
 /// `<PREFIX>_KEYCHAIN_WAIT` for `bin`.
 pub fn variable(bin: &str) -> String {
     let prefix: String = bin

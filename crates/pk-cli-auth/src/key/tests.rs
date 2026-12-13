@@ -677,3 +677,31 @@ fn an_item_waits_as_long_as_its_store() {
     let e = check_item(&keys, "item", &KeyArgs::default(), |_| Ok(())).unwrap_err();
     assert_eq!(e.exit_code(), 2);
 }
+
+/// A wrapper that names its service and forgets `read_wait` has that CLI's wait.
+#[test]
+fn a_store_that_names_a_service_has_its_wait() {
+    struct Wraps(Option<&'static str>);
+    impl KeyStore for Wraps {
+        fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+            unreachable!()
+        }
+        fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<bool, CliError> {
+            unreachable!()
+        }
+        fn keychain_service(&self) -> Option<&str> {
+            self.0
+        }
+    }
+    // The variable is this test's own.
+    std::env::set_var("WRAPPED_STORE_KEYCHAIN_WAIT", "7");
+    let wait = |service| Wraps(service).read_wait().unwrap();
+    assert_eq!(
+        wait(Some("piekstra.wrapped-store")),
+        Some(Duration::from_secs(7))
+    );
+    assert_eq!(wait(None), None);
+}

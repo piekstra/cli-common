@@ -113,6 +113,15 @@ impl RunRenewal {
         Self(Mutex::new(None))
     }
 
+    /// Whether a renewal of this run failed, so that nothing further can be read: for
+    /// an export or a download of many files, which then stops.
+    pub fn failed(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     /// `renew`, unless one of this run failed already: then that error.
     pub fn renew<T>(&self, renew: impl FnOnce() -> Result<T, CliError>) -> Result<T, CliError> {
         let mut failed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -165,11 +174,13 @@ mod tests {
                 assert!(request().unwrap_err().is_auth());
             }
             assert_eq!(renewals.get(), 2);
+            assert!(!run.failed());
             works.set(false);
             for _ in 0..3 {
                 assert_eq!(request().unwrap_err(), lost);
             }
             works.set(true);
+            assert!(run.failed());
             assert_eq!(request().unwrap_err(), lost, "for the rest of the run");
             assert_eq!(renewals.get(), 3);
         }

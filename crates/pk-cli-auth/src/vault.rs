@@ -167,8 +167,16 @@ pub trait KeyStore: Send + Sync {
     /// How long a read of this store waits for its answer, `None` without a limit:
     /// what `auth key` waits where no `--wait` is given ([`CredentialStore::read_wait`]).
     /// An error is a setting of it that does not read.
+    ///
+    /// A store that names a [`keychain_service`](Self::keychain_service) and does not
+    /// forward this has that CLI's wait
+    /// ([`wait::key_wait_of`](pk_cli_secrets::wait::key_wait_of)), so a wrapper that
+    /// forgets it does not wait for ever where nobody is. Any other store has none.
     fn read_wait(&self) -> Result<Option<Duration>, CliError> {
-        Ok(None)
+        match self.keychain_service() {
+            Some(service) => wait::key_wait_of(service),
+            None => Ok(None),
+        }
     }
 
     /// What `pk-keyread` said to the last read of the vault key through it,
