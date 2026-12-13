@@ -113,9 +113,9 @@ more than once) shares one vault, so it reads the key once: keep
 `DriveCli` a clone with `with_vault`. To bound the wait on a dialog nobody
 answers, call `load_key(wait)` on that vault before the first sign-in is
 read. It reads on a thread of its own and holds none of the vault's locks,
-so an unanswered dialog is `KeyLoad::Waiting`. Until it is answered, the
-reads and writes of every vault in the process that need the key fail at
-once with exit 3.
+so an unanswered dialog is `KeyLoad::Waiting`. Until it is answered, this vault's
+reads and writes that need the key, and every other bounded read in the process, fail
+at once with exit 3.
 
 Without a terminal, a `for_binary` vault waits 60 s at most
 (`<PREFIX>_KEYCHAIN_WAIT`; `0` for none), then fails with exit 3,

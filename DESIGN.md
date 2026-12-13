@@ -802,7 +802,14 @@ Only an unknown tool name is a protocol error (JSON-RPC `-32602`).
 Some reasons replace these, whatever the exit code, and none starts with a
 sign-in. `profile_required`, `profile_unknown`, `profile_invalid` and
 `profile_removed` ask the user to set the server's `--profile` and restart it, and
-tell the model not to call again with other arguments, since the profile is none. `key_not_read` asks the user to answer the keychain's dialog with
+tell the model not to call again with other arguments, since the profile is none.
+The reasons of a stored password that did not sign in (§2.5) tell it not to call again
+before the user has acted: `password_refused` to check whether the password was changed,
+`password_needs_person` to see what the provider asks for, `password_outcome_unknown` to
+wait for the time the message names, if it names one, and each then names `auth retry`
+and `auth login` with the server's profile. `account_locked` names neither: the user
+checks and unlocks the account with the provider first.
+`key_not_read` asks the user to answer the keychain's dialog with
 Always Allow, then to call again. `account_mismatch` says that the profile may
 be signed in to another account now and to call again once if the user wants
 that one; if it says so again, the stored sign-in and the CLI's record disagree,
@@ -1438,7 +1445,7 @@ written before the password goes, so that a run that is killed is on record:
 | the provider refused it | `password_refused` | sends nothing, exit 3, until a person stores a password or confirms a retry |
 | it said that the account is locked | `account_locked` | the same |
 | it asked for a code or a reset | `password_needs_person` | the same |
-| no answer says what came of it | `password_outcome_unknown` | sends it once more after 15 minutes, and until then says that it is not sent again before that time (`again_at`); a second such try in a row stops the same way |
+| no answer says what came of it | `password_outcome_unknown` | sends it once more after 15 minutes, and until then says that it is not sent again before that time (`again_at`, in the message and not in the remedy, which an MCP server replaces); a second such try in a row stops the same way |
 | it was not judged: nothing was sent, a rate limit, a server error | | tries again as before |
 
 A CLI that sends its password to two hosts keeps a record for each, so that an
@@ -1449,13 +1456,16 @@ run: a renewal that failed once, a lock that was not had included, is not tried 
 for the run's later requests. They get its error at once. `auth login` stores a new `PasswordGuard` with the
 password, and a script cannot repeat it with the stored one: an `auth login` that
 uses what is stored goes through the same call. A person confirms one more try with
-`auth retry` (asks; `--force`; exit 6 when it cannot ask): it passes
+`auth retry` (asks; `--force`; with neither a terminal nor `--force` exit 6, decided
+before the vault is opened, with a record or without one): it passes
 `Sender::Person` for that one send, with the record the person was shown, and clears
 nothing, so the record stands until the password signs in or is judged again. With
-another record there by then nothing is sent, and the new state is reported: a
-question left open, or two `auth retry --force` at once, would send a password that
-was refused meanwhile. It sends the password itself: a refresh
-that works says nothing of it. This lowers the risk of a locked account and does not
+another record there by then, or none, nothing is sent and the error is exit 1,
+reason `password_state_changed`; it repeats what another record says, with its
+remedy. A question left open, or two `auth retry --force` at once, would otherwise
+send a password that was refused meanwhile. With no record from the start it asks
+nothing and sends nothing: exit 0, "nothing to retry". It sends the password itself:
+a refresh that works says nothing of it. This lowers the risk of a locked account and does not
 end it: after a rate limit, a server error or no connection a later run sends the
 password again, and no text of a CLI may promise more. `auth status` has
 `password_block` while there is one.
@@ -1463,7 +1473,7 @@ password again, and no text of a CLI may promise more. `auth status` has
 | Document | Fields |
 |---|---|
 | `password_block` in `auth-status/v1` (`PasswordBlock::status`) | `reason`, the slug of the table above, `at`, and `again_at` where a run may try once more by itself. Absent without a record |
-| `auth-retry/v1` (`RetryArgs`, `RetryDone`), after a sign-in that worked | `signed_in` (`true`), and `org` for a CLI whose sign-ins are for an organization each. One that did not is the error |
+| `auth-retry/v1` (`RetryArgs`, `RetryDone`) | `signed_in`: `true` after a sign-in that worked, and with nothing to retry whether a sign-in is stored; `org` for a CLI whose sign-ins are for an organization each. One that did not is the error |
 
 **A sign-in that could not be stored** is live at the provider and known to nobody.
 A CLI that can end one there uses `store_signin_or_end` and

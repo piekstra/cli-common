@@ -167,10 +167,12 @@ pub struct RetryArgs {
     pub force: bool,
 }
 
-/// `auth retry --json`, after the password signed in. One that did not is the error.
+/// `auth retry --json`: the password signed in, or there was no record of one that did
+/// not, so nothing was asked and nothing sent. A try that did not sign in is the error.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryDone {
     pub schema: String,
+    /// With nothing to retry: whether a sign-in is stored.
     pub signed_in: bool,
     /// For a CLI whose sign-ins are for an organization each.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +187,15 @@ impl RetryDone {
             schema: Self::SCHEMA.into(),
             signed_in: true,
             org: org.map(str::to_string),
+        }
+    }
+
+    /// There is no record ([`PasswordGuard::record`]): exit 0, and the text
+    /// "nothing to retry". `signed_in` is as the stored sign-in is.
+    pub fn nothing(signed_in: bool, org: Option<&str>) -> Self {
+        Self {
+            signed_in,
+            ..Self::new(org)
         }
     }
 }
@@ -275,6 +286,26 @@ pub enum Sender<'a> {
     Person(&'a PasswordBlock),
 }
 
+/// The record a person was asked about is another one by now, or gone. The call was
+/// right and nothing was sent, so this is no usage error. `now` is the error of the
+/// record that is there.
+fn state_changed(now: Option<CliError>) -> CliError {
+    let nothing_sent = "since this was asked, so nothing was sent";
+    let Some(now) = now else {
+        let what = format!("another command signed in, or a password was stored, {nothing_sent}");
+        return CliError::Other(what).because(Reason::PasswordStateChanged);
+    };
+    let what = format!(
+        "another command tried the stored password {nothing_sent}: {}",
+        now.message()
+    );
+    let e = CliError::Other(what).because(Reason::PasswordStateChanged);
+    match now.remedy() {
+        Some(remedy) => e.with_remedy(remedy),
+        None => e,
+    }
+}
+
 /// Send the password that `login`, as it was just read under the caller's lock,
 /// holds: once, and not when an earlier try stops `sender`.
 ///
@@ -300,15 +331,7 @@ pub fn send_password<L, T>(
             }
         }
         (Sender::Person(seen), Some(block)) if block == seen => {}
-        (Sender::Person(_), Some(block)) => {
-            return Err(blocked(block)
-                .with_note("another command tried it since this was asked, so nothing was sent"));
-        }
-        (Sender::Person(_), None) => {
-            return Err(CliError::Usage(
-                "another command signed in, or a password was stored, since this was asked; nothing was sent".into(),
-            ));
-        }
+        (Sender::Person(_), now) => return Err(state_changed(now.map(blocked))),
     }
     let before = guard(login).record().cloned();
     guard(login).block(Why::OutcomeUnknown, now, before.as_ref());
@@ -494,6 +517,8 @@ mod tests {
             serde_json::json!({"schema": "auth-retry/v1", "signed_in": true})
         );
         assert_eq!(done(Some("example"))["org"], "example");
+        let nothing = serde_json::to_value(RetryDone::nothing(false, None)).unwrap();
+        assert_eq!(nothing["signed_in"], false);
     }
 
     /// Storing a password again clears it, the same one too. A record of the
@@ -535,14 +560,18 @@ mod tests {
         let (sent, done) = run_as(Sender::Person(&first), &stored, NOW + 10, Ok(()));
         assert_eq!(
             (sent, done.unwrap_err().reason()),
-            (false, Some(Why::OutcomeUnknown.reason()))
+            (false, Some(Reason::PasswordStateChanged))
         );
         let now = seen();
         assert!(run_as(Sender::Person(&now), &stored, NOW + 10, Ok(()))
             .1
             .is_ok());
         let (sent, done) = run_as(Sender::Person(&now), &stored, NOW + 10, Ok(()));
-        assert_eq!((sent, done.unwrap_err().exit_code()), (false, 2));
+        let e = done.unwrap_err();
+        assert_eq!(
+            (sent, e.exit_code(), e.reason()),
+            (false, 1, Some(Reason::PasswordStateChanged))
+        );
         assert!(run(&stored, NOW + 10, Ok(())).0);
     }
 

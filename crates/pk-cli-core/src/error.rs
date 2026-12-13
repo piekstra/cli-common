@@ -102,7 +102,9 @@ pub enum Reason {
     ProfileRemoved,
     /// The provider said that the stored user name or password is wrong. No run sends
     /// it again before a person decides (`pk_cli_auth::password_guard`), for this one
-    /// and the three after it.
+    /// and the two after it. After a first
+    /// [`PasswordOutcomeUnknown`](Self::PasswordOutcomeUnknown) a run may send it once
+    /// more, 15 minutes later.
     PasswordRefused,
     /// The provider said that the account is locked, or past its limit of tries.
     AccountLocked,
@@ -111,6 +113,9 @@ pub enum Reason {
     PasswordNeedsPerson,
     /// The stored password was sent, and no answer says what came of it.
     PasswordOutcomeUnknown,
+    /// A person confirmed one more try of the stored password, and another command
+    /// signed in or stored one meanwhile (exit 1). Nothing was sent.
+    PasswordStateChanged,
     /// A cause only this CLI has. Name it once as a `const`, and compare with that.
     Provider(&'static str),
 }
@@ -140,6 +145,7 @@ impl Reason {
             Reason::AccountLocked => "account_locked",
             Reason::PasswordNeedsPerson => "password_needs_person",
             Reason::PasswordOutcomeUnknown => "password_outcome_unknown",
+            Reason::PasswordStateChanged => "password_state_changed",
             Reason::Provider(slug) => slug,
         }
     }
@@ -474,6 +480,15 @@ mod tests {
             (Reason::BadRequest, "bad_request"),
             (Reason::ClientBlocked, "client_blocked"),
             (Reason::KeychainUnreachable, "keychain_unreachable"),
+            (Reason::ProfileRequired, "profile_required"),
+            (Reason::ProfileUnknown, "profile_unknown"),
+            (Reason::ProfileInvalid, "profile_invalid"),
+            (Reason::ProfileRemoved, "profile_removed"),
+            (Reason::PasswordRefused, "password_refused"),
+            (Reason::AccountLocked, "account_locked"),
+            (Reason::PasswordNeedsPerson, "password_needs_person"),
+            (Reason::PasswordOutcomeUnknown, "password_outcome_unknown"),
+            (Reason::PasswordStateChanged, "password_state_changed"),
         ];
         for (reason, slug) in slugs {
             assert_eq!(reason.slug(), slug);

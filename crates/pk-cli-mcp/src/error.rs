@@ -82,6 +82,9 @@ pub struct ToolError {
     kind: ErrorKind,
     message: String,
     fix: Option<String>,
+    /// What the user checks first, for a stored password that did not sign in. The
+    /// commands that follow it are the server's.
+    password_check: Option<&'static str>,
 }
 
 impl ToolError {
@@ -90,6 +93,7 @@ impl ToolError {
             kind,
             message: message.into(),
             fix: None,
+            password_check: None,
         }
     }
 
@@ -151,6 +155,18 @@ impl ToolError {
 
     fn standard_fix(&self, server: &Server) -> String {
         let bin = &server.bin;
+        if let Some(check) = self.password_check {
+            let then = match server.is_local() {
+                true => format!(
+                    "to run `{}` in a terminal, for one more try of the stored password, or \
+                     `{}` to store another",
+                    server.command("auth retry"),
+                    server.login_command()
+                ),
+                false => format!("this: {}", server.sign_in()),
+            };
+            return format!("{check}, and then {then}. Do not call again before that");
+        }
         match self.kind {
             ErrorKind::Usage => "Fix the arguments as described and call the tool again".into(),
             ErrorKind::Auth => format!(
@@ -231,6 +247,7 @@ impl From<CliError> for ToolError {
                         | pk_cli_core::Reason::ProfileInvalid
                         | pk_cli_core::Reason::ProfileRemoved,
                     ) => Some(PROFILE_FIX),
+                    Some(pk_cli_core::Reason::AccountLocked) => Some(ACCOUNT_LOCKED_FIX),
                     Some(pk_cli_core::Reason::KeyNotRead) => Some(KEY_NOT_READ_FIX),
                     Some(pk_cli_core::Reason::AccountMismatch) => Some(ACCOUNT_MISMATCH_FIX),
                     _ => None,
@@ -238,11 +255,20 @@ impl From<CliError> for ToolError {
                 if let Some(fix) = fix {
                     return Self::from(detailed.into_base()).with_fix(fix);
                 }
-                match detailed.into_base() {
+                let mut tool = match detailed.into_base() {
                     CliError::Auth(m) if remedy_apart => Self::auth(m),
                     plain if unreachable => Self::from(plain).with_fix(KEYCHAIN_UNREACHABLE_FIX),
                     plain => plain.into(),
-                }
+                };
+                tool.password_check = match reason {
+                    Some(pk_cli_core::Reason::PasswordRefused) => Some(PASSWORD_REFUSED_CHECK),
+                    Some(pk_cli_core::Reason::PasswordNeedsPerson) => Some(PASSWORD_PERSON_CHECK),
+                    Some(pk_cli_core::Reason::PasswordOutcomeUnknown) => {
+                        Some(PASSWORD_UNKNOWN_CHECK)
+                    }
+                    _ => None,
+                };
+                tool
             }
         }
     }
@@ -262,6 +288,20 @@ const PROFILE_FIX: &str = "No argument of a tool changes this, so do not call ag
      the profile is part of how this server was started. Ask the user to set `--profile <NAME>` \
      in the server's command to one of the CLI's own (`profiles list` shows the names), and to \
      restart the MCP server";
+
+/// The fix for an account the provider locked: one more try does the most harm here.
+const ACCOUNT_LOCKED_FIX: &str = "Do not call again, and do not ask the user to sign in here \
+     yet: each try can keep the account locked. Ask them to check the account with the provider \
+     and unlock it there first";
+
+const PASSWORD_REFUSED_CHECK: &str = "Ask the user to check on the provider's own site whether \
+     the password was changed";
+const PASSWORD_PERSON_CHECK: &str = "Ask the user to sign in on the provider's own site and \
+     finish what it asks for, such as a code or a new password";
+/// Only the first try without an answer names a time, and it is in the message.
+const PASSWORD_UNKNOWN_CHECK: &str = "If this names a time, wait until then and call again once; \
+     the user need do nothing. If it names none, ask the user to check that signing in on the \
+     provider's own site works";
 
 /// The fix for a key the keychain did not give: the dialog is the person's to
 /// answer, and what is stored is fine.
@@ -440,6 +480,48 @@ mod tests {
             for wrong in ["Fix the arguments", "auth login", "auth status"] {
                 assert!(!text.contains(wrong), "{text}");
             }
+        }
+    }
+
+    /// A stored password that did not sign in is not answered with "sign in and call
+    /// again": each reason has the check that comes first.
+    #[test]
+    fn each_password_reason_has_its_own_fix() {
+        use pk_cli_core::Reason;
+        let text = |reason, server: &Server| {
+            let e = CliError::Auth("not sent again before 10:15".into())
+                .because(reason)
+                .with_remedy("run `old init`");
+            let text = ToolError::from(e).render(server);
+            assert!(text.contains("not sent again before 10:15"), "{text}");
+            assert!(!text.contains("old init"), "{text}");
+            assert!(!text.contains("then call the tool again"), "{text}");
+            text
+        };
+        let local = server("svc").with_profiles();
+        let locked = text(Reason::AccountLocked, &local);
+        assert!(locked.contains("unlock it there first"), "{locked}");
+        assert!(!locked.contains("`svc auth"), "{locked}");
+        for (reason, check) in [
+            (Reason::PasswordRefused, "whether the password was changed"),
+            (Reason::PasswordNeedsPerson, "finish what it asks for"),
+            (Reason::PasswordOutcomeUnknown, "wait until then"),
+        ] {
+            let said = text(reason, &local);
+            for part in [
+                check,
+                "`svc auth retry --profile <NAME>`",
+                "`svc auth login --profile <NAME>`",
+                "Do not call again before that",
+            ] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+            let hosted = text(
+                reason,
+                &server("svc").hosted("a host", "sign in at the host"),
+            );
+            assert!(hosted.contains("sign in at the host"), "{hosted}");
+            assert!(!hosted.contains("`svc auth"), "{hosted}");
         }
     }
 

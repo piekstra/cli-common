@@ -145,17 +145,24 @@ impl Server {
         }
     }
 
+    /// The local command that signs in.
+    pub(crate) fn login_command(&self) -> String {
+        match &self.sign_in_command {
+            Some(command) => self.named(command),
+            None => self.command("auth login"),
+        }
+    }
+
     /// What the model asks of the user when a credential is missing or
     /// rejected.
     pub(crate) fn sign_in(&self) -> String {
         match &self.hosted {
             Some(h) => h.sign_in_remedy.clone(),
             None => {
-                let command = match &self.sign_in_command {
-                    Some(command) => self.named(command),
-                    None => self.command("auth login"),
-                };
-                format!("ask the user to run `{command}` in a terminal")
+                format!(
+                    "ask the user to run `{}` in a terminal",
+                    self.login_command()
+                )
             }
         }
     }

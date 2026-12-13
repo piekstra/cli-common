@@ -796,9 +796,9 @@ impl Vault {
     /// another process replaced the key, and a write's. Each runs on a
     /// thread of its own. One that does not answer in time fails with exit
     /// 3 ([`pk_cli_secrets::wait::unanswered`]), and is left to answer in the
-    /// background; until it does, the reads and writes that need the key fail at
-    /// once instead of blocking or asking again, in every vault of the process
-    /// whose key is in the keychain. For a process nobody may be
+    /// background. Until it is answered, this vault's reads and writes that need the
+    /// key, and every other bounded read in the process, fail at once instead of
+    /// blocking or asking again. For a process nobody may be
     /// watching: a server, a scheduled run. Without it a read waits for the
     /// keychain's answer, as a command run at the screen should.
     pub fn bound_key_reads(mut self, wait: Duration) -> Self {

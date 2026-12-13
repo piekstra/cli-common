@@ -33,7 +33,9 @@ where nobody is, typed profile errors, one `auth reset`, and a way back to the r
 - `pk_cli_auth::password_guard`: what came of sending a stored password is kept beside it, and one
   that was refused, or that the provider answered with a lock or a code, is not sent again before a
   person decides (DESIGN.md §2.5). `PasswordBlock::status` is `password_block` of `auth status`, and
-  `RetryArgs` and `RetryDone` (`auth-retry/v1`) are for `auth retry`. For each CLI that signs in with a stored password by itself.
+  `RetryArgs` and `RetryDone` (`auth-retry/v1`) are for `auth retry`. For each CLI that signs in with a stored
+  password by itself. An MCP tool says for each of its reasons what the user checks first, in place of
+  "sign in and call again".
 - `pk_cli_auth::reauth::RunRenewal`: the first renewal of a run that fails is its last. `with_reauth`
   alone renews once for each request, with a stored password each time.
 - `pk_cli_auth::profile::store_signin_or_end` and `browser_signin_or_end`: a session that could not be
