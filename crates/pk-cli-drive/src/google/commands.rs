@@ -980,6 +980,7 @@ impl DriveCli {
         status.credential_in_keychain = Some(present);
         let mut problem = None;
         if present && !args.local {
+            let asked = self.vault.get_json::<TokenSet>(&token_entry(&name)).ok();
             match self.api(&name)?.about() {
                 Ok(about)
                     if record
@@ -988,6 +989,9 @@ impl DriveCli {
                         .is_none_or(|a| a.eq_ignore_ascii_case(&about.email)) =>
                 {
                     status.session_valid = Some(true);
+                    if let (Some(account), Some(Some(asked))) = (&record.account, &asked) {
+                        self.name_the_account(&name, account, asked);
+                    }
                 }
                 Ok(_) => {
                     status.session_valid = Some(false);
@@ -1040,6 +1044,28 @@ impl DriveCli {
             );
         }
         Ok(())
+    }
+
+    /// Write the account Google just confirmed into a token entry that names none:
+    /// one a release before v0.56.0 stored, which is otherwise taken to be the
+    /// record's. Only the sign-in that was `asked` about, and only when the lock is
+    /// free: the next `status` does it as well as this one.
+    fn name_the_account(&self, name: &ProfileName, account: &str, asked: &TokenSet) {
+        if token_account(asked).is_some() {
+            return;
+        }
+        let entry = token_entry(name);
+        let lock = RefreshLock::at(self.lock_path.clone());
+        let _ = lock.try_hold(|| {
+            let Some(now) = self.vault.get_json::<TokenSet>(&entry)? else {
+                return Ok(());
+            };
+            let same = now.refresh_token == asked.refresh_token;
+            if same && token_account(&now).is_none() {
+                self.vault.put_json(&entry, &of_account(now, account))?;
+            }
+            Ok(())
+        });
     }
 
     fn logout(

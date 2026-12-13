@@ -17,6 +17,7 @@
 
 pub mod profile;
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -308,6 +309,7 @@ impl ConfigStore {
 
     fn write(&self, body: &str) -> Result<(), CliError> {
         let target = self.target()?;
+        self.keep_before_storage_names(&target, body)?;
         if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
             private_file::create_dir_all(dir)
                 .map_err(|e| CliError::Other(format!("creating {}: {e}", dir.display())))?;
@@ -316,17 +318,132 @@ impl ConfigStore {
             .map_err(|e| CliError::Other(format!("writing {}: {e}", target.display())))
     }
 
-    /// Remove the config file entirely. Returns `true` if a file was removed.
+    /// Where the config as it was before its first storage name is kept:
+    /// `<file>.before-storage-names`, beside the config's own path.
+    ///
+    /// A release from before storage names refuses the file once a profile records
+    /// one ([`profile::NEWER_KEY`]), and the profiles in it no longer say where its
+    /// sign-ins are. So the write that adds the first one, [`save`](Self::save)'s or
+    /// [`update`](Self::update)'s, copies the file first, `0600`. A copy that is
+    /// there already is never written over, and one a CLI made itself under another
+    /// name is not touched. To go back, put it in the config file's place with the
+    /// older release installed. What was added since is not in it.
+    ///
+    /// It holds what the config held, so what is removed from the config goes from it
+    /// too: [`forget_in_copy`](Self::forget_in_copy).
+    pub fn storage_names_copy(&self) -> Result<PathBuf, CliError> {
+        let path = self.path()?;
+        let mut name = path
+            .file_name()
+            .ok_or_else(|| CliError::Other(format!("`{}` names no file", path.display())))?
+            .to_os_string();
+        name.push(".");
+        name.push(BEFORE_STORAGE_NAMES);
+        Ok(path.with_file_name(name))
+    }
+
+    /// Before the first write of a storage name, keep the file as it is.
+    fn keep_before_storage_names(&self, target: &Path, body: &str) -> Result<(), CliError> {
+        let marked = |text: &str| text.contains(profile::NEWER_KEY);
+        if !marked(body) {
+            return Ok(());
+        }
+        let before = match fs::read_to_string(target) {
+            Ok(before) if !marked(&before) => before,
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(CliError::Other(format!(
+                    "reading {}: {e}",
+                    target.display()
+                )))
+            }
+        };
+        let copy = self.storage_names_copy()?;
+        match private_file::write(&copy, before.as_bytes(), Replace::Never) {
+            Ok(()) => {
+                COPIED.set(Some(copy));
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(CliError::Other(format!(
+                "keeping the config as it is at {}: {e}; nothing was changed",
+                copy.display()
+            ))),
+        }
+    }
+
+    /// Take `gone` out of the [copy](Self::storage_names_copy) as well. `true` when
+    /// something was. For a profile that adopted the sign-in from before profiles the
+    /// whole copy goes: its settings are the file's own there, not under a name.
+    ///
+    /// `profile::command::update_in` calls this for each profile a change removes, so
+    /// `profiles remove` does too. A CLI calls it where a command of its own takes
+    /// something of a profile out of the config, as an `auth logout --forget` that
+    /// clears the account kept there. One that deletes a vault entry alone does not.
+    pub fn forget_in_copy(&self, gone: &profile::StoredProfile) -> Result<bool, CliError> {
+        let copy = self.storage_names_copy()?;
+        let text = match fs::read_to_string(&copy) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(still_there(&copy, gone, &e)),
+        };
+        let kept = match gone.legacy_credential() {
+            Some(_) => None,
+            // One that does not read may hold it.
+            None => serde_json::from_str::<serde_json::Value>(&text).ok(),
+        };
+        let Some(mut config) = kept else {
+            return fs::remove_file(&copy)
+                .map(|()| true)
+                .map_err(|e| still_there(&copy, gone, &e));
+        };
+        if !profile::forget_in(&mut config, gone.storage()) {
+            return Ok(false);
+        }
+        let body = serde_json::to_string_pretty(&config)
+            .map_err(|e| CliError::Other(format!("serializing config: {e}")))?;
+        private_file::write(&copy, body.as_bytes(), Replace::Always)
+            .map(|()| true)
+            .map_err(|e| still_there(&copy, gone, &e))
+    }
+
+    /// Remove the config file entirely, and the copy kept of it. Returns `true` if a
+    /// file was removed.
     /// Not for a CLI with profiles: where each one's sign-in is kept goes
     /// with the file, so every profile has to sign in again.
     pub fn clear(&self) -> Result<bool, CliError> {
-        let path = self.path()?;
-        match fs::remove_file(&path) {
+        let remove = |path: PathBuf| match fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(CliError::Other(format!("removing {}: {e}", path.display()))),
-        }
+        };
+        let copy = remove(self.storage_names_copy()?)?;
+        Ok(remove(self.path()?)? || copy)
     }
+}
+
+/// What the copy of a config from before storage names is called, after the
+/// file's own name ([`ConfigStore::storage_names_copy`]).
+pub const BEFORE_STORAGE_NAMES: &str = "before-storage-names";
+
+thread_local! {
+    /// The copy a write on this thread just made, until `profiles` says so.
+    static COPIED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// The copy made since this was last asked, for the command to name once.
+pub(crate) fn just_copied() -> Option<PathBuf> {
+    COPIED.take()
+}
+
+fn still_there(copy: &Path, gone: &profile::StoredProfile, e: &std::io::Error) -> CliError {
+    CliError::Other(format!(
+        "profile `{}` may still be in {}, the config from before storage names: {e}",
+        gone.name(),
+        copy.display()
+    ))
+    .with_remedy(format!("delete {}", copy.display()))
 }
 
 /// The config as it goes in the file. Only here does `Profiles` write the
@@ -1180,5 +1297,137 @@ mod tests {
         let store = ConfigStore::new("demo-app");
         let p = store.path().unwrap();
         assert!(p.ends_with("demo-app/config.json"));
+    }
+
+    use crate::profile::command::{update_in, Change};
+    use crate::profile::{ProfileName, Profiles, NEWER_KEY};
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct WithProfiles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        #[serde(default)]
+        profiles: Profiles,
+    }
+
+    fn name(name: &str) -> ProfileName {
+        ProfileName::parse(name).unwrap()
+    }
+
+    fn change(store: &ConfigStore, change: Change<'_>) {
+        update_in(store, |c: &mut WithProfiles| &mut c.profiles, change).unwrap();
+    }
+
+    /// A config of a release before storage names, with two profiles of its own.
+    const BEFORE: &str = r#"{ "account": "owner1", "unknown": 1,
+        "profiles": { "work": {"org": "a"}, "home": {"org": "b"} } }"#;
+
+    fn before(tag: &str) -> (PathBuf, ConfigStore) {
+        let dir = fresh_dir(tag);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), BEFORE).unwrap();
+        (dir.clone(), store_in(&dir))
+    }
+
+    #[test]
+    fn the_first_storage_name_leaves_a_copy_of_the_config_and_no_later_one_does() {
+        let (dir, store) = before("copy");
+        let copy = dir.join("config.json.before-storage-names");
+        assert_eq!(store.storage_names_copy().unwrap(), copy);
+        // A setting alone records no storage name.
+        store
+            .update(|c: &mut WithProfiles| {
+                c.account = Some("owner2".into());
+                Ok(())
+            })
+            .unwrap();
+        assert!(!copy.exists() && just_copied().is_none());
+        let was = fs::read_to_string(dir.join("config.json")).unwrap();
+        change(&store, &mut |p| {
+            p.add(name("new"));
+            Ok(())
+        });
+        assert!(fs::read_to_string(dir.join("config.json"))
+            .unwrap()
+            .contains(NEWER_KEY));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), was);
+        #[cfg(unix)]
+        assert_eq!(mode(&copy), 0o600);
+        // Named once.
+        assert_eq!(just_copied(), Some(copy.clone()));
+        change(&store, &mut |p| {
+            p.add(name("another"));
+            Ok(())
+        });
+        assert!(just_copied().is_none());
+        assert_eq!(fs::read_to_string(&copy).unwrap(), was);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// One that is there, whoever made it, is never written over, and a config made
+    /// with its first profile has nothing to keep.
+    #[test]
+    fn an_existing_copy_stays_and_a_new_config_makes_none() {
+        let (dir, store) = before("kept-copy");
+        let copy = store.storage_names_copy().unwrap();
+        fs::write(&copy, "an earlier one").unwrap();
+        change(&store, &mut |p| {
+            p.add(name("new"));
+            Ok(())
+        });
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "an earlier one");
+        assert!(just_copied().is_none());
+        let fresh = fresh_dir("no-copy");
+        let store = store_in(&fresh);
+        change(&store, &mut |p| {
+            p.add(name("first"));
+            Ok(())
+        });
+        assert!(!store.storage_names_copy().unwrap().exists());
+        for dir in [dir, fresh] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// What is removed goes from the copy too, under the name it had there.
+    #[test]
+    fn a_removed_profile_goes_from_the_copy() {
+        let (dir, store) = before("copy-remove");
+        change(&store, &mut |p| p.rename(&name("work"), &name("office")));
+        let copy = || -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(store.storage_names_copy().unwrap()).unwrap())
+                .unwrap()
+        };
+        assert_eq!(copy()["profiles"]["work"]["org"], "a");
+        // Another `work`, made since, is not the copy's.
+        change(&store, &mut |p| {
+            p.add(name("work"));
+            Ok(())
+        });
+        let remove = |n: &'static str| {
+            change(&store, &mut |p| {
+                p.remove(&name(n));
+                Ok(())
+            })
+        };
+        remove("work");
+        assert_eq!(copy()["profiles"]["work"]["org"], "a");
+        remove("office");
+        assert_eq!(
+            copy()["profiles"],
+            serde_json::json!({"home": {"org": "b"}})
+        );
+        assert_eq!(
+            (&copy()["account"], &copy()["unknown"]),
+            (&"owner1".into(), &1.into())
+        );
+
+        // The adopted one's settings are the copy's own: it goes whole.
+        change(&store, &mut |p| {
+            p.adopt_legacy(name("first"), "session").map(drop)
+        });
+        remove("first");
+        assert!(!store.storage_names_copy().unwrap().exists());
+        let _ = fs::remove_dir_all(dir);
     }
 }

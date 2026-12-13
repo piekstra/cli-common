@@ -4115,3 +4115,36 @@ fn a_sign_in_or_import_stores_nothing_over_a_record_that_changed() {
         changed_meanwhile(&h, &command, Meanwhile::LoggedOut).unwrap();
     }
 }
+
+/// An entry from before v0.56.0 names no account. `status` writes it, once Google
+/// says that it is the record's, and nothing else.
+#[test]
+fn status_names_the_account_in_an_entry_that_names_none() {
+    let h = Harness::new();
+    h.signed_in();
+    let name = ProfileName::parse(PROFILE).unwrap();
+    let entry = token_entry(&name);
+    let unnamed = || {
+        let mut tokens = token_json(&h);
+        tokens["extra"]
+            .as_object_mut()
+            .unwrap()
+            .remove("google_account");
+        h.vault().put_json(&entry, &tokens).unwrap();
+        token_json(&h)
+    };
+    let status = |local: bool| run(&h, DriveCommand::Status(StatusArgs { local }), PROFILE);
+    let before = unnamed();
+    status(true).unwrap();
+    assert_eq!(token_json(&h), before, "not asked of Google");
+    status(false).unwrap();
+    let after = token_json(&h);
+    assert_eq!(after["extra"]["google_account"], ACCOUNT);
+    assert_eq!(after["access_token"], before["access_token"]);
+    assert_eq!(after["refresh_token"], before["refresh_token"]);
+    // Another account's sign-in is not given the record's name.
+    let before = unnamed();
+    h.fake.sign_in_as("someone-else@example.test");
+    status(false).unwrap();
+    assert_eq!(token_json(&h), before);
+}

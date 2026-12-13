@@ -49,6 +49,8 @@ spellings are kept one major version):
 <bin> auth key          # read the credential's key from the keychain once and say what the
                         #   keychain did (see 1.4). --no-dialog, --wait <SECONDS>. For a CLI
                         #   with a keychain credential: the first call after an install.
+<bin> auth reset        # every sign-in on this machine, of every profile and --config, and the
+                        #   vault's key (auth-reset/v1, §2.5). Asks; --force. For a lost key.
 
 <bin> config path|show|init         # non-secret settings
 <bin> config set <key> <value>      # e.g. `config set account 1234567-0`
@@ -838,6 +840,18 @@ the local host's by default; another host replaces them
 together (`Server::hosted(note, sign_in_remedy)`) rather than tell the model
 something untrue about where the user's credentials are.
 
+A CLI with profiles calls `Server::with_profiles`: the commands named to the model
+then take `--profile <NAME>`. The instructions keep the `<NAME>`, since they are
+given once and a profile can be renamed while the server runs. An error names the
+profile the server acts as at that moment, from `Toolset::profile`.
+
+The server acts as one profile for as long as it runs: `<bin> mcp --profile
+<NAME>`, held in `pk_cli_config::profile::Pinned`. It keeps the storage name, so a
+rename is followed, and a profile that was removed is refused (exit 1, reason
+`profile_removed`) even where another now has its name. A server with no profile, or
+one that is not configured yet, starts and lists its tools; each call that needs the
+account says what is missing.
+
 #### Packaging (path A)
 
 - `<bin> mcp` is the subcommand (`pk_cli_mcp::McpArgs` + `pk_cli_mcp::run`);
@@ -1361,6 +1375,81 @@ keychain item. `Vault::before_signin` asks before a sign-in starts whether its
 result can be stored. It reads a key that is there even with no entry left, as a
 logout leaves it, and makes none.
 
+**Waiting for the keychain, and what each end of it exits with.** A read by a
+program with no grant raises a dialog. Where a terminal is on standard input,
+output or error, somebody is there and the read waits for the answer, however
+long. Without one it waits 60 s (`pk_cli_secrets::wait::UNATTENDED_WAIT`).
+`<PREFIX>_KEYCHAIN_WAIT` changes that: whole seconds, `0` for no limit, anything
+else is exit 2. `Vault::for_binary`, `keychain_for` and
+`CredentialStore::for_binary` apply it; a server calls `bound_key_reads` with its
+own wait, and `unbound_key_reads` takes it away. A process raises one dialog:
+after a wait ran out, its later reads fail at once until that one is answered.
+
+| What happened | Exit | Reason |
+|---|---|---|
+| the dialog is open and nobody has answered, with no limit | the command waits | |
+| the dialog was denied, or the keychain is locked and there is nobody to ask | 1 | `key_not_read` |
+| a read with a limit ran out; `auth key` refused, denied, over its `--wait` or with `--no-dialog`; `profiles leftovers --no-dialog`, or over its `--wait` | 3 | `key_not_read` |
+| the keychain is out of reach: the process outlived its login session, or has another `HOME` | 5 | `keychain_unreachable` |
+
+A CLI's own documents name only the rows it can reach. **Do not run a command
+again at once after `key_not_read`: each run raises another dialog.** The error
+says so, and names `auth key` for the person at the screen. The dialog of a
+process that ended may be gone; that of `pk-keyread`, a process of its own, stays,
+and "Always Allow" there still grants it.
+
+**`auth reset`** (`pk_cli_auth::reset::Reset`) removes everything the vault holds
+and its key, under the refresh lock, reading no key: it is for the key that is
+lost, when no entry reads. It is not a logout, which is one profile's. One vault
+serves every `--config`, so it removes their sign-ins too. The question and the
+document say that, that nothing is ended at the provider, and what else goes: the
+Drive sign-ins of `pk-cli-drive`, the entries the CLI registers as shared
+(`shared`), and what it keeps beside the vault (`also`). What the names of the
+entries would tell is counted only when that needs no dialog. A part that fails
+does not stop the rest; the error, exit 1, names what is left. A lock that stays
+held is exit 5 (`deleted_lock_held`), last.
+
+| Field of `auth-reset/v1` | |
+|---|---|
+| `entries_removed` | every vault entry: sign-ins, Drive's and shared ones |
+| `entries_of_no_profile` | how many of them no profile of this config had. Absent when the names could not be read |
+| `drive_sign_ins_removed` | absent when it could not be counted, or the CLI has none |
+| `shared_removed` | what went that is no profile's, in words |
+| `also` | `what` and `removed` of each part beside the vault |
+| `ended_at_provider` | always `false` |
+| the CLI's own | `count_as("sessions_removed")` repeats `entries_removed` under the name its document had before; `also_as` does it for a part |
+
+**A stored password that a run sends by itself** (a CLI that signs in again when its
+session ends, or on every run) is sent through
+`pk_cli_auth::password_guard::send_password`. Without it a password that was
+changed at the provider is sent again by every later run, and some providers lock
+the account after a few refusals. What came of a try is kept beside the password,
+written before the password goes, so that a run that is killed is on record:
+
+| Outcome (`Why`) | Reason | A later run |
+|---|---|---|
+| the provider refused it | `password_refused` | sends nothing, exit 3, until a person stores a password or confirms a retry |
+| it said that the account is locked | `account_locked` | the same |
+| it asked for a code or a reset | `password_needs_person` | the same |
+| no answer says what came of it | `password_outcome_unknown` | sends it once more after 15 minutes; a second such try in a row stops the same way |
+| it was not judged: nothing was sent, a rate limit, a server error | | tries again as before |
+
+The record holds no password and no hash of one: a random id, new with each stored
+password, says which one it is about. The call is made with the refresh lock held,
+after the entry was read again, and through one `reauth::RunRenewal` for the whole
+run: a renewal that failed once, a lock that was not had included, is not tried again
+for the run's later requests. They get its error at once. `auth login` stores a new `PasswordGuard` with the
+password, and a script cannot repeat it with the stored one: an `auth login` that
+uses what is stored goes through the same call. A person confirms one more try with
+`auth retry` (asks; `--force`; exit 6 when it cannot ask). `auth status` has
+`password_block` while there is one.
+
+**A sign-in that could not be stored** is live at the provider and known to nobody.
+A CLI that can end one there uses `store_signin_or_end` and
+`browser_signin_or_end`: as `store_signin` and `browser_signin`, with `on_lost`,
+which ends the session once the store failed. The error says whether the provider
+confirmed it.
+
 **Ending a sign-in.** `auth logout` and `profiles remove` of a CLI that also ends
 the session at its provider go through `pk_cli_auth::sign_out::SignOut`, whose
 order is the point: read what is stored (a key not given stops here); for a
@@ -1375,6 +1464,11 @@ returned. A sign-in the provider did not end is deleted too, and the CLI has to
 say so (`SignedOut::ended` is `Some(false)`). `RefreshLock::forget_settling` tells
 "deleted, and the lock was not had" from "not deleted" for a CLI that does this
 itself.
+
+**The errors of `--profile`** are exit 2 with a reason, so a caller need not read
+the message: `profile_required` (none was given), `profile_unknown` (not
+configured) and `profile_invalid` (no profile name).
+`CliError::profile_not_usable` answers for all three.
 
 **The storage name.** A profile has a name, which its owner chooses and may
 change, and a storage name, which never changes and which no other profile
@@ -1400,6 +1494,19 @@ command read wrongly, up to one person's sign-in under another's name.
   A key a CLI formats itself is its own to change.
 - A `storage_name` that is not one, or that two profiles have, can only come
   from an edit by hand; those profiles are refused (exit 1), the others work.
+
+**Going back to an older release.** One from before storage names refuses the
+config once a profile records one. The write that adds the first keeps the file as
+it was, as `<file>.before-storage-names`, `0600`, and the command names it once on
+stderr. A copy that exists is never written over. To go back, install the older
+release and put the copy in the config's place: what was added since is not in it,
+and the sign-ins of the profiles in it are where they were. The copy holds what the
+config held, so a profile that is removed goes from it too
+(`ConfigStore::forget_in_copy`, which `update_in` calls for `profiles remove`); for
+the profile that adopted the sign-in from before profiles the whole copy goes. A
+CLI calls it itself where a command of its own takes something of a profile out of
+the config. An `auth logout --forget` that deletes a vault entry alone does not.
+Each CLI's SECURITY.md names the copy among what it keeps.
 
 **What is left behind.** A config made anew, a removal interrupted at the
 wrong moment or an older release can leave entries no profile finds.

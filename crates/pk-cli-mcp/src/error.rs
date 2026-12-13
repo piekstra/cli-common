@@ -168,8 +168,8 @@ impl ToolError {
                 "Nothing was changed: this needs the user's confirmation".into()
             }
             ErrorKind::Other if server.is_local() => format!(
-                "If it persists, ask the user to check `{bin} auth status` and `{bin} --version` \
-                 in a terminal"
+                "If it persists, ask the user to check `{}` and `{bin} --version` in a terminal",
+                server.command("auth status")
             ),
             ErrorKind::Other => "If it persists, tell the user what failed".into(),
         }

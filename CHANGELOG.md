@@ -1,5 +1,66 @@
 # Changelog
 
+## v0.57.0 — 2026-12-13
+
+For the CLIs with one account each, before they take profiles: key reads that do not wait for ever
+where nobody is, typed profile errors, one `auth reset`, and a way back to the release before.
+
+**Breaking in behaviour**
+
+- **The pattern `CliError::Usage(_)` silently stops matching a missing, unknown or malformed profile**,
+  though it still compiles: those errors now have a reason (`profile_required`, `profile_unknown`,
+  `profile_invalid`), which makes them `CliError::Detailed`. Match on `e.base()`, or ask
+  `CliError::profile_not_usable`. `grep -rnE 'CliError::Usage\((_|[a-z]+)\)' src` finds the places:
+  the ones in a `match` or a `matches!` that can see such an error need the change. Exit codes are as
+  before.
+- **A key read without a terminal ends after 60 s**, exit 3, reason `key_not_read`, where it waited for
+  ever. "Without a terminal" is none on standard input, output and error. `<PREFIX>_KEYCHAIN_WAIT` sets
+  another wait in seconds, `0` for none; anything else there is exit 2. It holds for `Vault::for_binary`,
+  `keychain_for` and `CredentialStore::for_binary`, and for `auth key` and `profiles leftovers` without
+  `--wait`. At a terminal nothing changes. `Vault::unbound_key_reads` takes the limit away.
+- **The error of an unanswered dialog tells a caller not to run the command again at once**, since each
+  run raises another dialog. While one is unanswered, every later bounded read of the process fails at
+  once, in any vault or item.
+- **The first storage name written to a config leaves a copy of the file** beside it,
+  `<file>.before-storage-names`. `profiles add`, `adopt` and `rename` name it once on stderr. Add it to
+  SECURITY.md, and to a check that lists the config directory.
+- `ConfigStore::clear` removes that copy too.
+
+**New**
+
+- `pk_cli_auth::reset::{Reset, ResetArgs}`: `auth reset` (DESIGN.md §2.5). A CLI that has one already
+  keeps the name of its count with `count_as`.
+- `pk_cli_auth::password_guard`: what came of sending a stored password is kept beside it, and one
+  that was refused, or that the provider answered with a lock or a code, is not sent again before a
+  person decides (DESIGN.md §2.5). For each CLI that signs in with a stored password by itself.
+- `pk_cli_auth::reauth::RunRenewal`: the first renewal of a run that fails is its last. `with_reauth`
+  alone renews once for each request, with a stored password each time.
+- `pk_cli_auth::profile::store_signin_or_end` and `browser_signin_or_end`: a session that could not be
+  stored is ended at the provider, and the error says whether that was confirmed.
+- `pk_cli_config::profile::Pinned`: the profile an MCP server was started with, through a rename.
+  `pk_cli_mcp::Server::with_profiles` and `Toolset::profile` (`None` by default) put `--profile` into
+  the commands the model is told.
+- `ConfigStore::storage_names_copy` and `forget_in_copy`. `update_in` calls the second for each profile
+  a change removes.
+- `Vault::entry_count`, which reads no key. `pk_cli_secrets::wait`: `key_wait`, `unanswered`.
+- pk-cli-drive: `status` writes the Google account into a sign-in stored before v0.56.0, which names
+  none, once Google has confirmed that it is the profile's.
+
+**For a CLI's own CHANGELOG**, where it applies:
+
+> - **A command that nobody watches no longer waits for ever for the keychain.** Without a terminal it
+>   ends after 60 seconds with exit 3 (`key_not_read`). Do not run it again at once, since each run
+>   raises another dialog: answer the dialog, or run `<bin> auth key` at the screen and choose Always
+>   Allow. `<PREFIX>_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none.
+> - **A missing, unknown or malformed `--profile` has a reason in the JSON error**: `profile_required`,
+>   `profile_unknown`, `profile_invalid`. Exit 2, as before.
+> - **Going back**: the first `profiles add`, `adopt` or `rename` of this release keeps the config as it
+>   was, in `config.json.before-storage-names`. To return to the release before, install it and put that
+>   file in the place of `config.json`. Profiles added since are not in it.
+> - `profiles add` of a name that exists is exit 2 and changes nothing. `profiles add`, `adopt`,
+>   `rename` and `remove` print `profile-change/v1`: `action` (`added`, `adopted`, `unchanged`,
+>   `renamed`, `removed`), `name`, and `from` for a rename.
+
 ## v0.56.0 — 2026-12-12
 
 What each CLI wrote for itself to tell a lost sign-in from a keychain that did not answer, to end a

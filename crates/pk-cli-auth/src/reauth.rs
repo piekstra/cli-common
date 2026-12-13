@@ -21,6 +21,8 @@
 //! Those rails are identical for every CLI in the family, so they live once,
 //! here, tested — rather than being re-derived per repo.
 
+use std::sync::{Mutex, PoisonError};
+
 use pk_cli_core::{CliError, Reason};
 
 /// Run `op`; if it fails because the session has lapsed, re-authenticate with
@@ -79,10 +81,99 @@ pub fn with_reauth<T>(
     }
 }
 
+/// The renewal of one run, which is tried until it fails once.
+///
+/// [`with_reauth`] renews once for each operation. A command that makes fifty
+/// requests then renews fifty times when the renewal does not work, and sends a
+/// stored password each time. One `RunRenewal` for the whole run keeps the first
+/// error, whatever it is, a lock that another process held included, and every later
+/// renewal of the run answers with it at once: nothing is sent, and nothing waited
+/// for.
+///
+/// Make one for each command, and for each tool call of a server, which goes on
+/// after a failure a person has mended. Renewals of one run are taken one at a time,
+/// so `renew` must not renew through the same value.
+///
+/// ```no_run
+/// # use pk_cli_core::CliError;
+/// # use pk_cli_auth::reauth::RunRenewal;
+/// # fn fetch(_: u32) -> Result<String, CliError> { Ok(String::new()) }
+/// # fn renew() -> Result<(), CliError> { Ok(()) }
+/// let renewal = RunRenewal::new();
+/// for page in 1..50 {
+///     let body = renewal.with_reauth(|| fetch(page), renew)?;
+/// }
+/// # Ok::<(), CliError>(())
+/// ```
+#[derive(Debug, Default)]
+pub struct RunRenewal(Mutex<Option<CliError>>);
+
+impl RunRenewal {
+    pub const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// `renew`, unless one of this run failed already: then that error.
+    pub fn renew<T>(&self, renew: impl FnOnce() -> Result<T, CliError>) -> Result<T, CliError> {
+        let mut failed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(e) = failed.as_ref() {
+            return Err(e.clone());
+        }
+        renew().inspect_err(|e| *failed = Some(e.clone()))
+    }
+
+    /// [`with_reauth`], with this run's one renewal.
+    pub fn with_reauth<T>(
+        &self,
+        op: impl Fn() -> Result<T, CliError>,
+        reauth: impl FnOnce() -> Result<(), CliError>,
+    ) -> Result<T, CliError> {
+        with_reauth(op, || self.renew(reauth))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// A renewal that failed is not tried for the next request of the run, whatever
+    /// the error was. One that worked is made again when a session ends again.
+    #[test]
+    fn a_run_renews_until_it_fails_once() {
+        let (renewals, works) = (Cell::new(0), Cell::new(true));
+        for lost in [
+            CliError::Auth("refused".into()).because(Reason::Provider("password_refused")),
+            CliError::Upstream("another process has held the lock".into()),
+        ] {
+            let run = RunRenewal::new();
+            let request = || {
+                run.with_reauth(
+                    || Err::<(), _>(CliError::Auth("the session ended".into())),
+                    || {
+                        renewals.set(renewals.get() + 1);
+                        match works.get() {
+                            true => Ok(()),
+                            false => Err(lost.clone()),
+                        }
+                    },
+                )
+            };
+            renewals.set(0);
+            works.set(true);
+            for _ in 0..2 {
+                assert!(request().unwrap_err().is_auth());
+            }
+            assert_eq!(renewals.get(), 2);
+            works.set(false);
+            for _ in 0..3 {
+                assert_eq!(request().unwrap_err(), lost);
+            }
+            works.set(true);
+            assert_eq!(request().unwrap_err(), lost, "for the rest of the run");
+            assert_eq!(renewals.get(), 3);
+        }
+    }
 
     #[test]
     fn a_successful_op_never_reauthenticates() {

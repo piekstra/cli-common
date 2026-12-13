@@ -311,7 +311,8 @@ pub type Change<'a> = &'a mut dyn FnMut(&mut Profiles) -> Result<(), CliError>;
 /// [`ProfileHost::update`] for a host whose profiles are a field of the
 /// config in `store`: one [`ConfigStore::update`], the locked
 /// read-modify-write, with `field` picking the `profiles` out of the CLI's
-/// config type `C`.
+/// config type `C`. A profile `change` removes goes from the copy kept from before
+/// storage names too ([`ConfigStore::forget_in_copy`]).
 pub fn update_in<C>(
     store: &ConfigStore,
     field: impl FnOnce(&mut C) -> &mut Profiles,
@@ -320,7 +321,22 @@ pub fn update_in<C>(
 where
     C: Serialize + DeserializeOwned + Default,
 {
-    store.update(|cfg: &mut C| change(field(cfg)))
+    let gone = store.update(|cfg: &mut C| {
+        let profiles = field(cfg);
+        let before = profiles.clone();
+        change(profiles)?;
+        let left = |p: &StoredProfile| profiles.holder(p).is_err();
+        // One whose entry does not read names nothing to look for.
+        Ok(before
+            .names()
+            .filter_map(|name| before.stored(name).ok())
+            .filter(left)
+            .collect::<Vec<_>>())
+    })?;
+    for gone in &gone {
+        store.forget_in_copy(gone)?;
+    }
+    Ok(())
 }
 
 /// [`ProfileHost::update`] without a lock: [`ProfileHost::load`], `change`,
@@ -565,6 +581,13 @@ fn removed(name: &ProfileName, gone: &StoredProfile, kept_for: &[&str]) -> (Valu
 pub const CHANGE_SCHEMA: &str = "profile-change";
 
 fn done(common: &CommonArgs, payload: Value, text: &str) {
+    if let Some(copy) = crate::just_copied().filter(|_| !common.quiet) {
+        eprintln!(
+            "note: an older release cannot read this config from now on; the config as it was is \
+             kept at {}",
+            copy.display()
+        );
+    }
     output::emit(common.json, CHANGE_SCHEMA, payload, |_| {
         if !common.quiet {
             eprintln!("{text}");

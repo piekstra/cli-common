@@ -147,16 +147,19 @@ impl OneRead {
 
 type Answer = Result<Option<Secret>, CliError>;
 
+/// A keychain item: its service and its account.
+type Item = (String, String);
+
 /// The reads left to answer in the background, by service and account. The
 /// process's, not a store's: a CLI may make a store for each read, and a second
 /// read of the same item would raise a second dialog.
-static PENDING: Mutex<Vec<((String, String), Receiver<Answer>)>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<(Item, Receiver<Answer>)>> = Mutex::new(Vec::new());
 
 /// Run `read` on a thread of its own and wait at most `wait` for it. One still on
 /// its way from before is not asked again: its answer is taken when it has come,
 /// and until then this fails at once, for any item.
 pub(crate) fn bounded(
-    item: (String, String),
+    item: Item,
     wait: Duration,
     bin: Option<&str>,
     read: impl FnOnce() -> Answer + Send + 'static,
