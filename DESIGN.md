@@ -1703,7 +1703,11 @@ reserved name cannot be renamed back to it; do that last, by hand, below.
 **Removing an adopted profile deletes the sign-in from before profiles**,
 which adoption had left where it was, so it then has to be signed in again on the older release; where
 there is a copy of the config from before the adoption, put that back instead
-to keep it. A release from before profiles does not look
+to keep it. For a CLI that adopted data rather than a sign-in, removing the
+adopter deletes only what the CLI keeps itself (lnc's snapshot, which the older
+release then no longer finds); a person's own files (chse's inbox folder) are never
+deleted, and the older release still reads them once its setting is put back. A
+release from before profiles does not look
 at `profiles` and reads the file as it is, so going back to the adopted
 sign-in works as before; but if it writes the config it drops `profiles`,
 and each profile then has to be added or adopted again.
