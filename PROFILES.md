@@ -47,34 +47,63 @@ consumer, which glue exists) belongs in the PR that adds the profile.
 
 ## Brokerage rows for corporate actions
 
-The brokerage CLIs answer `transactions list` with schwab-cli's
-`brokerage-transaction-list/v1` rows: `date`, `type` (Schwab's vocabulary:
-`TRADE`, `RECEIVE_AND_DELIVER`, `DIVIDEND_OR_INTEREST`, …), `activity_type`,
-`symbol`, signed `quantity`, `net_amount` (Money), `account_id`. A consumer
-that replays trades into tax lots (tax-cli) cannot see a split or an option
-expiry in a `TRADE`-only read: a reverse split leaves the old shares open
-and the sale after it pairs against them, and an expired option stays open.
-So every brokerage CLI that can see these events posts them as
-`RECEIVE_AND_DELIVER` rows, told apart by `activity_type`. Each field below
-is optional and left out when the broker does not give it (the additive
-carve-out in AGENTS.md), so older consumers read the rows as before.
+The brokerage CLIs answer `transactions list` with
+`brokerage-transaction-list/v1` rows. The shape is schwab-cli's (its
+`docs/api.md` defines it; no crate here carries it), and each producer
+documents its own rows in its own `docs/api.md`: `date`, `type` (Schwab's
+vocabulary: `TRADE`, `RECEIVE_AND_DELIVER`, `DIVIDEND_OR_INTEREST`, …),
+`activity_type`, `symbol`, signed `quantity`, `net_amount` (Money),
+`account_id`. A consumer that replays trades into tax lots (tax-cli) cannot
+see a split or an option expiry in a `TRADE`-only read: a reverse split
+leaves the old shares open and the sale after it pairs against them, and an
+expired option stays open. So every brokerage CLI that can see these events
+posts them as `RECEIVE_AND_DELIVER` rows, told apart by `activity_type`, as
+agreed here.
 
-| `activity_type` | One row per | `symbol` / `quantity` | `net_amount` | Other fields |
+**Rows a consumer did not see before.** The new fields are optional and left
+out when the broker does not give them. The rows themselves are new: a
+consumer that sums every `RECEIVE_AND_DELIVER` row as a share transfer, or
+every `net_amount` as cash, will now see split legs and cash in lieu. A
+consumer reads `RECEIVE_AND_DELIVER` by `activity_type` and skips the values
+it does not know. Known consumers: tax-cli, which asks for
+`RECEIVE_AND_DELIVER` by name per producer (fid first) and lifts an unknown
+`activity_type` as a non-trade row.
+
+| `activity_type` | One row per | `symbol` | `quantity` | `net_amount` |
 |---|---|---|---|---|
-| `split` | leg: the old shares out, the new whole shares in | the leg's symbol (absent when the broker names the old shares only by CUSIP); negative out, positive in | not read (a broker may put a valuation here) | `corporate_action_id` (the same on every leg and on the cash in lieu; opaque, scoped to the account), `split_ratio` `{"new": "1", "old": "20"}` (string decimals, as the broker states it), `cusip` |
-| `cash_in_lieu` | payment for the fractional share | the new symbol; quantity absent or 0 | the cash, positive | `corporate_action_id` |
-| `expiration` | expired contract | the OCC option symbol; the contracts | zero | — |
-| `assignment` / `exercise` | the option leg | the OCC option symbol; the contracts | zero (the premium was the opening trade) | — |
+| `split` | leg: the old shares out, the new whole shares in | the leg's ticker; absent only when the broker names the old shares by CUSIP alone | signed: negative out, positive in | not read (a broker may put a valuation here) |
+| `cash_in_lieu` | payment for the fractional share | the new ticker | absent or `"0"` | the cash, positive |
+| `expiration` | expired contract | the OCC option symbol | the contracts; the sign is not meaningful (the consumer's open lots decide the side) | zero or absent |
+| `assignment` / `exercise` | the option leg | the OCC option symbol | the contracts; the sign is not meaningful (assignment closes a written contract, exercise a held one) | zero or absent (the premium was the opening trade) |
+
+| Field | Type | On | |
+|---|---|---|---|
+| `corporate_action_id` | string, opaque, scoped to the account | `split`, `cash_in_lieu` | the same on every leg of one action and on its cash in lieu |
+| `split_ratio` | object `{"new": "<decimal>", "old": "<decimal>"}`, string decimals | `split` | new shares for every `old`, as the broker states it; absent when it states none |
+| `cusip` | string, nine characters | `split` | the leg's security, when the broker gives it |
+| `option_event` | string: `assignment` \| `exercise` | `TRADE` | marks the share leg an assignment or exercise moved |
 
 - **A forward split** posted as only the added shares is one `split` leg (the
   increase). The consumer derives the ratio from the shares held when
   `split_ratio` is absent.
-- **The shares an assignment or exercise moves** are the same day's `TRADE`
-  row for the underlying, marked `option_event`: `assignment` or `exercise`.
-  The consumer joins the two legs by account, date and underlying, and moves
-  the premium into the shares' basis or proceeds.
 - **Fractions** follow from the legs: the old shares times the ratio, less
   the whole shares delivered, is the fraction the cash in lieu sold.
+- **Legs the consumer cannot place.** A producer fills `symbol` whenever its
+  rows or positions name the ticker. With no `corporate_action_id`, the
+  consumer groups an account's `split` and `cash_in_lieu` rows by day. A leg
+  named only by CUSIP applies to the ticker of the action's other leg; when
+  the action has none, or the shares removed are not the shares the
+  consumer's lots hold, the consumer names the split as a visible gap
+  (tax-cli: `realized_splits`), never skips it or guesses.
+- **The shares an assignment or exercise moves** are the same day's `TRADE`
+  row for the underlying, carrying `option_event`. The consumer joins it to
+  the option leg by account, day and underlying: the leg moving 100 shares a
+  contract, else the day's only candidate. When several candidates remain
+  (two series assigned on one day, a partial assignment), it joins none:
+  each option leg then closes at its own cash and each share leg stays a
+  plain trade, which the consumer reports, never a pick. A link field naming
+  the contract on the share leg would settle those days; no broker CLI gives
+  one yet, so the field is open.
 - **Adjusted option contracts.** A split that re-keys an open option (a new
   root such as `XYZ1`, a non-100 deliverable) needs its own row; no broker CLI
   posts one yet, and the shape is open.
