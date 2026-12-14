@@ -1344,8 +1344,12 @@ separation between accounts is the point. A command run without
 that exist, by name only, and says how to pass one. Commands that touch no
 account stay usable without it: `--help`, `--version`, `info`,
 `profiles list` (and the rest of `profiles`), `self-update`, `completions`,
-`mcp`'s `tools/list`. A credential-free CLI (`wx`, `tgt`, `pbca`) has no
-account and so no `--profile`.
+`mcp`'s `tools/list`. A CLI with no account has no `--profile`: one that reads
+public records or nothing of a person's (`wx`, `tgt`, `pbca`, `mdca`, `slca`), and
+`empower`, which has no code yet. A CLI that keeps an account's data without a
+credential is profile-based all the same: `lnc`'s snapshot of a plan's balances and
+`chse`'s folder of statement exports belong to an account, so each profile has its own,
+and what was kept before profiles moves into one by `profiles adopt <NAME>`.
 
 This applies to a CLI with one account too: its one account is a named
 profile, so a second can be added later without any caller changing, and
