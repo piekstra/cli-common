@@ -147,6 +147,42 @@ fn stored(host: &Host, name: &str) -> StoredProfile {
     host.profiles.borrow().stored(&n(name)).unwrap()
 }
 
+/// The shared texts of `add` and `adopt` hold for a CLI that keeps a sign-in and for
+/// one that keeps only an account's data (DESIGN.md §2.5).
+#[test]
+fn add_and_adopt_speak_of_a_sign_in_or_data() {
+    let note = super::added_note("ex", &n("home"), "import --profile home <FOLDER>");
+    assert!(note.contains("with no sign-in or data yet"), "{note}");
+    assert!(
+        note.contains("`ex import --profile home <FOLDER>`"),
+        "{note}"
+    );
+    assert!(!note.contains("signed out"), "{note}");
+
+    let host = Host::default();
+    let adopt = ProfilesCommand::Adopt {
+        name: "home".into(),
+    };
+    let err = run(&adopt, &host, &quiet_json()).unwrap_err();
+    assert!(
+        err.message()
+            .contains("no sign-in or data from before profiles"),
+        "{err}"
+    );
+
+    let host = Host {
+        legacy: Some("snapshot.json".into()),
+        ..Host::default()
+    };
+    add(&host, "home");
+    let err = run(&adopt, &host, &quiet_json()).unwrap_err();
+    assert!(
+        err.message()
+            .contains("adopt the earlier sign-in or data under a new name"),
+        "{err}"
+    );
+}
+
 #[test]
 fn add_names_the_sign_in_command_the_flag_s_help_names() {
     assert_eq!(

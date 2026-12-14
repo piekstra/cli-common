@@ -1359,8 +1359,17 @@ path, the top-level folder setting), and the new profile `<NAME>` reads it where
 is, so the release before still finds it. Adopt refuses a name that is a profile
 already, so data never lands on a profile that has its own, and refuses a second
 adopter. Before adopt, nothing reads that data: every command needs a profile, and
-only the adopter reads it. `profiles remove` of the adopter deletes that data with
-the profile (`remove_data`, `gone.legacy_credential()`).
+only the adopter reads it. For such a CLI, `legacy_credential` names the data's
+location, not a credential; the name is kept for compatibility with the CLIs that
+adopt a sign-in. The shared texts of `profiles add` and `profiles adopt`, and the
+remedy of a missing profile, say "sign-in or data" so they fit both.
+
+`profiles remove` never deletes files the person keeps themselves. What it removes
+with a profile (`remove_data`) is what the CLI keeps for it, after the usual
+confirmation: `lnc`'s snapshot is lnc's own copy of what it read, so remove deletes
+it, the adopter's from before profiles included. `chse`'s inbox is the person's own
+folder of exports, so remove forgets the setting that names it and leaves the folder
+and its files as they are.
 
 This applies to a CLI with one account too: its one account is a named
 profile, so a second can be added later without any caller changing, and

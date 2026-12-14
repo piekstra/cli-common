@@ -415,6 +415,15 @@ pub fn check_new_name(
     reserved::refuse(name, host.reserved_names())
 }
 
+/// What `profiles add` says: the profile holds no sign-in or data yet, the command that
+/// starts it, and that what an earlier profile left is not used.
+fn added_note(bin: &str, name: &ProfileName, sign_in: &str) -> String {
+    format!(
+        "added profile `{name}`, with no sign-in or data yet; start it with `{bin} {sign_in}`. \
+         What an earlier profile or config left is not used: `{bin} profiles leftovers` lists it"
+    )
+}
+
 fn sign_in<H: ProfileHost>(_: &H, name: &ProfileName) -> String {
     <H::Help as FlagHelp>::sign_in(name)
 }
@@ -454,12 +463,7 @@ fn run_as(
             done(
                 common,
                 json!({"action": "added", "name": name.as_str()}),
-                &format!(
-                    "added profile `{name}`, signed out; sign it in with `{bin} {}`. What an \
-                     earlier profile or config left is not used: `{bin} profiles leftovers` \
-                     lists it",
-                    sign_in(host, &name)
-                ),
+                &added_note(&bin, &name, &sign_in(host, &name)),
             );
             Ok(())
         }
@@ -536,7 +540,7 @@ fn run_as(
             check_new_name(host, &host.load()?, &name)?;
             let Some(legacy) = host.legacy_credential()? else {
                 return Err(CliError::Usage(format!(
-                    "{bin} holds no sign-in from before profiles to adopt"
+                    "{bin} holds no sign-in or data from before profiles to adopt"
                 ))
                 .with_remedy(format!(
                     "add a profile with `{bin} profiles add {name}` and sign it in"
@@ -551,7 +555,7 @@ fn run_as(
             })
             .map_err(|e| match e.reason() {
                 Some(KEPT_UNDER_ANOTHER_PROFILE) => e.with_remedy(format!(
-                    "use that profile if the sign-in is its own; for another account, add one \
+                    "use that profile if the sign-in or data is its own; for another account, add one \
                      with `{bin} profiles add {name}` and sign it in"
                 )),
                 _ => e,
@@ -560,7 +564,7 @@ fn run_as(
                 common,
                 json!({"action": if added { "adopted" } else { "unchanged" }, "name": name.as_str()}),
                 &format!(
-                    "the earlier sign-in is profile `{name}`; use it with `{bin} --profile {name} …`"
+                    "the earlier sign-in or data is profile `{name}`; use it with `{bin} --profile {name} …`"
                 ),
             );
             Ok(())

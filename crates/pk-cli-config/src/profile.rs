@@ -324,7 +324,7 @@ impl Profiles {
         }
         if self.0.contains_key(&name) {
             return Err(CliError::Usage(format!(
-                "profile `{name}` exists already; adopt the earlier sign-in under a new name"
+                "profile `{name}` exists already; adopt the earlier sign-in or data under a new name"
             )));
         }
         if let Some((first, _)) = legacy.split_once('/') {
@@ -332,12 +332,12 @@ impl Profiles {
                 // One that does not read could be stored there: its error.
                 if self.stored(other)?.storage.as_str() == first {
                     return Err(CliError::Usage(format!(
-                        "the earlier sign-in `{legacy}` is kept under profile `{other}`, so \
+                        "the earlier sign-in or data `{legacy}` is kept under profile `{other}`, so \
                          profile `{name}` cannot adopt it; nothing was changed"
                     ))
                     .because(KEPT_UNDER_ANOTHER_PROFILE)
                     .with_remedy(format!(
-                        "use profile `{other}` if the sign-in is its own; for another account, \
+                        "use profile `{other}` if the sign-in or data is its own; for another account, \
                          add profile `{name}` instead of adopting, and sign it in"
                     )));
                 }
@@ -586,7 +586,7 @@ fn first_profile(bin: &str, adopts: bool) -> String {
 
 fn adopt_hint(bin: &str, name: &str) -> String {
     format!(
-        ", or, if {bin} was signed in before it had profiles, keep that sign-in with \
+        ", or, if {bin} kept a sign-in or data before it had profiles, keep it with \
          `{bin} profiles adopt {name}`"
     )
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The texts of `profiles add` and `profiles adopt`, and the remedy of a missing profile, speak of
+  "a sign-in or data", for a CLI that keeps only an account's data (lnc, chse) as well as one that
+  keeps a sign-in. `profiles add` says the new profile has "no sign-in or data yet" in place of
+  "signed out". A CLI test that matches the old words needs the new ones.
+
 ## v0.57.0 — 2026-12-13
 
 For the CLIs with one account each, before they take profiles: key reads that do not wait for ever
