@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- PROFILES.md, "Brokerage rows for corporate actions": the brokerage CLIs post a split, its cash in
+  lieu and an option's expiry, assignment or exercise as `RECEIVE_AND_DELIVER` rows with an
+  `activity_type`, and mark an assignment's or exercise's share leg with `option_event`. Documentation
+  only; no crate changes.
 - The texts of `profiles add` and `profiles adopt`, and the remedy of a missing profile, speak of
   "a sign-in or data", for a CLI that keeps only an account's data (lnc, chse) as well as one that
   keeps a sign-in. `profiles add` says the new profile has "no sign-in or data yet" in place of

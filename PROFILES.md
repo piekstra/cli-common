@@ -39,10 +39,51 @@ per-CLI glue today, and which shapes would delete that glue?"
 | messaging | discord, slck | 2 CLIs share send/read/channels; no cross-CLI consumer; slck pre-spec | watch — bring slck to SPEC v1 first |
 | commerce/registry | bl, tgt | item add/list vs product search — shapes overlap thinly | no — (1) is weak: the shared concept is ~one DTO (product/item) |
 | trading | alpaca (+ private tooling) | one public CLI | no — (1) fails outright |
+| brokerage | schw, etrd, fid, vgd, lnc (+ rhd, alp, m1f, fpp in their own shapes) | (1) five CLIs emit schwab-cli's `brokerage-transaction-list/v1`, `position-list/v1` and `brokerage-account-list/v1` DTOs; (2) tax-cli reads all five through one adapter, and its realized-gains replay needs one representation of a split and an option event; (3) a trade, a split and an expiry mean the same at every broker | **shape agreed for corporate-action rows** (below); the profile itself is not yet written up here |
 | social platforms | pixoo (`community`), meta, tiktok, youtube | (1) pixoo shipped `community posts`/`unanswered`/`reply`; the other three were written to one contract their sessions agreed before shipping, so the profile records that agreement instead of reconciling spellings later. (2) `creator-portal` reads all four for one view of posts, counts and comments waiting for an answer, and would otherwise carry four adapters; pixoo-studio's community watcher reads pixoo's. (3) post, account and comment mean the same on every platform; what differs is which counts a platform reports, which the profile carries as `null` | **`social/v1` — crate `pk-cli-social`** (2026-12-09) |
 
 When a "watch" row later meets the bar, the audit that shows it (who is the
 consumer, which glue exists) belongs in the PR that adds the profile.
+
+## Brokerage rows for corporate actions
+
+The brokerage CLIs answer `transactions list` with schwab-cli's
+`brokerage-transaction-list/v1` rows: `date`, `type` (Schwab's vocabulary:
+`TRADE`, `RECEIVE_AND_DELIVER`, `DIVIDEND_OR_INTEREST`, …), `activity_type`,
+`symbol`, signed `quantity`, `net_amount` (Money), `account_id`. A consumer
+that replays trades into tax lots (tax-cli) cannot see a split or an option
+expiry in a `TRADE`-only read: a reverse split leaves the old shares open
+and the sale after it pairs against them, and an expired option stays open.
+So every brokerage CLI that can see these events posts them as
+`RECEIVE_AND_DELIVER` rows, told apart by `activity_type`. Each field below
+is optional and left out when the broker does not give it (the additive
+carve-out in AGENTS.md), so older consumers read the rows as before.
+
+| `activity_type` | One row per | `symbol` / `quantity` | `net_amount` | Other fields |
+|---|---|---|---|---|
+| `split` | leg: the old shares out, the new whole shares in | the leg's symbol (absent when the broker names the old shares only by CUSIP); negative out, positive in | not read (a broker may put a valuation here) | `corporate_action_id` (the same on every leg and on the cash in lieu; opaque, scoped to the account), `split_ratio` `{"new": "1", "old": "20"}` (string decimals, as the broker states it), `cusip` |
+| `cash_in_lieu` | payment for the fractional share | the new symbol; quantity absent or 0 | the cash, positive | `corporate_action_id` |
+| `expiration` | expired contract | the OCC option symbol; the contracts | zero | — |
+| `assignment` / `exercise` | the option leg | the OCC option symbol; the contracts | zero (the premium was the opening trade) | — |
+
+- **A forward split** posted as only the added shares is one `split` leg (the
+  increase). The consumer derives the ratio from the shares held when
+  `split_ratio` is absent.
+- **The shares an assignment or exercise moves** are the same day's `TRADE`
+  row for the underlying, marked `option_event`: `assignment` or `exercise`.
+  The consumer joins the two legs by account, date and underlying, and moves
+  the premium into the shares' basis or proceeds.
+- **Fractions** follow from the legs: the old shares times the ratio, less
+  the whole shares delivered, is the fraction the cash in lieu sold.
+- **Adjusted option contracts.** A split that re-keys an open option (a new
+  root such as `XYZ1`, a non-100 deliverable) needs its own row; no broker CLI
+  posts one yet, and the shape is open.
+- **A broker whose rows show none of this** records the gap in the
+  consumer's docs (tax-cli `docs/integrations/cli-gaps.md`, "Corporate
+  actions and option events") rather than guessing from descriptions.
+
+Producers: fidelity-cli (`fid`, from fidelity-cli#5). Consumer: tax-cli's
+realized-gains replay (`tax estimate`, `realized.splits`).
 
 ## Documented-only profiles
 
