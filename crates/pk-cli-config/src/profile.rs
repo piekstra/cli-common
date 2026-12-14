@@ -317,7 +317,7 @@ impl Profiles {
         if let Some(owner) = self.legacy_owner() {
             if owner != &name {
                 return Err(CliError::Usage(format!(
-                    "the sign-in kept from before profiles is profile `{owner}` already"
+                    "the sign-in or data kept from before profiles is profile `{owner}` already"
                 )));
             }
             return Ok(false);

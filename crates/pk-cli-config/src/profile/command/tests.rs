@@ -183,6 +183,49 @@ fn add_and_adopt_speak_of_a_sign_in_or_data() {
     );
 }
 
+/// A CLI that keeps an account's data and no sign-in (lnc's snapshot) adopts it with
+/// the same `adopt_legacy`: `legacy_credential` names the data's location, adopt records
+/// it and moves nothing, only the adopter has it, and a removal hands it to
+/// `remove_data`, which decides what to delete (DESIGN.md §2.5).
+#[test]
+fn a_data_location_is_adopted_recorded_and_handed_to_remove_data() {
+    let host = Host {
+        legacy: Some("snapshot.json".into()),
+        ..Host::default()
+    };
+    add(&host, "work");
+    let adopt = ProfilesCommand::Adopt {
+        name: "home".into(),
+    };
+    run(&adopt, &host, &quiet_json()).unwrap();
+    assert_eq!(
+        stored(&host, "home").legacy_credential(),
+        Some("snapshot.json")
+    );
+    assert_eq!(stored(&host, "work").legacy_credential(), None);
+    // Once adopted, no other profile can adopt it.
+    let again = ProfilesCommand::Adopt {
+        name: "other".into(),
+    };
+    let err = run(&again, &host, &quiet_json()).unwrap_err();
+    assert!(
+        err.message()
+            .contains("sign-in or data kept from before profiles"),
+        "{err}"
+    );
+    assert!(err.message().contains("is profile `home` already"), "{err}");
+
+    let remove = ProfilesCommand::Remove {
+        name: "home".into(),
+        force: true,
+    };
+    run(&remove, &host, &quiet_json()).unwrap();
+    let removed = host.removed.borrow();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].legacy_credential(), Some("snapshot.json"));
+    assert_eq!(names(&host), ["work"]);
+}
+
 #[test]
 fn add_names_the_sign_in_command_the_flag_s_help_names() {
     assert_eq!(

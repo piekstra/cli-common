@@ -1353,10 +1353,14 @@ A CLI with no account and no account's data is outside the rule and has no
 account's data without a credential is inside it: `lnc`'s snapshot of a plan's
 balances and `chse`'s folder of statement exports belong to an account, so each
 profile has its own. For such a CLI, `profiles adopt <NAME>` is the same
-`adopt_legacy` as for a sign-in, with no hook of its own:
-`ProfileHost::legacy_credential` names the data kept before profiles (the snapshot's
-path, the top-level folder setting), and the new profile `<NAME>` reads it where it
-is, so the release before still finds it. Adopt refuses a name that is a profile
+`adopt_legacy` as for a sign-in, with no hook of its own; lnc and chse use it, not
+an adopt of their own. `ProfileHost::legacy_credential` returns a marker for the data
+kept before profiles while it exists (lnc: `snapshot.json`, the file's name in the
+data directory; chse: `inbox`, the top-level setting), `adopt_legacy` records it in
+the profile's entry and moves nothing, and the new profile `<NAME>` reads the data
+where it is, so the release before still finds it. A removal hands it to
+`remove_data` as `gone.legacy_credential()`
+(`a_data_location_is_adopted_recorded_and_handed_to_remove_data`). Adopt refuses a name that is a profile
 already, so data never lands on a profile that has its own, and refuses a second
 adopter. Before adopt, nothing reads that data: every command needs a profile, and
 only the adopter reads it. For such a CLI, `legacy_credential` names the data's
@@ -1739,7 +1743,7 @@ CLI's local config and nowhere else.
 |---|---|
 | `ProfileName` | 1 to 32 lowercase ASCII letters, digits, `-` or `_`, starting with a letter or a digit; anything else is exit 2 quoting it. Lowercase only, so two names never differ by case where a file system or a keychain folds it |
 | `Profiles` | a field of the CLI's config (`#[serde(default)] profiles: Profiles`), serialised as an object of name to the CLI's settings for that login (`{"adult1": {}, "adult2": {"org": "…"}}`), read and written typed with `settings::<T>` and `set_settings`; `add`, `remove`, `names` (sorted). A grant names a person's account at a provider, so `ConfigStore::save` writes the file `0600` by temporary file and rename, and creates a missing directory `0700`: no other local account reads it, and a crash leaves the old file or the new one |
-| `require(given, &profiles, bin)` | the profile a command runs as: the CLI's `--profile` flag and nothing else. There is no default, no environment fallback, and a lone profile is never picked: a missing, empty, malformed or unknown name is exit 2, listing the configured names, or, with none, naming `<bin> profiles add <NAME>` and, for a sign-in from before profiles, `<bin> profiles adopt <NAME>` as the remedy. Only commands that use a login call it; one that needs none never asks. `resolve(given, env_var, …)` is deprecated: it no longer reads `env_var`, and fails naming it when it is set without the flag |
+| `require(given, &profiles, bin)` | the profile a command runs as: the CLI's `--profile` flag and nothing else. There is no default, no environment fallback, and a lone profile is never picked: a missing, empty, malformed or unknown name is exit 2, listing the configured names, or, with none, naming `<bin> profiles add <NAME>` and, for a sign-in or data from before profiles, `<bin> profiles adopt <NAME>` as the remedy. Only commands that use a login call it; one that needs none never asks. `resolve(given, env_var, …)` is deprecated: it no longer reads `env_var`, and fails naming it when it is set without the flag |
 | `ProfileList` | `profiles list --json`: `{"schema": "profile-list/v1", "profiles": [{"name": "adult1"}, …]}`, sorted by name; fields are added within `/v1` only as optional ones. `pk-cli-drive`'s list adds `account`, `signed_in`, `scopes` and `client` |
 
 What a CLI keeps for a login it keys by the profile's storage name: vault
