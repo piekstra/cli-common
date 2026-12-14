@@ -1360,7 +1360,9 @@ data directory; chse: `inbox`, the top-level setting), `adopt_legacy` records it
 the profile's entry and moves nothing, and the new profile `<NAME>` reads the data
 where it is, so the release before still finds it. A removal hands it to
 `remove_data` as `gone.legacy_credential()`
-(`a_data_location_is_adopted_recorded_and_handed_to_remove_data`). Adopt refuses a name that is a profile
+(`a_data_location_is_adopted_recorded_and_handed_to_remove_data`). The marker is a
+name with no `/`, never a path: a value with a `/` is read as a vault entry, and the
+part before the `/` is reserved as a storage name (`adopt_legacy`, `leftovers`). Adopt refuses a name that is a profile
 already, so data never lands on a profile that has its own, and refuses a second
 adopter. Before adopt, nothing reads that data: every command needs a profile, and
 only the adopter reads it. For such a CLI, `legacy_credential` names the data's
