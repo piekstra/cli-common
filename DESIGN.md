@@ -1332,9 +1332,10 @@ browser stand-in on the listener and a token endpoint behind `Transport`.
 
 ### 2.5 Profiles and the vault (`pk_cli_config::profile`, `pk_cli_auth::vault`, `pk_cli_auth::profile`)
 
-**The rule (owner, 2026-12-11).** Every family CLI is profile-based, so
-several accounts can be kept side by side, and `--profile <NAME>` is
-**required** on every command that touches an account or its credentials.
+**The rule (owner, 2026-12-11).** Every family CLI that holds an account or an
+account's data is profile-based, so several accounts can be kept side by side, and
+`--profile <NAME>` is **required** on every command that touches an account, its
+credentials or its data.
 There is no default profile, no "current" profile, and no environment
 variable or config value that picks one silently, and a lone profile is
 never picked for the caller. The reason: an agent calls a command thinking
@@ -1344,8 +1345,37 @@ separation between accounts is the point. A command run without
 that exist, by name only, and says how to pass one. Commands that touch no
 account stay usable without it: `--help`, `--version`, `info`,
 `profiles list` (and the rest of `profiles`), `self-update`, `completions`,
-`mcp`'s `tools/list`. A credential-free CLI (`wx`, `tgt`, `pbca`) has no
-account and so no `--profile`.
+`mcp`'s `tools/list`.
+
+A CLI with no account and no account's data is outside the rule and has no
+`--profile`: one that reads public records or nothing of a person's (`wx`, `tgt`,
+`pbca`, `mdca`, `slca`), and `empower`, which has no code yet. A CLI that keeps an
+account's data without a credential is inside it: `lnc`'s snapshot of a plan's
+balances and `chse`'s folder of statement exports belong to an account, so each
+profile has its own. For such a CLI, `profiles adopt <NAME>` is the same
+`adopt_legacy` as for a sign-in, with no hook of its own; lnc and chse use it, not
+an adopt of their own. `ProfileHost::legacy_credential` returns a marker for the data
+kept before profiles while it exists (lnc: `snapshot.json`, the file's name in the
+data directory; chse: `inbox`, the top-level setting), `adopt_legacy` records it in
+the profile's entry and moves nothing, and the new profile `<NAME>` reads the data
+where it is, so the release before still finds it. A removal hands it to
+`remove_data` as `gone.legacy_credential()`
+(`a_data_location_is_adopted_recorded_and_handed_to_remove_data`). The marker is a
+name with no `/`, never a path: a value with a `/` is read as a vault entry, and the
+part before the `/` is reserved as a storage name (`adopt_legacy`, `leftovers`). Adopt refuses a name that is a profile
+already, so data never lands on a profile that has its own, and refuses a second
+adopter. Before adopt, nothing reads that data: every command needs a profile, and
+only the adopter reads it. For such a CLI, `legacy_credential` names the data's
+location, not a credential; the name is kept for compatibility with the CLIs that
+adopt a sign-in. The shared texts of `profiles add` and `profiles adopt`, and the
+remedy of a missing profile, say "sign-in or data" so they fit both.
+
+`profiles remove` never deletes files the person keeps themselves. What it removes
+with a profile (`remove_data`) is what the CLI keeps for it, after the usual
+confirmation: `lnc`'s snapshot is lnc's own copy of what it read, so remove deletes
+it, the adopter's from before profiles included. `chse`'s inbox is the person's own
+folder of exports, so remove forgets the setting that names it and leaves the folder
+and its files as they are.
 
 This applies to a CLI with one account too: its one account is a named
 profile, so a second can be added later without any caller changing, and
@@ -1362,7 +1392,7 @@ no command ever acts on "whatever is configured".
 | Where the config lock lives | Preferred: the app's own config directory, `~/.config/<bin>/` (`~` from `HOME`, then `USERPROFILE`, as `token-refresh.lock`), so a config file linked into a dotfiles checkout leaves no lock file in the checkout. Where `~/.config/<bin>` is itself a link into one, the checkout is the app's directory and the lock is in it: ignore `*.lock` there. Fallback, with no home directory or where the lock cannot be created there: the config file's own directory, after its links are followed. Created `0600` (a wider one tightened), holds nothing, never removed. Where neither can hold it, an `update` whose closure changes nothing succeeds read-only, and one that changes something writes nothing and fails (exit 1) naming both. A preferred lock file that exists and will not open (one a root run left), or may exist in a directory this user cannot search, is an error, never a reason to fall back |
 | Which lock a config gets | `<file>.lock` when the file is in the lock's directory (the usual `config.json.lock`), else `<file>.<hash>.lock`, FNV-1a of the file's canonical path: links followed in every component, a dangling one included, `..` resolved, and the part that does not exist yet appended. Every path to one file gets one lock, before and after its directory is created |
 | Who the config lock excludes | **Only processes with the same home directory**, and only copies built on cli-common v0.50.0 or later: an older copy takes no lock. The usual config, `~/.config/<bin>/config.json`, is safe with no home directory too, because its fallback is the same `config.json.lock`. A config elsewhere (a linked file, `--config`, `XDG_CONFIG_HOME`) is not: a writer with another `HOME` (`sudo`, a sandbox, a container), with none, or unable to create the lock under it takes a different lock, and one of two updates can be lost with no error. Give every writer of such a config the same `HOME`. A lock beside the config file would not depend on `HOME`, but it would put an untracked file in a dotfiles checkout |
-| Removing | `lock.forget_then(delete, drop_entry)` in `ProfileHost::remove_data`, where `delete` is `vault.remove_owned(gone)`: the entries under `gone.storage()` **and**, when `gone.legacy_credential()` is set, the adopted sign-in it names, which is under no storage name. An adopted keychain item is deleted from the keychain as well. It is §1.7's delete at once and again when the lock frees, then the config entry, with the lock still held. Stopped before that, the profile is still listed and the same command finishes it. `Vault::remove_owned` reports the vault's files that do not decrypt, which it cannot attribute. A browser profile is `Launch::profile_name(storage)`, removed by `forget_named_profile(bin, storage)` (§2.2). A CLI with one calls `pk_cli_auth::profile::remove_with_browser(&lock, gone, check, forget_browser, delete, drop_entry)` instead of `forget_then`: `check` stops it while everything is in place when the keychain would make the delete fail (`vault.read_key().map(drop)` where the delete lists entries, `vault.reachable()` where it goes by name); then it forgets the browser profile, since that is the step that refuses (a Chrome still open), and again under the lock just before `drop_entry`, for a sign-in that opened Chrome in between |
+| Removing | `lock.forget_then(delete, drop_entry)` in `ProfileHost::remove_data`, where `delete` is `vault.remove_owned(gone)`: the entries under `gone.storage()` **and**, when `gone.legacy_credential()` is set, the adopted sign-in it names, which is under no storage name. An adopted keychain item is deleted from the keychain as well. It is §1.7's delete at once and again when the lock frees, then the config entry, with the lock still held. Stopped before that, the profile is still listed and the same command finishes it. `Vault::remove_owned` reports the vault's files that do not decrypt, which it cannot attribute. A browser profile is `Launch::profile_name(storage)`, removed by `forget_named_profile(bin, storage)` (§2.2). A CLI with one calls `pk_cli_auth::profile::remove_with_browser(&lock, gone, check, forget_browser, delete, drop_entry)` instead of `forget_then`: `check` stops it while everything is in place when the keychain would make the delete fail (`vault.read_key().map(drop)` where the delete lists entries, `vault.reachable()` where it goes by name); then it forgets the browser profile, since that is the step that refuses (a Chrome still open), and again under the lock just before `drop_entry`, for a sign-in that opened Chrome in between. For a CLI that keeps an account's data, `delete` removes only what the CLI keeps itself (lnc's snapshot); a person's own files are never deleted, so for chse's inbox folder only the setting is forgotten |
 | Signing out | `auth logout` clears the named profile's session and browser profile, and with `--forget` its stored credential. It never removes the config file (`ConfigStore::clear`): that holds the other profiles and where each one's sign-in is kept, so without it none of them can be found again. The profile stays listed; `profiles remove` takes it off |
 | Storing a sign-in | `pk_cli_auth::profile::store_signin(&lock, load, &started, store)`: under the refresh lock it reads the profiles again and stores only if the profile the command started for (`Profiles::stored`, read before the sign-in) is still there. One removed meanwhile, even if a profile of that name was added again, is exit 1 with nothing stored. A rename meanwhile changes nothing. |
 | A `--browser` sign-in | `pk_cli_auth::profile::browser_signin(&lock, load, &started, capture, store, forget_browser)`, never `before_signin`, a capture and `store_signin` put together by the CLI: it waits for the lock, checks that the profile is still there before `capture` opens Chrome, stores as `store_signin` does, and, when the sign-in fails or is refused and the profile is gone, forgets its browser profile, which only `profiles leftovers` would find. If that fails too, the error says both. A sign-in that fails with its profile still there keeps the browser profile. The browser steps are closures, so `pk-cli-auth` does not depend on `pk-cli-browser` |
@@ -1634,6 +1664,9 @@ profiles when it is a vault entry with a `/`.
   that too. `remove_profile`, `remove_profile_except` and `remove_entries` do
   not, so `remove_beside_reserved` and an `auth logout --forget` that use them
   delete `legacy_credential()` as well (`Vault::delete` for a vault entry).
+  Where an adopted `legacy_credential()` names data rather than a sign-in, the
+  same holds for what the CLI keeps itself (lnc's snapshot); a person's own files
+  (chse's inbox folder) are never deleted, only the setting that names them.
 - `profiles leftovers` leaves out `pk-cli-drive`'s entries, and every entry
   under a name the CLI reserved. A browser profile or a file under such a name
   was an earlier profile's, so it is listed, with `entries` 0, and removed
@@ -1672,7 +1705,11 @@ reserved name cannot be renamed back to it; do that last, by hand, below.
 **Removing an adopted profile deletes the sign-in from before profiles**,
 which adoption had left where it was, so it then has to be signed in again on the older release; where
 there is a copy of the config from before the adoption, put that back instead
-to keep it. A release from before profiles does not look
+to keep it. For a CLI that adopted data rather than a sign-in, removing the
+adopter deletes only what the CLI keeps itself (lnc's snapshot, which the older
+release then no longer finds); a person's own files (chse's inbox folder) are never
+deleted, and the older release still reads them once its setting is put back. A
+release from before profiles does not look
 at `profiles` and reads the file as it is, so going back to the adopted
 sign-in works as before; but if it writes the config it drops `profiles`,
 and each profile then has to be added or adopted again.
@@ -1715,7 +1752,7 @@ CLI's local config and nowhere else.
 |---|---|
 | `ProfileName` | 1 to 32 lowercase ASCII letters, digits, `-` or `_`, starting with a letter or a digit; anything else is exit 2 quoting it. Lowercase only, so two names never differ by case where a file system or a keychain folds it |
 | `Profiles` | a field of the CLI's config (`#[serde(default)] profiles: Profiles`), serialised as an object of name to the CLI's settings for that login (`{"adult1": {}, "adult2": {"org": "…"}}`), read and written typed with `settings::<T>` and `set_settings`; `add`, `remove`, `names` (sorted). A grant names a person's account at a provider, so `ConfigStore::save` writes the file `0600` by temporary file and rename, and creates a missing directory `0700`: no other local account reads it, and a crash leaves the old file or the new one |
-| `require(given, &profiles, bin)` | the profile a command runs as: the CLI's `--profile` flag and nothing else. There is no default, no environment fallback, and a lone profile is never picked: a missing, empty, malformed or unknown name is exit 2, listing the configured names, or, with none, naming `<bin> profiles add <NAME>` and, for a sign-in from before profiles, `<bin> profiles adopt <NAME>` as the remedy. Only commands that use a login call it; one that needs none never asks. `resolve(given, env_var, …)` is deprecated: it no longer reads `env_var`, and fails naming it when it is set without the flag |
+| `require(given, &profiles, bin)` | the profile a command runs as: the CLI's `--profile` flag and nothing else. There is no default, no environment fallback, and a lone profile is never picked: a missing, empty, malformed or unknown name is exit 2, listing the configured names, or, with none, naming `<bin> profiles add <NAME>` and, for a sign-in or data from before profiles, `<bin> profiles adopt <NAME>` as the remedy. Only commands that use a login call it; one that needs none never asks. `resolve(given, env_var, …)` is deprecated: it no longer reads `env_var`, and fails naming it when it is set without the flag |
 | `ProfileList` | `profiles list --json`: `{"schema": "profile-list/v1", "profiles": [{"name": "adult1"}, …]}`, sorted by name; fields are added within `/v1` only as optional ones. `pk-cli-drive`'s list adds `account`, `signed_in`, `scopes` and `client` |
 
 What a CLI keeps for a login it keys by the profile's storage name: vault

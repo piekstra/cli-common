@@ -68,6 +68,10 @@ fn with_none_configured_the_remedy_is_profiles_add() {
     let remedy = err.remedy().unwrap();
     assert!(remedy.contains("`ex profiles add <NAME>`"), "{remedy}");
     assert!(remedy.contains("`ex profiles adopt <NAME>`"), "{remedy}");
+    assert!(
+        remedy.contains("kept a sign-in or data before it had profiles"),
+        "{remedy}"
+    );
     // A named profile on a CLI that has none: the same choice. Once one
     // exists, an unknown name is only added.
     let err = require(Some("owner1"), &Profiles::new(), "ex").unwrap_err();
