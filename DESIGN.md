@@ -1332,9 +1332,10 @@ browser stand-in on the listener and a token endpoint behind `Transport`.
 
 ### 2.5 Profiles and the vault (`pk_cli_config::profile`, `pk_cli_auth::vault`, `pk_cli_auth::profile`)
 
-**The rule (owner, 2026-12-11).** Every family CLI is profile-based, so
-several accounts can be kept side by side, and `--profile <NAME>` is
-**required** on every command that touches an account or its credentials.
+**The rule (owner, 2026-12-11).** Every family CLI that holds an account or an
+account's data is profile-based, so several accounts can be kept side by side, and
+`--profile <NAME>` is **required** on every command that touches an account, its
+credentials or its data.
 There is no default profile, no "current" profile, and no environment
 variable or config value that picks one silently, and a lone profile is
 never picked for the caller. The reason: an agent calls a command thinking
@@ -1344,12 +1345,22 @@ separation between accounts is the point. A command run without
 that exist, by name only, and says how to pass one. Commands that touch no
 account stay usable without it: `--help`, `--version`, `info`,
 `profiles list` (and the rest of `profiles`), `self-update`, `completions`,
-`mcp`'s `tools/list`. A CLI with no account has no `--profile`: one that reads
-public records or nothing of a person's (`wx`, `tgt`, `pbca`, `mdca`, `slca`), and
-`empower`, which has no code yet. A CLI that keeps an account's data without a
-credential is profile-based all the same: `lnc`'s snapshot of a plan's balances and
-`chse`'s folder of statement exports belong to an account, so each profile has its own,
-and what was kept before profiles moves into one by `profiles adopt <NAME>`.
+`mcp`'s `tools/list`.
+
+A CLI with no account and no account's data is outside the rule and has no
+`--profile`: one that reads public records or nothing of a person's (`wx`, `tgt`,
+`pbca`, `mdca`, `slca`), and `empower`, which has no code yet. A CLI that keeps an
+account's data without a credential is inside it: `lnc`'s snapshot of a plan's
+balances and `chse`'s folder of statement exports belong to an account, so each
+profile has its own. For such a CLI, `profiles adopt <NAME>` is the same
+`adopt_legacy` as for a sign-in, with no hook of its own:
+`ProfileHost::legacy_credential` names the data kept before profiles (the snapshot's
+path, the top-level folder setting), and the new profile `<NAME>` reads it where it
+is, so the release before still finds it. Adopt refuses a name that is a profile
+already, so data never lands on a profile that has its own, and refuses a second
+adopter. Before adopt, nothing reads that data: every command needs a profile, and
+only the adopter reads it. `profiles remove` of the adopter deletes that data with
+the profile (`remove_data`, `gone.legacy_credential()`).
 
 This applies to a CLI with one account too: its one account is a named
 profile, so a second can be added later without any caller changing, and
