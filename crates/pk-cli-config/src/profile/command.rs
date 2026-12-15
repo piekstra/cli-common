@@ -298,7 +298,7 @@ pub trait ProfileHost {
     /// store allows: a vault entry by `Vault::contains`, a keychain item by
     /// `CredentialStore::get_quiet`, falling back to a read that may ask only
     /// where that cannot answer (a build not yet granted). The owner runs
-    /// `adopt` at the keyboard, once.
+    /// `adopt` once, interactively.
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {
         Ok(None)
     }

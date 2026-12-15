@@ -4,7 +4,7 @@
 //! (the partition list holds the binary's `cdhash:` when it has no team ID;
 //! see AGENTS.md's signing notes). A CLI that keeps one item per sign-in
 //! therefore asks once per sign-in after every upgrade, and an unattended run
-//! after an upgrade waits on a dialog nobody answers. A [`Vault`] keeps one
+//! after an upgrade waits on a dialog until it is answered. A [`Vault`] keeps one
 //! item, [`KEY_ACCOUNT`], holding a random 256-bit key, and every secret in
 //! its own file encrypted with that key (XChaCha20-Poly1305), so a new binary
 //! asks once, whatever the number of secrets. A release-signed build asks not
@@ -45,15 +45,15 @@
 //!   once (a server, a run that builds several clients) shares one
 //!   `Arc<Vault>`, so it reads the key once. [`Vault::load_key`] makes that
 //!   first read with a bound: on a thread of its own, holding none of the
-//!   vault's locks. A keychain dialog nobody answers is then
+//!   vault's locks. A keychain dialog left unanswered is then
 //!   [`KeyLoad::Waiting`], and the vault's reads and writes that need the
 //!   key fail at once (exit 3) until it is answered, rather than block.
 //!   [`Vault::bound_key_reads`] holds every later keychain read of the key
 //!   to a bound the same way, so a key another process replaced while a
 //!   server ran is a timed-out read, not a hang.
 //!   [`Vault::load_key_quietly`] raises no dialog at all and says when one
-//!   is needed, for a run nobody is watching. [`Vault::check_key`] is `auth
-//!   key`, the command that raises it for someone at the screen.
+//!   is needed, for a background or scheduled run. [`Vault::check_key`] is `auth
+//!   key`, the command that raises it for the owner to answer.
 //!
 //! - **Moving in and resetting.** [`Vault::migrate_from`] moves a CLI's
 //!   old keychain items in, deleting each only once its copy reads back.
@@ -171,7 +171,7 @@ pub trait KeyStore: Send + Sync {
     /// A store that names a [`keychain_service`](Self::keychain_service) and does not
     /// forward this has that CLI's wait
     /// ([`wait::key_wait_of`](pk_cli_secrets::wait::key_wait_of)), so a wrapper that
-    /// forgets it does not wait for ever where nobody is. Any other store has none.
+    /// forgets it does not wait for ever without a terminal. Any other store has none.
     fn read_wait(&self) -> Result<Option<Duration>, CliError> {
         match self.keychain_service() {
             Some(service) => wait::key_wait_of(service),
@@ -556,7 +556,7 @@ pub enum QuietLoad {
     /// [`Vault::load_key_quietly`] fails with exit 5 instead.
     Missing,
     /// Reading the key needs a person, and no dialog was raised: `auth key`
-    /// run at the screen raises it. A key left by an earlier sign-in counts
+    /// without `--no-dialog` raises it. A key left by an earlier sign-in counts
     /// with no entries too, since a write would read it.
     NeedsPerson,
     /// This keychain cannot be read without possibly asking; nothing was
@@ -607,9 +607,8 @@ impl QuietLoad {
             ),
             Self::Missing => Some(lost("the vault")),
             Self::NeedsPerson => Some(key::unread(
-                "the vault's key cannot be used until someone answers the keychain at the screen"
-                    .into(),
-                &format!("run `{auth_key}` at the screen and choose Always Allow"),
+                "the vault's key cannot be used until the keychain's dialog is answered".into(),
+                &format!("run `{auth_key}` and choose Always Allow"),
             )),
             Self::Unsupported => Some(
                 CliError::Keychain(
@@ -717,7 +716,7 @@ pub struct Vault {
 /// `piekstra.<bin>`, or the one `<PREFIX>_KEYCHAIN_SERVICE` names (a test's
 /// empty service), `<PREFIX>` being `bin` uppercased with `-` as `_`.
 ///
-/// Its reads are bounded where nobody may be there to answer a dialog
+/// Its reads are bounded where there is no terminal
 /// ([`pk_cli_secrets::wait::key_wait`]).
 pub fn keychain_for(bin: &str) -> CredentialStore {
     store_of(bin).bound_reads_for(bin)
@@ -756,7 +755,7 @@ impl Vault {
     /// first ([`crate::keyread`]), so a release-signed build reads it
     /// without a dialog. A test's `<PREFIX>_KEYCHAIN_SERVICE` never reaches it.
     ///
-    /// Where nobody may be there to answer a dialog, a read of the key waits 60 s
+    /// Without a terminal, a read of the key waits 60 s
     /// at most, as [`bound_key_reads`](Self::bound_key_reads) does it
     /// (`<PREFIX>_KEYCHAIN_WAIT` changes that;
     /// [`pk_cli_secrets::wait::key_wait`]). A server calls `bound_key_reads` with
@@ -798,16 +797,16 @@ impl Vault {
     /// 3 ([`pk_cli_secrets::wait::unanswered`]), and is left to answer in the
     /// background. Until it is answered, this vault's reads and writes that need the
     /// key, and every other bounded read in the process, fail at once instead of
-    /// blocking or asking again. For a process nobody may be
-    /// watching: a server, a scheduled run. Without it a read waits for the
-    /// keychain's answer, as a command run at the screen should.
+    /// blocking or asking again. For a process that must not
+    /// wait on a dialog: a server, a scheduled run. Without it a read waits for the
+    /// keychain's answer, as an interactive command should.
     pub fn bound_key_reads(mut self, wait: Duration) -> Self {
         self.read_bound = Some(wait);
         self
     }
 
     /// Take the bound away: a read waits for the person, however long. For a
-    /// command that is run at the screen in a way
+    /// command that is run interactively in a way
     /// [`for_binary`](Self::for_binary) cannot see.
     pub fn unbound_key_reads(mut self) -> Self {
         self.read_bound = None;
@@ -822,7 +821,7 @@ impl Vault {
 
     /// Read the key into this vault's cache now, waiting at most `wait` for
     /// the keychain. The read runs on a thread of its own and holds no lock
-    /// of the vault's, so a dialog nobody answers is [`KeyLoad::Waiting`],
+    /// of the vault's, so a dialog left unanswered is [`KeyLoad::Waiting`],
     /// never a hang, and never a hang for another thread using this vault.
     /// Call it on the one `Arc<Vault>` a process shares, before the first
     /// read: on macOS a person's "Allow" covers that one read, and the
@@ -873,8 +872,8 @@ impl Vault {
     /// Read the key into this vault's cache without raising a dialog, and
     /// say when that needs a person ([`CredentialStore::get_quiet`], with its
     /// note on other threads). For a scheduled or background run, which then
-    /// reports at once instead of raising a dialog nobody is there to
-    /// answer. Unlike [`load_key`](Self::load_key) it reads an empty vault's
+    /// reports at once instead of raising a dialog it
+    /// cannot wait on. Unlike [`load_key`](Self::load_key) it reads an empty vault's
     /// key too, so a write after [`QuietLoad::Loaded`] or
     /// [`QuietLoad::Empty`] raises no dialog either.
     pub fn load_key_quietly(&self) -> Result<QuietLoad, CliError> {
@@ -916,7 +915,7 @@ impl Vault {
     /// key nor entries there is none.
     ///
     /// Without `--wait` it waits as long as the vault's reads do: for ever at a
-    /// terminal, and where nobody may be there, [`key_read_bound`](Self::key_read_bound).
+    /// terminal, and without one, [`key_read_bound`](Self::key_read_bound).
     pub fn check_key(&self, args: &KeyArgs) -> Result<KeyCheck, CliError> {
         let mut args = args.clone();
         if args.wait.is_none() && !args.no_dialog {

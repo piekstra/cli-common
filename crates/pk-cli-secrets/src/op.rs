@@ -14,14 +14,14 @@
 //!   `--out-file`, no temp file. Error messages carry `op`'s stderr, never
 //!   its stdout.
 //! - **One call, bounded, never retried.** `op` can raise a Touch ID or
-//!   1Password-app approval, and with nobody at the keyboard it waits. Each
+//!   1Password-app approval, and until it is answered it waits. Each
 //!   read is one `op` process, killed at a timeout (60 s by default). A
 //!   failed or timed-out read is reported, not repeated: a retry would raise
 //!   a second approval. Nothing here polls `op` to see whether it is signed
 //!   in.
 //! - **`op` never reads the terminal.** Its stdin is closed, so a signed-out
 //!   `op` that would ask for the account password fails instead of waiting
-//!   on a prompt nobody sees.
+//!   on a prompt it cannot show.
 //!
 //! # Exit codes
 //!

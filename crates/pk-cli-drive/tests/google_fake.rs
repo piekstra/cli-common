@@ -3534,7 +3534,7 @@ fn a_plain_logout_keeps_the_client_and_the_key() {
     assert!(h.vault().contains(&client_entry(&name("home"))).unwrap());
 }
 
-/// Keys whose reads wait for a dialog nobody answers.
+/// Keys whose reads wait for a dialog that is never answered.
 struct Unanswered(Arc<MemoryKeys>);
 
 impl KeyStore for Unanswered {

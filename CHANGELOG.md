@@ -19,6 +19,14 @@
   "a sign-in or data", for a CLI that keeps only an account's data (lnc, chse) as well as one that
   keeps a sign-in. `profiles add` says the new profile has "no sign-in or data yet" in place of
   "signed out". A CLI test that matches the old words needs the new ones.
+- Keychain remedies no longer say "at the screen". `auth key` without a grant now says "run
+  `<bin> auth key` without --no-dialog and choose Always Allow"; a read that ran out says "the
+  keychain's dialog was not answered within N s" and "run this again and choose Always Allow when
+  the keychain's dialog appears"; a refused read says "run this again in the Mac's logged-in session
+  (not over SSH)"; the vault's, `wait::unanswered`'s, `vault_leftovers`' and pk-cli-drive's remedies
+  drop the phrase too. Doc comments speak of a terminal, or of a dialog left unanswered, in place of
+  whether anybody is there. Behaviour is unchanged. A CLI test that matches the old words needs the
+  new ones.
 
 ## v0.57.0 — 2026-12-13
 

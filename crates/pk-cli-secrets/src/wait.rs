@@ -1,9 +1,9 @@
-//! How long a keychain read waits for the person in front of its dialog.
+//! How long a keychain read waits for its dialog to be answered.
 //!
 //! A read by a program macOS has not yet granted raises a dialog and waits for
-//! its answer. At a terminal somebody is there to give it. A scheduled run, an
-//! agent's command or a server started by another program has nobody, and would
-//! wait for ever. So a read there is bounded by itself: it fails with exit 3,
+//! its answer. At a terminal the read waits for that answer. A scheduled run, an
+//! agent's command or a server started by another program has no terminal, and
+//! would wait for ever. So a read there is bounded by itself: it fails with exit 3,
 //! reason `key_not_read` ([`unanswered`]).
 //!
 //! **One process asks once.** Every read of a program that has no grant raises a
@@ -32,7 +32,7 @@ use pk_cli_core::{CliError, Reason};
 
 use crate::Secret;
 
-/// How long a read waits where nobody may be there to answer.
+/// How long a read waits where there is no terminal.
 pub const UNATTENDED_WAIT: Duration = Duration::from_secs(60);
 
 /// The bound on `bin`'s keychain reads: `<PREFIX>_KEYCHAIN_WAIT` when it is set
@@ -104,7 +104,7 @@ pub fn unanswered(wait: Option<Duration>, bin: Option<&str>) -> CliError {
         .because(Reason::KeyNotRead)
         .with_remedy(format!(
             "do not run this again yet, since every run raises another dialog: answer the dialog \
-             if it is still open, or run `{auth_key}` at the screen, choosing Always Allow, and \
+             if it is still open, or run `{auth_key}`, choosing Always Allow, and \
              then run this again"
         ))
 }
@@ -265,7 +265,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_read_is_bounded_only_where_nobody_is_there() {
+    fn a_read_is_bounded_only_without_a_terminal() {
         let wait = |set, terminal| key_wait_from("DEMO_KEYCHAIN_WAIT", set, terminal);
         assert_eq!(wait(None, true).unwrap(), None);
         assert_eq!(wait(None, false).unwrap(), Some(UNATTENDED_WAIT));
@@ -333,7 +333,7 @@ mod tests {
     }
 
     /// Two reads at once: the second waits for the first, so no two dialogs are open,
-    /// and fails with it when nobody answers that one.
+    /// and fails with it when that one is not answered.
     #[test]
     fn overlapping_reads_raise_one_dialog() {
         let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);

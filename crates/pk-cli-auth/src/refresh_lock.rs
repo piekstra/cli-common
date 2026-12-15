@@ -34,7 +34,7 @@
 //! - **It cannot go stale.** The operating system releases the lock when its
 //!   holder exits, however it exits, so nothing ever needs clearing.
 //! - **The wait is bounded.** A holder can be stuck on a slow token endpoint or
-//!   a keychain prompt nobody is there to answer, so a contender gives up after
+//!   a keychain prompt that is not answered, so a contender gives up after
 //!   [`DEFAULT_WAIT`] with [`CliError::Upstream`] (exit 5, retry later) naming the
 //!   lock, having sent nothing.
 //! - **It is not reentrant.** Each [`hold`](RefreshLock::hold) opens the file
