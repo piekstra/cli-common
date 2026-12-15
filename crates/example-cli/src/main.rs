@@ -504,7 +504,8 @@ fn state_backend(cfg: &Config, no_cache: bool) -> Result<Backend, CliError> {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    // With --json, a usage error is the JSON error document (SPEC §1.4).
+    let cli: Cli = pk_cli_core::args::parse();
     if let Err(e) = run(&cli) {
         std::process::exit(output::fail(&e, cli.common.json));
     }
