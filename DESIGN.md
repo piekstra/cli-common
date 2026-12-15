@@ -118,11 +118,14 @@ and stderr are unchanged, with and without `--json`.
   unit of work is a child record.
 - A wait on a person (an MFA code, a dialog, a confirmation) is `blocked` with
   its `kind`, then `working` again once answered.
-- Every exit path writes the end, with the exit code of §1.5.
+- Every exit path writes the end, with the exit code of §1.5 and the state:
+  `done`, `error`, `idle` when interrupted, or `blocked` when the command exits
+  while what it started still waits on a person.
 - A feed that cannot be written never fails the command.
 - No field carries a secret, a code, an account number, a balance or any other
   account data: the host shows what it reads.
-- Tests clear `STATUS_FEED_DIR`.
+- Tests clear an inherited `STATUS_FEED_DIR`; a test of the feed sets its own
+  directory, and checks that no secret reaches the file.
 
 **JSON mode (`--json`):**
 - Success → the DTO alone on stdout (no envelope), pretty-printed.
