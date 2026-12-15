@@ -1440,7 +1440,7 @@ can have changed: the next read asks the keychain.
 
 A CLI's own documents name only the rows it can reach. **Do not run a command
 again at once after `key_not_read`: each run raises another dialog.** The error
-says so, and names `auth key` for the person at the screen. The dialog of a
+says so, and names `auth key` to run once. The dialog of a
 process that ended may be gone; that of `pk-keyread`, a process of its own, stays,
 and "Always Allow" there still grants it.
 
