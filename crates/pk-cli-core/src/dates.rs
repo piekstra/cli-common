@@ -32,7 +32,7 @@ fn local_epoch_days() -> i64 {
 
 /// Convert days-since-epoch to a civil date.
 /// Howard Hinnant's `civil_from_days` algorithm.
-fn civil_from_days(z: i64) -> Civil {
+pub fn civil_from_days(z: i64) -> Civil {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097; // [0, 146096]
@@ -43,6 +43,28 @@ fn civil_from_days(z: i64) -> Civil {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Days since the Unix epoch of a civil date: the inverse of
+/// [`civil_from_days`] (Howard Hinnant's `days_from_civil`).
+pub fn days_from_civil((y, m, d): Civil) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let mp = i64::from(if m > 2 { m - 3 } else { m + 9 }); // [0, 11]
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// `date` moved by `days`, either way.
+pub fn add_days(date: Civil, days: i64) -> Civil {
+    civil_from_days(days_from_civil(date) + days)
+}
+
+/// How many days `to` is after `from`: negative when it is before.
+pub fn days_between(from: Civil, to: Civil) -> i64 {
+    days_from_civil(to) - days_from_civil(from)
 }
 
 /// Today's date in **UTC**.
@@ -467,5 +489,35 @@ mod tests {
         ] {
             assert_eq!(parse_mm_slash_dd_yyyy(bad), None, "{bad} should not parse");
         }
+    }
+}
+
+#[cfg(test)]
+mod day_arithmetic {
+    use super::*;
+
+    #[test]
+    fn days_round_trip_across_eras() {
+        for z in (-800_000..800_000).step_by(997) {
+            assert_eq!(days_from_civil(civil_from_days(z)), z);
+        }
+        assert_eq!(days_from_civil((1970, 1, 1)), 0);
+        assert_eq!(days_from_civil((2000, 3, 1)), 11_017);
+    }
+
+    #[test]
+    fn add_days_crosses_months_years_and_leap_days() {
+        assert_eq!(add_days((2026, 1, 1), 30), (2026, 1, 31));
+        assert_eq!(add_days((2026, 1, 31), 1), (2026, 2, 1));
+        assert_eq!(add_days((2028, 2, 28), 1), (2028, 2, 29));
+        assert_eq!(add_days((2026, 12, 31), 1), (2027, 1, 1));
+        assert_eq!(add_days((2026, 3, 1), -1), (2026, 2, 28));
+    }
+
+    #[test]
+    fn days_between_is_signed() {
+        assert_eq!(days_between((2026, 1, 1), (2026, 4, 15)), 104);
+        assert_eq!(days_between((2026, 4, 15), (2026, 1, 1)), -104);
+        assert_eq!(days_between((2028, 1, 1), (2029, 1, 1)), 366);
     }
 }

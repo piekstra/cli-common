@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `pk_cli_core::args::parse::<Cli>()`, in place of `Cli::parse()`: with `--json` among the
+  arguments, a usage error from clap (an unknown value, a missing argument) is the one JSON error
+  document on stdout with exit 2, where clap printed only its text. `--help` and `--version` print
+  as before. `json_usage_error` is the conversion, for a CLI with its own parse loop. example-cli
+  uses it. A CLI adopts it by changing the one line in `main`.
+- `pk_cli_core::dates`: `days_from_civil`, `add_days` and `days_between` are new, and
+  `civil_from_days` is public, so a CLI that walks a range in windows (awin-cli's 31-day calls)
+  needs no copy of Hinnant's algorithms.
+
 - PROFILES.md, "Brokerage rows for corporate actions": the brokerage CLIs post a split, its cash in
   lieu and an option's expiry, assignment or exercise as `RECEIVE_AND_DELIVER` rows with an
   `activity_type`, and mark an assignment's or exercise's share leg with `option_event`. Documentation
