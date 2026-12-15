@@ -8,6 +8,7 @@ status here.
 - [ ] Global `--json` valid on every command; DTO-only stdout; error DTO + exit code on failure
 - [ ] Global `-v/--verbose`, `-q/--quiet`, `--no-color`
 - [ ] Exit codes 0–6 per SPEC §1.5
+- [ ] A command that runs long enough for someone to switch away writes a status feed through the `status-feed` crate (DESIGN.md §1.4): an end on every exit path, `blocked` while it waits on a person, no account data in any field, and nothing on stdout or stderr
 - [ ] `auth login` (`--stdin`/`--from-env`/`--no-verify`/`--overwrite`/`--non-interactive`), `auth status` (auth-status/v1), `auth logout [--forget]`, `auth set-credential`
 - [ ] `config path|show|set|unset`
 - [ ] `self-update [--check] [-y]` with self-update/v1 DTO

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- DESIGN.md §1.4 and `conformance.md`: a command that runs long enough for someone to switch away
+  should report its progress as a status feed, through the `status-feed` crate. Documentation only;
+  no crate changes.
 - `pk_cli_core::args::parse::<Cli>()`, in place of `Cli::parse()`: with `--json` among the
   arguments, a usage error from clap (an unknown value, a missing argument) is the one JSON error
   document on stdout with exit 2, where clap printed only its text. `--help` and `--version` print

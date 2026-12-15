@@ -107,6 +107,23 @@ Rules:
 tables for lists (the existing fpl/xfin renderer becomes the shared one).
 Stdout = data only; progress/confirmation/diagnostics = stderr.
 
+**Status feed:** a command that runs long enough for someone to switch away (a
+loop over provider calls, a browser sign-in, a wait on a person) SHOULD report
+its progress as a [status feed](https://github.com/piekstra/status-feed/blob/main/SPEC.md),
+through that repository's Rust crate, `status-feed`. The app that runs the CLI
+names a directory in `STATUS_FEED_DIR`; without it nothing is written. Stdout
+and stderr are unchanged, with and without `--json`.
+- The root record is `working` with `msg` naming the step, and carries
+  `progress` only when the command knows how much work there is. A stage or
+  unit of work is a child record.
+- A wait on a person (an MFA code, a dialog, a confirmation) is `blocked` with
+  its `kind`, then `working` again once answered.
+- Every exit path writes the end, with the exit code of §1.5.
+- A feed that cannot be written never fails the command.
+- No field carries a secret, a code, an account number, a balance or any other
+  account data: the host shows what it reads.
+- Tests clear `STATUS_FEED_DIR`.
+
 **JSON mode (`--json`):**
 - Success → the DTO alone on stdout (no envelope), pretty-printed.
 - Failure → nonzero exit + `{"error": {"code": "<slug>", "message": "..."} }`
