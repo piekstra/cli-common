@@ -235,7 +235,7 @@ impl CredentialStore {
     }
 
     /// Family convention: service name `piekstra.<binary>` (SPEC v1 §1.7). Its
-    /// reads are bounded where nobody may be there to answer a dialog
+    /// reads are bounded where there is no terminal
     /// ([`wait::key_wait`]).
     pub fn for_binary(binary: &str) -> Self {
         CredentialStore::new(format!("piekstra.{binary}")).bound_reads_for(binary)

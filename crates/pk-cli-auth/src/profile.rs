@@ -461,7 +461,7 @@ pub fn vault_leftovers(
             // `auth key` may not be this CLI's, or may want a profile.
             asks @ (QuietLoad::NeedsPerson | QuietLoad::Unsupported) => asks.failure().map(|e| {
                 e.with_remedy(format!(
-                    "run `{}` at the screen without `--no-dialog`, and answer the keychain \
+                    "run `{}` without `--no-dialog`, and answer the keychain \
                          with Always Allow",
                     found.command()
                 ))

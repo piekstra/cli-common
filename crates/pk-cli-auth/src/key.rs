@@ -388,7 +388,7 @@ pub(crate) fn refused(status: i32) -> CliError {
             "the keychain refused the read (status {status}): its dialog was denied, or it could \
              not ask (no login session, or a locked keychain)"
         ),
-        "run this again at the screen and choose Always Allow",
+        "run this again in the Mac's logged-in session (not over SSH) and choose Always Allow",
     )
 }
 
@@ -397,14 +397,14 @@ fn needs_dialog(auth_key: &str) -> CliError {
         "this build may not read the key until someone answers the keychain's dialog; none was \
          raised"
             .into(),
-        &format!("run `{auth_key}` at the screen without --no-dialog and choose Always Allow"),
+        &format!("run `{auth_key}` without --no-dialog and choose Always Allow"),
     )
 }
 
 fn no_answer(secs: u64) -> CliError {
     unread(
-        format!("nobody answered the keychain's dialog within {secs} s"),
-        "run this again at the screen and choose Always Allow",
+        format!("the keychain's dialog was not answered within {secs} s"),
+        "run this again and choose Always Allow when the keychain's dialog appears",
     )
 }
 

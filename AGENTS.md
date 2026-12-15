@@ -98,7 +98,7 @@ stable `pk-cli-codesign` signature, not `Signature=adhoc`. With `pk-cli-codesign
 once per keychain item it reads, as the signing section above explains. A
 CLI's `auth key` (DESIGN.md §1.4) is the first call after an install: it reads
 the key and says whether macOS asked, and `auth key --no-dialog` says whether
-it would ask without raising the dialog, so it is safe when nobody is there.
+it would ask without raising the dialog, so it is safe for a background or scheduled run.
 
 A vault's key is read through `pk-keyread` first (`docs/keyread.md`), the
 helper that holds the grant for every vault. It answers only builds signed

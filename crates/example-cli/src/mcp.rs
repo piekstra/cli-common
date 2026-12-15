@@ -21,7 +21,7 @@ const DEVICES: &str = "example_devices";
 const RENAME: &str = "example_device_rename";
 
 /// No write is sent this long after its call began. What comes before it can wait on a keychain
-/// prompt for as long as nobody answers, and `--http` answers its caller at 120 s without
+/// prompt for as long as it is not answered, and `--http` answers its caller at 120 s without
 /// cancelling the call. A real CLI sets this to leave room for its read-back inside that.
 const SEND_DEADLINE: Duration = Duration::from_secs(60);
 

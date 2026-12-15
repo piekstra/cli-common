@@ -110,8 +110,8 @@ dialog (cli-common's `docs/keyread.md`). A process that builds
 several `DriveCli` values (a long-running server, a run that opens its store
 more than once) shares one vault, so it reads the key once: keep
 `Arc::new(DriveCli::default_vault(bin)?)` for the process and give each
-`DriveCli` a clone with `with_vault`. To bound the wait on a dialog nobody
-answers, call `load_key(wait)` on that vault before the first sign-in is
+`DriveCli` a clone with `with_vault`. To bound the wait on a dialog left
+unanswered, call `load_key(wait)` on that vault before the first sign-in is
 read. It reads on a thread of its own and holds none of the vault's locks,
 so an unanswered dialog is `KeyLoad::Waiting`. Until it is answered, this vault's
 reads and writes that need the key, and every other bounded read in the process, fail

@@ -1410,7 +1410,7 @@ impl DriveCli {
                 ))
                 .because(Reason::KeyNotRead)
                 .with_remedy(format!(
-                    "run this again at the screen and answer Allow (not Always Allow) to the \
+                    "run this again and answer Allow (not Always Allow) to the \
                      keychain dialog for {bin}'s key"
                 ))
             })?;

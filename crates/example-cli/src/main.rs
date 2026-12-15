@@ -437,7 +437,7 @@ impl ProfileHost for Host<'_> {
         // Before profiles the credential's account was the username. Look
         // for it without raising a dialog; only where the keychain would
         // need the person (a build not yet granted) does `adopt` ask, once,
-        // and the owner runs `adopt` at the keyboard.
+        // and the owner answers that dialog.
         let user = username(&self.store.load()?).to_string();
         let present = match self.creds.get_quiet(&user)? {
             pk_cli_secrets::QuietRead::Found(_) => true,

@@ -1,7 +1,7 @@
 //! Ending a sign-in at its provider and removing it here, for `auth logout` and
 //! `profiles remove` of a CLI that does both.
 //!
-//! The two halves can be cut apart by an interrupt, a keychain nobody answers,
+//! The two halves can be cut apart by an interrupt, a keychain dialog left unanswered,
 //! a network that is down and another process that renews or signs in at that
 //! moment. [`SignOut`] does them in the one order that leaves no live session
 //! nobody can end and no deleted one nobody was told of:

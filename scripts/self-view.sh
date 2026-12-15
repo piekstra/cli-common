@@ -454,7 +454,7 @@ cmd_web() {
   # A throwaway profile: no cookies, logins or extensions from the owner's
   # browser can reach the render. The mock keychain and basic password store
   # keep a full Chrome from asking the macOS keychain for its storage key, a
-  # prompt that hangs a session nobody is watching.
+  # prompt that hangs a background session.
   profile="$(mktemp -d "${TMPDIR:-/tmp}/self-view-profile.XXXXXX")"
   "$browser" --headless --disable-gpu --hide-scrollbars --no-first-run \
     --no-default-browser-check --use-mock-keychain --password-store=basic \

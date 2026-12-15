@@ -12,8 +12,8 @@ enum Person {
     AlwaysAllows,
     AllowsOnce,
     Denies,
-    /// Nobody is there.
-    Away,
+    /// Never answers the dialog.
+    NeverAnswers,
 }
 
 /// A keychain that asks, as macOS does of a newly built binary. It counts
@@ -89,9 +89,9 @@ impl KeyStore for AskingKeys {
                 Person::AlwaysAllows => *self.granted.lock().unwrap() = true,
                 Person::AllowsOnce => {}
                 Person::Denies => return Ok(AskedRead::Refused { status: -128 }),
-                Person::Away => {
+                Person::NeverAnswers => {
                     std::thread::sleep(Duration::from_secs(60));
-                    panic!("a test waited on a dialog nobody answers");
+                    panic!("a test waited on a dialog that is never answered");
                 }
             }
         }
@@ -212,7 +212,7 @@ fn no_dialog_raises_none_and_says_one_is_needed() {
 
 #[test]
 fn a_dialog_nobody_answers_ends_at_the_wait() {
-    let keys = AskingKeys::new(Some(&key_item()), Person::Away);
+    let keys = AskingKeys::new(Some(&key_item()), Person::NeverAnswers);
     let wait = KeyArgs {
         wait: Some(1),
         ..KeyArgs::default()
@@ -451,7 +451,7 @@ fn a_quiet_load_raises_no_dialog_and_caches_the_key_once_granted() {
 #[test]
 fn a_quiet_load_of_an_empty_vault_answers_for_the_write_after_it() {
     let tmp = TempDir::new();
-    let keys = AskingKeys::new(Some(&key_item()), Person::Away);
+    let keys = AskingKeys::new(Some(&key_item()), Person::NeverAnswers);
     let vault = tmp.vault(Arc::clone(&keys));
     assert_eq!(vault.load_key_quietly().unwrap(), QuietLoad::NeedsPerson);
     assert_eq!(keys.counts(), (0, 1));
@@ -463,7 +463,7 @@ fn a_quiet_load_of_an_empty_vault_answers_for_the_write_after_it() {
 
     // No key either: the write makes one, and asks nobody.
     let tmp = TempDir::new();
-    let keys = AskingKeys::new(None, Person::Away);
+    let keys = AskingKeys::new(None, Person::NeverAnswers);
     let vault = tmp.vault(Arc::clone(&keys));
     assert_eq!(vault.load_key_quietly().unwrap(), QuietLoad::Empty);
     assert!(!vault.dir().exists(), "a load creates nothing");
@@ -474,7 +474,7 @@ fn a_quiet_load_of_an_empty_vault_answers_for_the_write_after_it() {
 #[test]
 fn a_quiet_load_with_no_key_in_a_locked_keychain_is_told_from_an_empty_one() {
     let tmp = TempDir::new();
-    let keys = AskingKeys::new(None, Person::Away);
+    let keys = AskingKeys::new(None, Person::NeverAnswers);
     *keys.locked.lock().unwrap() = true;
     let vault = tmp.vault(Arc::clone(&keys));
     assert_eq!(vault.load_key_quietly().unwrap(), QuietLoad::EmptyLocked);
@@ -518,7 +518,7 @@ fn a_quiet_load_says_when_the_store_cannot_be_read_quietly() {
 #[test]
 fn a_quiet_load_leaves_an_open_dialog_alone() {
     let tmp = TempDir::new();
-    let keys = AskingKeys::new(None, Person::Away);
+    let keys = AskingKeys::new(None, Person::NeverAnswers);
     *keys.granted.lock().unwrap() = true;
     tmp.vault(Arc::clone(&keys))
         .put("entry", &Secret::new("x"))
@@ -566,7 +566,7 @@ fn a_load_that_stops_a_command_says_how_it_fails() {
             .failure_in("gdrv auth key --profile <NAME>")
             .unwrap()
             .remedy(),
-        Some("run `gdrv auth key --profile <NAME>` at the screen and choose Always Allow")
+        Some("run `gdrv auth key --profile <NAME>` and choose Always Allow")
     );
     assert!(remedy(QuietLoad::EmptyLocked).contains("unlock the login keychain"));
     assert_eq!(remedy(QuietLoad::Missing), REMEDY_CLEAR);
