@@ -77,7 +77,13 @@ where
 /// The usage error a clap error becomes under `--json`, or `None` when the
 /// arguments carry no `--json` or clap is printing help or the version.
 pub fn json_usage_error(e: &clap::Error, args: &[OsString]) -> Option<CliError> {
-    if !e.use_stderr() || !args.iter().skip(1).any(|a| a == "--json") {
+    // `--json` as the flag: a `--json` after `--` is a positional value.
+    let json = args
+        .iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--json");
+    if !e.use_stderr() || !json {
         return None;
     }
     let rendered = e.render().to_string();
@@ -156,6 +162,13 @@ mod json_parse_errors {
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("invalid value 'c'"), "{err}");
         assert!(!err.to_string().starts_with("error:"));
+    }
+
+    #[test]
+    fn json_after_the_terminator_is_data() {
+        let args = os(&["probe", "--pick", "c", "--", "--json"]);
+        let e = Probe::try_parse_from(&args[..3]).unwrap_err();
+        assert!(json_usage_error(&e, &args).is_none());
     }
 
     #[test]

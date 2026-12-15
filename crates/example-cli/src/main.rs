@@ -849,7 +849,7 @@ fn devices(cli: &Cli, cmd: &DevicesCmd) -> Result<(), CliError> {
             force,
         } => {
             // Gate first: a driver that forgot --force gets exit 6 before any
-            // keychain or network work (SPEC §1.4).
+            // keychain or network work (SPEC §1.3).
             confirm::require_confirmable(*force, cli.common.interactive(), "renaming a device")?;
             let all = demo_devices(); // a real CLI: session, then the provider read
             let d = find_device(&all, device)?;
@@ -891,7 +891,7 @@ fn state(cli: &Cli, args: &StateArgs, store: &ConfigStore) -> Result<(), CliErro
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut content)
                 .map_err(|e| CliError::Other(format!("reading stdin: {e}")))?;
             backend.write_file(rel, &content)?;
-            // Read back, never trust the write's status (SPEC §1.4).
+            // Read back, never trust the write's status (SPEC §1.3).
             let stored = backend.read_file(rel)?.unwrap_or_default();
             let payload = serde_json::json!({
                 "rel": rel,
