@@ -160,7 +160,7 @@ Google Home's, replacing a hand-kept device→room table. Producers declare
 | tiktok-cli | **adopted** (main 9f9781d, cli-common v0.46.0; no release yet) — builds its documents with `pk-cli-social` (`mark_answered`, `unanswered`, `Unanswered`); `accounts list`, a `public-only` warning on `posts list`, `saves` always `null`; comments through TikTok's Social MCP server; no `--like`, no `--publish-at` (exit 2); its tests read every document through the crate's types |
 | youtube-cli | **adopted** (main aed43fc, cli-common v0.46.0; no release yet) — builds its documents with `pk-cli-social` (`Post`, `Comment`, `Account`, `mark_answered`, `unanswered`, `Unanswered`, `CommentReply`, `PostCreate`); `accounts list` beside `channel`; `shares` and `saves` always `null`, `following` `null`; `--publish-at` schedules natively; `--like` exits 2 (YouTube's API cannot like a comment); its tests read every document through `pk_cli_social::read` |
 
-Consumer: [`creator-portal`](https://github.com/piekstra/creator-portal) reads every producer through the crate's types, checks
+Consumer: `creator-portal` reads every producer through the crate's types, checks
 `social/v1` in each CLI's `info.profiles`, and marks a platform unavailable,
 keeping the others, when its CLI lacks the profile or a document does not parse.
 
