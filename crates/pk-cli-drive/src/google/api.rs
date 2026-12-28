@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::Secret;
-use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::HeaderMap;
 
 use super::endpoints::Endpoints;
@@ -101,6 +101,30 @@ impl Answer {
     }
 }
 
+/// What [`Api::open`] came back with.
+pub(crate) enum Opened {
+    /// A 2xx, its body not yet read.
+    Success(Response),
+    /// One of the statuses the caller takes as an answer.
+    Accepted(Answer),
+}
+
+/// The attempts one call has made: carried from [`Api::open`] to the reading
+/// of its body and back.
+#[derive(Debug, Default)]
+pub(crate) struct Tries {
+    retry: u32,
+    renewed: bool,
+}
+
+impl Tries {
+    /// The last attempt moved the work forward: count from the first again,
+    /// and let an access token that ran out meanwhile be renewed.
+    pub fn progressed(&mut self) {
+        *self = Tries::default();
+    }
+}
+
 /// The reason of the error a non-idempotent call gives when it cannot tell
 /// whether Drive acted on it (a timeout, a 5xx), so the caller looks before
 /// it tries again. See [`is_ambiguous`].
@@ -162,13 +186,13 @@ impl Api {
         self.tokens.relogin()
     }
 
-    /// One call. `build` makes the request afresh for each attempt (the
-    /// bearer token is added here); `accept` lists the non-2xx statuses that
-    /// are answers rather than failures (404 for a lookup, 308 for an
-    /// unfinished upload). `idempotent: false` (a create) is retried only on
-    /// refusals that prove nothing happened (429, rate limits, a connection
-    /// that never opened); any other failure comes back at once as an
-    /// [`is_ambiguous`] error for the caller to reconcile.
+    /// One call, its answer read whole. `build` makes the request afresh for
+    /// each attempt (the bearer token is added here); `accept` lists the
+    /// non-2xx statuses that are answers rather than failures (404 for a
+    /// lookup, 308 for an unfinished upload). `idempotent: false` (a create)
+    /// is retried only on refusals that prove nothing happened (429, rate
+    /// limits, a connection that never opened); any other failure comes back
+    /// at once as an [`is_ambiguous`] error for the caller to reconcile.
     pub fn call(
         &self,
         what: &str,
@@ -176,9 +200,45 @@ impl Api {
         accept: &[u16],
         build: &dyn Fn(&Client) -> RequestBuilder,
     ) -> Result<Answer, CliError> {
+        let mut tries = Tries::default();
+        loop {
+            let resp = match self.open(what, idempotent, accept, &mut tries, build)? {
+                Opened::Success(resp) => resp,
+                Opened::Accepted(answer) => return Ok(answer),
+            };
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+            match resp.bytes() {
+                Ok(body) => {
+                    return Ok(Answer {
+                        status,
+                        headers,
+                        body: body.to_vec(),
+                    })
+                }
+                Err(e) => {
+                    let err = transport_error(what, &e);
+                    if !idempotent {
+                        return Err(err.because(AMBIGUOUS));
+                    }
+                    self.wait(what, &mut tries, None, err)?;
+                }
+            }
+        }
+    }
+
+    /// [`Api::call`] up to a 2xx's status and headers, for a caller that
+    /// checks them before it reads the body, or reads it in parts. `tries`
+    /// carries the attempts over to the next call for the same thing.
+    pub fn open(
+        &self,
+        what: &str,
+        idempotent: bool,
+        accept: &[u16],
+        tries: &mut Tries,
+        build: &dyn Fn(&Client) -> RequestBuilder,
+    ) -> Result<Opened, CliError> {
         let mut token = self.tokens.access()?;
-        let mut renewed = false;
-        let mut retry = 0;
         loop {
             let timeout = self.request_timeout(what)?;
             let sent = build(&self.http)
@@ -186,6 +246,7 @@ impl Api {
                 .timeout(timeout)
                 .send();
             let failure = match sent {
+                Ok(resp) if resp.status().is_success() => return Ok(Opened::Success(resp)),
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let headers = resp.headers().clone();
@@ -196,32 +257,30 @@ impl Api {
                             if !idempotent {
                                 return Err(err.because(AMBIGUOUS));
                             }
-                            self.wait(what, &mut retry, None, err)?;
+                            self.wait(what, tries, None, err)?;
                             continue;
                         }
                     };
+                    let refusal = GoogleError::parse(status, &body);
                     // A rate limit is retried even where the caller takes
                     // that status as an answer (a 403 it reads itself).
-                    let throttled = status == 403
-                        && accept.contains(&status)
-                        && GoogleError::parse(status, &body).is_rate_limit();
-                    if (200..300).contains(&status) || (accept.contains(&status) && !throttled) {
-                        return Ok(Answer {
+                    let throttled = status == 403 && refusal.is_rate_limit();
+                    if accept.contains(&status) && !throttled {
+                        return Ok(Opened::Accepted(Answer {
                             status,
                             headers,
                             body,
-                        });
+                        }));
                     }
-                    let refusal = GoogleError::parse(status, &body);
-                    if status == 401 && !renewed {
-                        renewed = true;
+                    if status == 401 && !tries.renewed {
+                        tries.renewed = true;
                         token = self.tokens.renew(&token)?;
                         continue;
                     }
                     let retry_after = pk_cli_http::retry_after(&headers);
                     if refusal.is_rate_limit() {
                         let err = refusal.into_cli(what, &self.relogin());
-                        self.wait(what, &mut retry, retry_after, err)?;
+                        self.wait(what, tries, retry_after, err)?;
                         continue;
                     }
                     if status >= 500 {
@@ -229,7 +288,7 @@ impl Api {
                         if !idempotent {
                             return Err(err.because(AMBIGUOUS));
                         }
-                        self.wait(what, &mut retry, retry_after, err)?;
+                        self.wait(what, tries, retry_after, err)?;
                         continue;
                     }
                     return Err(refusal.into_cli(what, &self.relogin()));
@@ -240,7 +299,7 @@ impl Api {
             if !idempotent && !failure.is_connect() {
                 return Err(err.because(AMBIGUOUS));
             }
-            self.wait(what, &mut retry, None, err)?;
+            self.wait(what, tries, None, err)?;
         }
     }
 
@@ -259,31 +318,31 @@ impl Api {
         }
     }
 
-    /// Wait before retry `*retry + 1`, or give up with `err` when the
+    /// Wait before the next attempt, or give up with `err` when the
     /// attempts or the budget are spent.
-    fn wait(
+    pub fn wait(
         &self,
         what: &str,
-        retry: &mut u32,
+        tries: &mut Tries,
         retry_after: Option<Duration>,
         err: CliError,
     ) -> Result<(), CliError> {
-        if *retry + 1 >= self.retry.attempts {
+        if tries.retry + 1 >= self.retry.attempts {
             return Err(err);
         }
-        let delay = self.retry.delay(*retry, retry_after);
+        let delay = self.retry.delay(tries.retry, retry_after);
         if let Some(deadline) = self.deadline {
             if Instant::now() + delay >= deadline {
                 return Err(err);
             }
         }
-        *retry += 1;
+        tries.retry += 1;
         if !delay.is_zero() {
             eprintln!(
                 "note: {what}: {}; retrying in {:.0?} (attempt {} of {})",
                 err.message(),
                 delay,
-                *retry + 1,
+                tries.retry + 1,
                 self.retry.attempts
             );
             std::thread::sleep(delay);

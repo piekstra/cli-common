@@ -12,12 +12,12 @@ use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::{KeyStore, MemoryKeys, Vault};
 use pk_cli_config::profile::ProfileName;
 use pk_cli_core::{CliError, Reason};
-use pk_cli_drive::google::fake::{FakeDrive, When, ACCOUNT, MY_DRIVE, ROOT_ID};
+use pk_cli_drive::google::fake::{DownloadFault, FakeDrive, When, ACCOUNT, MY_DRIVE, ROOT_ID};
 use pk_cli_drive::google::{
-    client_entry, token_entry, ClientCommand, Drive, DriveCli, DriveCommand, DriveProfile,
-    DriveSpec, Duplicate, Existing, ExportFormat, FolderCommand, ItemKind, Listing, LoginArgs,
-    LogoutArgs, OtherCli, Permission, ProfileStore, ProfilesCommand, Retry, Scope, Sharing,
-    StatusArgs, MAX_TRANSFERS,
+    client_entry, token_entry, ByteRange, ClientCommand, Drive, DriveCli, DriveCommand,
+    DriveProfile, DriveSpec, Duplicate, Existing, ExportFormat, FolderCommand, ItemKind, Listing,
+    LoginArgs, LogoutArgs, OtherCli, Permission, ProfileStore, ProfilesCommand, Retry, Scope,
+    Sharing, StatusArgs, MAX_TRANSFERS,
 };
 use pk_cli_drive::{reason, Backend, CachePolicy, CachedRemote, Reads, RemoteRead, RemoteStore};
 
@@ -4147,4 +4147,280 @@ fn status_names_the_account_in_an_entry_that_names_none() {
     h.fake.sign_in_as("someone-else@example.test");
     status(false).unwrap();
     assert_eq!(token_json(&h), before);
+}
+
+// ── byte ranges ─────────────────────────────────────────────────────────
+
+const MIB: usize = 1024 * 1024;
+
+fn ranges(texts: &[&str]) -> Vec<ByteRange> {
+    texts.iter().map(|t| ByteRange::parse(t).unwrap()).collect()
+}
+
+/// `asked` of the file at `rel`: what was written, and how it ended.
+fn read_ranges(d: &Drive, rel: &str, asked: &[ByteRange]) -> (Vec<u8>, Result<(), CliError>) {
+    let mut out = Vec::new();
+    let end = d
+        .ranges(rel, asked)
+        .and_then(|r| r.expect("a file is there").write_to(&mut out));
+    (out, end)
+}
+
+/// Bytes that differ from place to place, so a wrong offset shows.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i % 251) as u8 ^ (i >> 12) as u8)
+        .collect()
+}
+
+#[test]
+fn ranges_come_back_one_after_another_in_the_order_asked() {
+    let h = Harness::new();
+    h.signed_in();
+    let id = h.fake.add_file(ROOT_ID, "a.zip", b"0123456789");
+    let asked = ranges(&["-3", "0-1", "4-4", "8-", "0-1"]);
+    let (got, end) = read_ranges(&h.drive(), "a.zip", &asked);
+    end.unwrap();
+    assert_eq!(got, b"7890148901");
+
+    // By the file's own id, and what is known before a byte is read.
+    let d = h.drive_at(&DriveSpec::new(ProfileName::parse(PROFILE).unwrap(), id).unwrap());
+    h.fake.clear_requests();
+    let r = d.ranges("", &asked).unwrap().unwrap();
+    assert_eq!((r.file_size(), r.total()), (10, 10));
+    assert_eq!(r.spans()[0], 7..10);
+    assert_eq!(r.file().name, "a.zip");
+    assert_eq!(downloads(&h.fake.requests()), 0);
+    let mut again = Vec::new();
+    r.write_to(&mut again).unwrap();
+    assert_eq!(again, got);
+    // One request a range, and the version looked at before and after.
+    let log = h.fake.requests();
+    assert_eq!((downloads(&log), log.len()), (5, 7), "{log:?}");
+    assert!(h.drive().ranges("none.zip", &asked).unwrap().is_none());
+}
+
+#[test]
+fn many_small_ranges_run_side_by_side_and_keep_their_order() {
+    let h = Harness::new();
+    h.signed_in();
+    let body = pattern(300_000);
+    h.fake.add_file(ROOT_ID, "a.zip", &body);
+    let asked: Vec<ByteRange> = (0..200u64)
+        .map(|i| (i * 7919) % 299_000)
+        .map(|start| ByteRange::Between {
+            start,
+            end: start + 999,
+        })
+        .collect();
+    let want: Vec<u8> = asked
+        .iter()
+        .flat_map(|r| {
+            let s = r.within(300_000).unwrap();
+            body[s.start as usize..s.end as usize].to_vec()
+        })
+        .collect();
+    h.fake.latency(std::time::Duration::from_millis(3));
+    h.fake.clear_requests();
+    // Some fail first, which must not move a byte.
+    h.fake
+        .fail_next("alt=media", 503, "backendError", 5, When::Before);
+    h.fake
+        .fail_next("alt=media", 403, "userRateLimitExceeded", 5, When::Before);
+    let (got, end) = read_ranges(&h.drive(), "a.zip", &asked);
+    end.unwrap();
+    assert!(got == want, "the bytes differ");
+    let peak = h.fake.peak_in_flight();
+    assert!((2..=MAX_TRANSFERS).contains(&peak), "peak {peak}");
+
+    h.fake.clear_requests();
+    let (got, end) = read_ranges(&h.drive().transfers(1), "a.zip", &asked[..20]);
+    end.unwrap();
+    assert_eq!(got, want[..20_000]);
+    assert_eq!(h.fake.peak_in_flight(), 1);
+}
+
+#[test]
+fn a_long_range_is_read_in_pieces_and_goes_on_from_the_byte_it_reached() {
+    let h = Harness::new();
+    h.signed_in();
+    let body = pattern(20 * MIB);
+    let id = h.fake.add_file(ROOT_ID, "a.zip", &body);
+    let d = h.drive().transfers(1);
+    h.fake.clear_requests();
+    h.fake
+        .next_download(&id, 1, DownloadFault::CutAfter(3 * MIB));
+    let (got, end) = read_ranges(&d, "a.zip", &ranges(&["1000-"]));
+    end.unwrap();
+    assert!(got == body[1000..], "the bytes differ");
+    let asked = h.fake.ranges_asked();
+    let first = 1000 + 8 * MIB;
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    assert_eq!(asked[0], format!("bytes=1000-{}", first - 1));
+    assert_eq!(asked[1], format!("bytes={first}-{}", first + 8 * MIB - 1));
+    // Some of what was sent before the drop may be lost with the connection,
+    // but the next request starts where the bytes in hand end, not over.
+    let resumed: usize = asked[2]
+        .trim_start_matches("bytes=")
+        .split('-')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(resumed > first && resumed <= first + 3 * MIB, "{asked:?}");
+}
+
+#[test]
+fn a_line_that_keeps_dropping_is_given_up_only_when_it_brings_nothing() {
+    let h = Harness::new();
+    h.signed_in();
+    let body = pattern(4 * MIB);
+    let id = h.fake.add_file(ROOT_ID, "a.zip", &body);
+    let d = h.drive().transfers(1);
+    // More drops than there are attempts, each after some progress.
+    for _ in 0..12 {
+        h.fake
+            .next_download(&id, 0, DownloadFault::CutAfter(300_000));
+    }
+    let (got, end) = read_ranges(&d, "a.zip", &ranges(&["0-"]));
+    end.unwrap();
+    assert!(got == body, "the bytes differ");
+
+    for _ in 0..12 {
+        h.fake.next_download(&id, 0, DownloadFault::CutAfter(0));
+    }
+    h.fake.clear_requests();
+    let (got, end) = read_ranges(&d, "a.zip", &ranges(&["0-99"]));
+    let e = end.unwrap_err();
+    assert_eq!((e.exit_code(), got.len()), (5, 0), "{e}");
+    assert_eq!(h.fake.ranges_asked().len(), 7);
+}
+
+#[test]
+fn a_range_past_the_end_fetches_nothing() {
+    let h = Harness::new();
+    h.signed_in();
+    h.fake.add_file(ROOT_ID, "a.zip", b"0123456789");
+    h.fake.add_file(ROOT_ID, "empty", b"");
+    h.fake.clear_requests();
+    for (rel, bad) in [
+        ("a.zip", "5-10"),
+        ("a.zip", "10-"),
+        ("a.zip", "-11"),
+        ("empty", "0-"),
+    ] {
+        let (got, end) = read_ranges(
+            &h.drive(),
+            rel,
+            &ranges(&["0-0", bad][usize::from(rel == "empty")..]),
+        );
+        let e = end.unwrap_err();
+        assert_eq!(e.reason(), Some(reason::RANGE_BEYOND_END), "{bad}: {e}");
+        assert_eq!((e.exit_code(), got.len()), (2, 0));
+        let size = if rel == "empty" {
+            "0 bytes"
+        } else {
+            "10 bytes"
+        };
+        assert!(
+            e.message().contains(bad) && e.message().contains(size),
+            "{e}"
+        );
+    }
+    assert_eq!(downloads(&h.fake.requests()), 0);
+}
+
+#[test]
+fn an_answer_that_is_not_the_range_asked_for_is_refused() {
+    let h = Harness::new();
+    h.signed_in();
+    let id = h.fake.add_file(ROOT_ID, "a.zip", b"0123456789");
+    for (fault, says) in [
+        (DownloadFault::WholeFile, "with 200, not 206"),
+        (
+            DownloadFault::ContentRange("bytes 3-6/10".into()),
+            "bytes 3-6/10",
+        ),
+        (
+            DownloadFault::ContentRange("bytes 2-5/*".into()),
+            "bytes 2-5/*",
+        ),
+        (
+            DownloadFault::ContentRange(String::new()),
+            "Content-Range ``",
+        ),
+    ] {
+        h.fake.next_download(&id, 0, fault.clone());
+        let (got, end) = read_ranges(&h.drive(), "a.zip", &ranges(&["2-5"]));
+        let e = end.unwrap_err();
+        assert_eq!((e.exit_code(), got.len()), (5, 0), "{fault:?}: {e}");
+        assert!(e.message().contains(says), "{fault:?}: {e}");
+    }
+}
+
+#[test]
+fn a_file_that_changes_while_it_is_read_is_an_error() {
+    let h = Harness::new();
+    h.signed_in();
+    let d = h.drive().transfers(1);
+    let asked = ranges(&["0-1", "2-3", "8-9"]);
+    // The same size, longer, and too short for the last range.
+    for other in ["abcdefghij", "abcdefghijk", "abcde"] {
+        let id = h.fake.add_file(ROOT_ID, other, b"0123456789");
+        h.fake
+            .next_download(&id, 1, DownloadFault::ReplacedBy(other.into()));
+        let (got, end) = read_ranges(&d, other, &asked);
+        let e = end.unwrap_err();
+        assert_eq!(e.reason(), Some(reason::FILE_CHANGED), "{other}: {e}");
+        assert_eq!(e.exit_code(), 5);
+        assert!(got.starts_with(b"01"), "{other}");
+    }
+
+    // A rename while it is read changes no byte.
+    h.fake.add_file(ROOT_ID, "a.zip", b"0123456789");
+    let r = d.ranges("a.zip", &asked).unwrap().unwrap();
+    h.drive().move_to("a.zip", "b.zip").unwrap();
+    let mut got = Vec::new();
+    r.write_to(&mut got).unwrap();
+    assert_eq!(got, b"012389");
+}
+
+#[test]
+fn a_token_that_runs_out_between_ranges_is_renewed() {
+    let h = Harness::new();
+    h.signed_in();
+    h.fake.add_file(ROOT_ID, "a.zip", b"0123456789");
+    let d = h.drive();
+    let r = d
+        .ranges("a.zip", &ranges(&["0-4", "5-9"]))
+        .unwrap()
+        .unwrap();
+    h.fake.expire_access_token();
+    let mut got = Vec::new();
+    r.write_to(&mut got).unwrap();
+    assert_eq!(got, b"0123456789");
+}
+
+#[test]
+fn ranges_of_what_has_no_bytes_are_refused() {
+    let h = Harness::new();
+    h.signed_in();
+    h.fake.add_folder(ROOT_ID, "dir");
+    h.fake.add_google_doc(ROOT_ID, "Notes");
+    let asked = ranges(&["0-1"]);
+    let e = h.drive().ranges("dir", &asked).unwrap_err();
+    assert_eq!((e.exit_code(), e.reason()), (2, Some(reason::NOT_A_FILE)));
+    let e = h.drive().ranges("Notes", &asked).unwrap_err();
+    assert_eq!(
+        (e.exit_code(), e.reason()),
+        (2, Some(reason::GOOGLE_DOCUMENT))
+    );
+    let gone = DriveSpec::new(ProfileName::parse(PROFILE).unwrap(), "1NoSuchFile").unwrap();
+    assert_eq!(
+        h.drive_at(&gone)
+            .ranges("", &asked)
+            .unwrap_err()
+            .exit_code(),
+        4
+    );
 }

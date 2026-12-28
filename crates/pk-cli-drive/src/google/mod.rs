@@ -24,7 +24,8 @@
 //!   resumable session; [`Drive::put_tree`] skips files whose md5 already
 //!   matches; two children of one folder with the same name are an error,
 //!   never a guess; requests retry with backoff on 429, rate-limit 403s and
-//!   5xx; [`Drive::about`] gives the account's email and quota.
+//!   5xx; [`Drive::ranges`] reads parts of a file, many in one call;
+//!   [`Drive::about`] gives the account's email and quota.
 //! - **Tests** run against [`fake::FakeDrive`] (feature `fake-google`), a
 //!   Drive API server on 127.0.0.1 holding synthetic files, which a CLI's
 //!   black-box tests reach through `<PREFIX>_DRIVE_TEST_ENDPOINT`.
@@ -44,6 +45,7 @@ mod files;
 mod flight;
 mod pool;
 mod profiles;
+mod ranges;
 mod sharing;
 
 #[cfg(any(test, feature = "fake-google"))]
@@ -64,4 +66,5 @@ pub use endpoints::Endpoints;
 pub use export::{ExportFormat, Exported};
 pub use files::{md5_file, About, DriveFile, ShortcutDetails, RESUMABLE_ABOVE};
 pub use profiles::{client_entry, token_entry, DriveProfile, ProfileStore};
+pub use ranges::{ByteRange, RangeRead};
 pub use sharing::{ItemDetails, Permission, Sharing};

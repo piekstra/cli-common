@@ -71,3 +71,11 @@ pub const EXPORT_TOO_LARGE: Reason = Reason::Provider("export_too_large");
 /// `Drive::read_file` or `Drive::trash_file` named a folder or a shortcut,
 /// not a file. Exit 2.
 pub const NOT_A_FILE: Reason = Reason::Provider("not_a_file");
+
+/// `Drive::ranges` was asked for a byte past the file's end. Exit 2; nothing
+/// was fetched.
+pub const RANGE_BEYOND_END: Reason = Reason::Provider("range_beyond_end");
+
+/// The file's content changed in Drive while its ranges were read. Exit 5;
+/// bytes already written may be of two versions, so they are discarded.
+pub const FILE_CHANGED: Reason = Reason::Provider("file_changed");
