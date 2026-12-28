@@ -389,9 +389,9 @@ Not observed:
 127.0.0.1 holding synthetic files in memory. It serves the slice of the API
 the backend uses: `files.list` with the query forms the backend sends, paged;
 metadata; `alt=media` with `Range`, which can be told to break off, ignore its
-range or meet another writer; folder creates; multipart, media and
-resumable uploads; `PATCH` for rename, move and trash; `about`; the token
-endpoint (authorization code with PKCE, and refresh); revoke; and an
+range, name another, send a byte too many or meet another writer; folder
+creates; multipart, media and resumable uploads; `PATCH` for rename, move and
+trash; `about`; the token endpoint (authorization code with PKCE, and refresh); revoke; and an
 authorization endpoint that approves at once. Faults can be queued for the
 next matching requests, answered before the request takes effect or after
 it, which is how retries and lost answers are tested. Its client secret is

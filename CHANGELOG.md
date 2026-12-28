@@ -14,8 +14,8 @@ breaks to compile, and nothing a CLI stores changes.
   `range_beyond_end` (exit 2, before anything is fetched) and `file_changed` (exit 5: discard what was
   written).
 - pk-cli-drive, for tests: `FakeDrive::next_download` with `DownloadFault` (a download that breaks
-  off, ignores its range, names another or meets another writer) and `ranges_asked`. The fake answers
-  a range past the end with 416, and names a head revision.
+  off, ignores its range, names another, sends a byte too many or meets another writer) and
+  `ranges_asked`. The fake answers a range past the end with 416, and names a head revision.
 - DESIGN.md §1.4 and `conformance.md`: a command that runs long enough for someone to switch away
   should report its progress as a status feed, through the `status-feed` crate. Documentation only;
   no crate changes.
