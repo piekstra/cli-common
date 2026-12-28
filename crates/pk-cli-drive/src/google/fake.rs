@@ -127,6 +127,8 @@ pub enum DownloadFault {
     CutAfter(usize),
     /// `Range` is ignored: 200 and the whole file.
     WholeFile,
+    /// The right headers, but for `Content-Length`, and one byte too many.
+    OneByteMore,
     /// The right bytes under this `Content-Range`.
     ContentRange(String),
     /// Another writer replaces the file's content just before the answer.
@@ -1385,6 +1387,7 @@ fn download(req: &Request, id: &str, s: &mut State) -> Response {
     let mut resp = media(f, req.header("range").filter(|_| !whole));
     match fault {
         Some(DownloadFault::CutAfter(n)) => resp.cut = Some(n),
+        Some(DownloadFault::OneByteMore) => resp.body.push(b'!'),
         Some(DownloadFault::ContentRange(text)) => {
             resp.headers.retain(|(n, _)| n != "Content-Range");
             resp = resp.header("Content-Range", text);

@@ -13,11 +13,10 @@ use std::ops::Range;
 
 use pk_cli_core::CliError;
 use reqwest::blocking::Response;
-use serde::Deserialize;
 
 use super::api::{Api, Opened, Tries};
 use super::drive::Drive;
-use super::files::{DriveFile, FIELDS};
+use super::files::{DriveFile, Versioned};
 use super::pool;
 use crate::reason;
 
@@ -106,32 +105,6 @@ impl std::str::FromStr for ByteRange {
     type Err = CliError;
     fn from_str(s: &str) -> Result<Self, CliError> {
         ByteRange::parse(s)
-    }
-}
-
-/// A file with the revision its bytes are at.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Versioned {
-    #[serde(flatten)]
-    pub file: DriveFile,
-    #[serde(default)]
-    head_revision_id: Option<String>,
-}
-
-impl Versioned {
-    /// Whether `later` holds the same bytes. Drive makes a new head revision
-    /// for new content and keeps it through a rename or a move. Where it
-    /// names none, the md5, size and modified time decide.
-    fn same_bytes(&self, later: &Versioned) -> bool {
-        match (&self.head_revision_id, &later.head_revision_id) {
-            (Some(a), Some(b)) => a == b,
-            _ => {
-                self.file.md5() == later.file.md5()
-                    && self.file.size == later.file.size
-                    && self.file.modified_time == later.file.modified_time
-            }
-        }
     }
 }
 
@@ -270,20 +243,6 @@ impl Drive {
 }
 
 impl Api {
-    /// A file's metadata with its head revision; `None` when Drive does not
-    /// know it.
-    pub(crate) fn versioned(&self, what: &str, id: &str) -> Result<Option<Versioned>, CliError> {
-        let url = format!("{}/files/{}", self.endpoints.api, id);
-        let answer = self.call(what, true, &[404], &|http| {
-            http.get(&url)
-                .query(&[("fields", &format!("{FIELDS},trashed,headRevisionId"))])
-        })?;
-        if answer.status == 404 {
-            return Ok(None);
-        }
-        answer.json(what).map(Some)
-    }
-
     /// The bytes `span` of the file `id`, which holds `size`: exactly those,
     /// or an error. An answer that breaks off is asked for again from the
     /// byte it reached.
@@ -429,25 +388,5 @@ mod tests {
         for bad in ["", "bytes */20", "bytes 5-9/*", "5-9/20", "bytes 5/20"] {
             assert_eq!(content_range(bad), None, "{bad}");
         }
-    }
-
-    fn version(revision: Option<&str>, md5: &str, name: &str) -> Versioned {
-        let mut v = serde_json::json!({
-            "id": "1ExampleFileId", "name": name, "mimeType": "application/zip",
-            "size": "10", "md5Checksum": md5,
-        });
-        if let Some(r) = revision {
-            v["headRevisionId"] = r.into();
-        }
-        serde_json::from_value(v).unwrap()
-    }
-
-    #[test]
-    fn a_new_revision_is_other_bytes_and_a_rename_is_not() {
-        let a = version(Some("r1"), "aa", "a.zip");
-        assert!(a.same_bytes(&version(Some("r1"), "aa", "b.zip")));
-        assert!(!a.same_bytes(&version(Some("r2"), "aa", "a.zip")));
-        assert!(a.same_bytes(&version(None, "aa", "a.zip")));
-        assert!(!a.same_bytes(&version(None, "bb", "a.zip")));
     }
 }

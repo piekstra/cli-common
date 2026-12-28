@@ -4337,6 +4337,7 @@ fn an_answer_that_is_not_the_range_asked_for_is_refused() {
     let id = h.fake.add_file(ROOT_ID, "a.zip", b"0123456789");
     for (fault, says) in [
         (DownloadFault::WholeFile, "with 200, not 206"),
+        (DownloadFault::OneByteMore, "sent more bytes than"),
         (
             DownloadFault::ContentRange("bytes 3-6/10".into()),
             "bytes 3-6/10",

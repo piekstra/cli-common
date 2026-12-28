@@ -65,7 +65,8 @@ struct Line<I, R> {
     held: u64,
     /// Answers waiting for an earlier one, with their weights.
     done: BTreeMap<usize, (u64, R)>,
-    /// How many items there are, once the last has been started.
+    /// How many items are done or running, once no more will start: the last
+    /// has, or a job failed.
     len: Option<usize>,
     /// Nothing more starts: an answer was an error, or a thread panicked.
     stop: bool,
@@ -105,7 +106,8 @@ impl<I, R> Drop for StopOnDrop<'_, I, R> {
 /// earlier one, or for `take`, do not pile up.
 ///
 /// The first error in the items' order, a job's or `take`'s, ends it: nothing
-/// after it is taken, no further job starts, and those running finish.
+/// after it is taken. Once a job fails no further one starts, and those
+/// running finish.
 pub(crate) fn in_order<T: Send, R: Send, E: Send>(
     items: impl Iterator<Item = T> + Send,
     workers: usize,
@@ -133,7 +135,7 @@ pub(crate) fn in_order<T: Send, R: Send, E: Send>(
         loop {
             let mut line = shared.line();
             let (n, w, item) = loop {
-                if line.stop {
+                if line.stop || line.len.is_some() {
                     guard.armed = false;
                     return;
                 }
@@ -155,7 +157,14 @@ pub(crate) fn in_order<T: Send, R: Send, E: Send>(
             };
             drop(line);
             let answer = job(item);
-            shared.line().done.insert(n, (w, answer));
+            let mut line = shared.line();
+            if answer.is_err() {
+                // Every item before this one has started, so the answers up
+                // to it are still to come.
+                line.len = Some(line.next);
+            }
+            line.done.insert(n, (w, answer));
+            drop(line);
             shared.moved.notify_all();
         }
     };
@@ -351,7 +360,7 @@ mod tests {
         let e = in_order(
             0..1000usize,
             4,
-            8,
+            1000,
             |_| 1,
             |i| {
                 started.fetch_add(1, Ordering::SeqCst);
@@ -371,7 +380,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!((e, got), (3, vec![0, 1, 2]));
-        assert!(started.load(Ordering::SeqCst) <= 11);
+        // 5 fails while 3 still runs, with room held for every item: without
+        // a stop at 5, all of them would run before 3 is done.
+        let started = started.load(Ordering::SeqCst);
+        assert!(started < 500, "{started} started");
 
         // A reader that stops ends it too.
         let e = in_order(

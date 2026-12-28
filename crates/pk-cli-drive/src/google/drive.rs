@@ -14,9 +14,8 @@ use pk_cli_core::CliError;
 
 use super::api::Api;
 use super::export::{ExportFormat, Exported};
-use super::files::{md5_file, quote, About, DriveFile, Source, Target};
+use super::files::{md5_file, quote, About, DriveFile, Source, Target, Versioned};
 use super::flight::Flights;
-use super::ranges::Versioned;
 use super::sharing::{refused, ItemDetails, Sharing};
 use crate::backend::{check_deletable, occupied, FileEntry};
 use crate::remote::{RemoteRead, RemoteStore};
