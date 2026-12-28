@@ -1,0 +1,12 @@
+# cargo-audit reads the whole Cargo.lock, which also lists optional
+# dependencies that nothing builds. cargo-deny checks the crates that are
+# built, on every target and feature, and ignores none of these: were one of
+# them built one day, `cargo deny check` would fail.
+[advisories]
+ignore = [
+    # zbus < 6.9.0: a crafted D-Bus message ends the connection. It is in the
+    # lockfile through keyring 3's `async-secret-service`, which is off: the
+    # Linux store here is `sync-secret-service`, on libdbus. No keyring 3
+    # release takes a fixed zbus. Drop this with keyring 3.
+    "RUSTSEC-2026-0724",
+]
