@@ -14,7 +14,7 @@ use pk_cli_core::CliError;
 
 use super::api::Api;
 use super::export::{ExportFormat, Exported};
-use super::files::{md5_file, quote, About, DriveFile, Source, Target};
+use super::files::{md5_file, quote, About, DriveFile, Source, Target, Versioned};
 use super::flight::Flights;
 use super::sharing::{refused, ItemDetails, Sharing};
 use crate::backend::{check_deletable, occupied, FileEntry};
@@ -297,8 +297,8 @@ impl Drop for Claim<'_> {
 }
 
 /// The most transfers a [`Drive`] runs at once: downloads in
-/// [`Drive::cat_many`] and [`Drive::fetch_tree`]. [`Drive::transfers`]
-/// lowers it.
+/// [`Drive::cat_many`], [`Drive::fetch_tree`] and [`Drive::ranges`].
+/// [`Drive::transfers`] lowers it.
 pub const MAX_TRANSFERS: usize = 8;
 
 /// One path's answer in [`Drive::cat_many`]: the file's bytes, `None` when
@@ -345,12 +345,21 @@ impl Drive {
     }
 
     /// Run at most `n` transfers at once, `1` being one after another:
-    /// downloads in [`Drive::cat_many`] and [`Drive::fetch_tree`] (at most
-    /// [`MAX_TRANSFERS`], the default), and uploads in [`Drive::put_tree`]
-    /// (at most 4).
+    /// downloads in [`Drive::cat_many`], [`Drive::fetch_tree`] and
+    /// [`Drive::ranges`] (at most [`MAX_TRANSFERS`], the default), and
+    /// uploads in [`Drive::put_tree`] (at most 4).
     pub fn transfers(mut self, n: usize) -> Self {
         self.transfers = n.clamp(1, MAX_TRANSFERS);
         self
+    }
+
+    pub(super) fn api(&self) -> &Api {
+        &self.api
+    }
+
+    /// The most downloads in flight at once.
+    pub(super) fn workers(&self) -> usize {
+        self.transfers
     }
 
     fn uploads(&self) -> usize {
@@ -1395,11 +1404,7 @@ impl Drive {
             return Ok(None);
         };
         if !f.is_blob() {
-            return Err(CliError::Usage(format!(
-                "{} is one of Google's own documents, with no bytes of its own; export it instead",
-                self.shown(&self.abs(rel))
-            ))
-            .because(crate::reason::GOOGLE_DOCUMENT));
+            return Err(self.no_bytes(rel));
         }
         self.download_to(&self.abs(rel), &f, dest)?;
         Ok(Some(f))
@@ -1426,18 +1431,33 @@ impl Drive {
         }
     }
 
+    /// One of Google's own documents, where bytes were asked for.
+    pub(super) fn no_bytes(&self, rel: &str) -> CliError {
+        CliError::Usage(format!(
+            "{} is one of Google's own documents, with no bytes of its own; export it instead",
+            self.shown(&self.abs(rel))
+        ))
+        .because(crate::reason::GOOGLE_DOCUMENT)
+    }
+
     /// The file (not a folder) at `rel`, or the spec's own id's.
     fn file_at(&self, rel: &str) -> Result<Option<DriveFile>, CliError> {
+        Ok(self.versioned_at(rel)?.map(|v| v.file))
+    }
+
+    /// [`Drive::file_at`] with the revision the file's bytes are at.
+    pub(super) fn versioned_at(&self, rel: &str) -> Result<Option<Versioned>, CliError> {
         let Some((id, _)) = self.locate(rel)? else {
             return Ok(None);
         };
         let what = self.reading(rel);
-        let Some(f) = self.api.get_meta(&what, &id)?.filter(|f| !f.trashed) else {
+        let Some(v) = self.api.versioned(&what, &id)?.filter(|v| !v.file.trashed) else {
             if Self::segments(rel)?.is_empty() {
                 return Err(self.unknown_item(&what));
             }
             return Ok(None);
         };
+        let f = &v.file;
         if f.is_folder_or_points_at_one() || f.is_shortcut() {
             return Err(CliError::Usage(format!(
                 "{} is a {}, not a file",
@@ -1450,7 +1470,7 @@ impl Drive {
             ))
             .because(crate::reason::NOT_A_FILE));
         }
-        Ok(Some(f))
+        Ok(Some(v))
     }
 
     /// The Google document at `rel` (Docs, Sheets, Slides …) converted to
@@ -1558,7 +1578,7 @@ impl Drive {
             .map_err(|e| hidden(e, can_share))
     }
 
-    fn reading(&self, rel: &str) -> String {
+    pub(super) fn reading(&self, rel: &str) -> String {
         format!("reading {}", self.shown(&self.abs(rel)))
     }
 

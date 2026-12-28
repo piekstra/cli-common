@@ -99,6 +99,33 @@ impl DriveFile {
     }
 }
 
+/// A file with the revision its bytes are at.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Versioned {
+    #[serde(flatten)]
+    pub file: DriveFile,
+    /// Absent for what has no bytes of its own.
+    #[serde(default)]
+    head_revision_id: Option<String>,
+}
+
+impl Versioned {
+    /// Whether `later` holds the same bytes. Drive makes a new head revision
+    /// for new content and keeps it through a rename or a move. Where it
+    /// names none, the md5, size and modified time decide.
+    pub fn same_bytes(&self, later: &Versioned) -> bool {
+        match (&self.head_revision_id, &later.head_revision_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => {
+                self.file.md5() == later.file.md5()
+                    && self.file.size == later.file.size
+                    && self.file.modified_time == later.file.modified_time
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page {
@@ -229,10 +256,25 @@ impl Api {
     /// A file's metadata; `None` when Drive does not know it (or this
     /// client may not see it).
     pub(crate) fn get_meta(&self, what: &str, id: &str) -> Result<Option<DriveFile>, CliError> {
+        self.meta(what, id, "trashed")
+    }
+
+    /// [`Api::get_meta`] with the revision the file's bytes are at.
+    pub(crate) fn versioned(&self, what: &str, id: &str) -> Result<Option<Versioned>, CliError> {
+        self.meta(what, id, "trashed,headRevisionId")
+    }
+
+    /// [`FIELDS`] and `more` of the file `id`.
+    fn meta<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        id: &str,
+        more: &str,
+    ) -> Result<Option<T>, CliError> {
         let url = format!("{}/files/{}", self.endpoints.api, id);
         let answer = self.call(what, true, &[404], &|http| {
             http.get(&url)
-                .query(&[("fields", &format!("{FIELDS},trashed"))])
+                .query(&[("fields", &format!("{FIELDS},{more}"))])
         })?;
         if answer.status == 404 {
             return Ok(None);
@@ -737,5 +779,25 @@ mod tests {
         assert_eq!(pdf.modified(), Some(1_767_225_600));
         assert_eq!(pdf.parents, vec!["1ExampleFolderId"]);
         assert!(!doc.is_blob());
+    }
+
+    fn version(revision: Option<&str>, md5: &str, name: &str) -> Versioned {
+        let mut v = serde_json::json!({
+            "id": "1ExampleFileId", "name": name, "mimeType": "application/zip",
+            "size": "10", "md5Checksum": md5,
+        });
+        if let Some(r) = revision {
+            v["headRevisionId"] = r.into();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn a_new_revision_is_other_bytes_and_a_rename_is_not() {
+        let a = version(Some("r1"), "aa", "a.zip");
+        assert!(a.same_bytes(&version(Some("r1"), "aa", "b.zip")));
+        assert!(!a.same_bytes(&version(Some("r2"), "aa", "a.zip")));
+        assert!(a.same_bytes(&version(None, "aa", "a.zip")));
+        assert!(!a.same_bytes(&version(None, "bb", "a.zip")));
     }
 }

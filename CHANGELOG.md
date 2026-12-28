@@ -1,7 +1,21 @@
 # Changelog
 
-## Unreleased
+## v0.58.0 — 2026-12-27
 
+Parts of a Drive file, JSON usage errors, and the date and wording changes since v0.57.0. Nothing
+breaks to compile, and nothing a CLI stores changes.
+
+- pk-cli-drive: `Drive::ranges(rel, &[ByteRange])` reads byte ranges of one file, many in one call:
+  a zip's central directory, then the members it names, without the rest of the archive.
+  `RangeRead::write_to` writes them one after another in the order given, up to 8 requests at once on
+  one HTTP client and at most 64 MiB held, and a dropped connection goes on from the byte it reached.
+  Drive's md5 covers a whole file, so a part is not checked against it. The status, the
+  `Content-Range`, the count of bytes and the file's head revision before and after are. New reasons:
+  `range_beyond_end` (exit 2, before anything is fetched) and `file_changed` (exit 5: discard what was
+  written).
+- pk-cli-drive, for tests: `FakeDrive::next_download` with `DownloadFault` (a download that breaks
+  off, ignores its range, names another, sends a byte too many or meets another writer) and
+  `ranges_asked`. The fake answers a range past the end with 416, and names a head revision.
 - DESIGN.md §1.4 and `conformance.md`: a command that runs long enough for someone to switch away
   should report its progress as a status feed, through the `status-feed` crate. Documentation only;
   no crate changes.

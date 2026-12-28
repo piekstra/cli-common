@@ -13,7 +13,8 @@
 //! Every Drive request needs the current access token. Faults can be queued
 //! ([`FakeDrive::fail_next`]): a status for the next matching requests,
 //! answered before or after the request takes effect, which is how the
-//! retry and reconcile paths are tested.
+//! retry and reconcile paths are tested. A download can break off, ignore its
+//! range or meet another writer ([`FakeDrive::next_download`]).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -69,7 +70,10 @@ impl FakeFile {
         });
         if self.is_blob() {
             v["size"] = json!(self.content.len().to_string());
-            v["md5Checksum"] = json!(hex(&Md5::digest(&self.content)));
+            let md5 = hex(&Md5::digest(&self.content));
+            // New content is a new revision; a rename or a move is not.
+            v["headRevisionId"] = json!(format!("fakeRevision{}", &md5[..12]));
+            v["md5Checksum"] = json!(md5);
         }
         if let Some((id, mime)) = &self.shortcut {
             v["shortcutDetails"] = json!({"targetId": id, "targetMimeType": mime});
@@ -116,6 +120,21 @@ pub enum When {
     After,
 }
 
+/// How one download of a file goes wrong ([`FakeDrive::next_download`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadFault {
+    /// The connection drops after this many bytes of the body.
+    CutAfter(usize),
+    /// `Range` is ignored: 200 and the whole file.
+    WholeFile,
+    /// The right headers, but for `Content-Length`, and one byte too many.
+    OneByteMore,
+    /// The right bytes under this `Content-Range`.
+    ContentRange(String),
+    /// Another writer replaces the file's content just before the answer.
+    ReplacedBy(Vec<u8>),
+}
+
 #[derive(Debug, Clone)]
 struct Fault {
     matcher: String,
@@ -160,6 +179,11 @@ struct State {
     corrupt_md5: usize,
     /// Files whose next download comes with one byte changed.
     damaged: std::collections::HashSet<String>,
+    /// How the next downloads of a file go, one entry each; `None` is a
+    /// download that goes well.
+    downloads: HashMap<String, VecDeque<Option<DownloadFault>>>,
+    /// The `Range` header of each download, in the order they came.
+    ranges: Vec<String>,
     /// Grants on items, by item id; the account's own ownership is implied.
     grants: HashMap<String, Vec<FakeGrant>>,
     /// Items that list no inherited grants (`inheritedPermissionsDisabled`).
@@ -239,6 +263,8 @@ impl FakeDrive {
             foreign_sessions: false,
             corrupt_md5: 0,
             damaged: std::collections::HashSet::new(),
+            downloads: HashMap::new(),
+            ranges: Vec::new(),
             grants: HashMap::new(),
             limited: Default::default(),
             no_share: Default::default(),
@@ -387,6 +413,21 @@ impl FakeDrive {
         self.state().damaged.insert(id.to_string());
     }
 
+    /// Let `fine` downloads of the file `id` go well after those already
+    /// planned, and the one after them go wrong as `fault` says.
+    pub fn next_download(&self, id: &str, fine: usize, fault: DownloadFault) {
+        let mut s = self.state();
+        let planned = s.downloads.entry(id.to_string()).or_default();
+        planned.extend(std::iter::repeat_n(None, fine));
+        planned.push_back(Some(fault));
+    }
+
+    /// The `Range` header of each download so far (`bytes=0-9`; empty where a
+    /// download had none), in the order they came.
+    pub fn ranges_asked(&self) -> Vec<String> {
+        self.state().ranges.clone()
+    }
+
     /// Hold every request this long before answering it, so requests a
     /// client sends side by side overlap here.
     pub fn latency(&self, each: std::time::Duration) {
@@ -404,10 +445,11 @@ impl FakeDrive {
         self.state().log.clone()
     }
 
-    /// Forget the requests logged so far, and the peak of those in flight.
+    /// Forget the requests and ranges logged so far, and the peak of those in flight.
     pub fn clear_requests(&self) {
         let mut s = self.state();
         s.log.clear();
+        s.ranges.clear();
         s.peak_in_flight = s.in_flight;
     }
 
@@ -748,6 +790,8 @@ struct Response {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// Send only this much of the body, then drop the connection.
+    cut: Option<usize>,
 }
 
 impl Response {
@@ -756,6 +800,7 @@ impl Response {
             status,
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: v.to_string().into_bytes(),
+            cut: None,
         }
     }
 
@@ -772,6 +817,7 @@ impl Response {
             status,
             headers: Vec::new(),
             body: Vec::new(),
+            cut: None,
         }
     }
 
@@ -816,10 +862,17 @@ fn serve(conn: TcpStream, addr: SocketAddr, state: &Mutex<State>) {
             head.push_str(&format!("{n}: {v}\r\n"));
         }
         head.push_str("\r\n");
-        if writer.write_all(head.as_bytes()).is_err() || writer.write_all(&resp.body).is_err() {
+        let sent = resp.cut.map_or(resp.body.len(), |n| n.min(resp.body.len()));
+        if writer.write_all(head.as_bytes()).is_err()
+            || writer.write_all(&resp.body[..sent]).is_err()
+        {
             return;
         }
         let _ = writer.flush();
+        if resp.cut.is_some() {
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+            return;
+        }
     }
 }
 
@@ -1107,7 +1160,7 @@ fn route(req: &Request, addr: SocketAddr, s: &mut State) -> Response {
             return Response::error(404, "notFound", &format!("File not found: {id}."));
         };
         return match req.method.as_str() {
-            "GET" if req.param("alt") == Some("media") => media(req, &file),
+            "GET" if req.param("alt") == Some("media") => download(req, id, s),
             "GET" => Response::json(200, details(s, &file)),
             "PATCH" => {
                 let meta: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
@@ -1200,6 +1253,7 @@ fn export(req: &Request, s: &State, f: &FakeFile) -> Response {
         status: 200,
         headers: vec![("Content-Type".into(), mime.to_string())],
         body,
+        cut: None,
     }
 }
 
@@ -1313,7 +1367,37 @@ fn grant_json(s: &State, r: &Reached) -> Value {
     v
 }
 
-fn media(req: &Request, f: &FakeFile) -> Response {
+/// `alt=media`, with the fault planned for this download of the file.
+fn download(req: &Request, id: &str, s: &mut State) -> Response {
+    s.ranges
+        .push(req.header("range").unwrap_or_default().to_string());
+    let fault = s
+        .downloads
+        .get_mut(id)
+        .and_then(VecDeque::pop_front)
+        .flatten();
+    if let Some(DownloadFault::ReplacedBy(content)) = &fault {
+        let modified = s.tick();
+        let f = s.files.get_mut(id).expect("present");
+        f.content = content.clone();
+        f.modified = modified;
+    }
+    let f = &s.files[id];
+    let whole = fault == Some(DownloadFault::WholeFile);
+    let mut resp = media(f, req.header("range").filter(|_| !whole));
+    match fault {
+        Some(DownloadFault::CutAfter(n)) => resp.cut = Some(n),
+        Some(DownloadFault::OneByteMore) => resp.body.push(b'!'),
+        Some(DownloadFault::ContentRange(text)) => {
+            resp.headers.retain(|(n, _)| n != "Content-Range");
+            resp = resp.header("Content-Range", text);
+        }
+        _ => {}
+    }
+    resp
+}
+
+fn media(f: &FakeFile, range: Option<&str>) -> Response {
     if !f.is_blob() {
         return Response::error(
             403,
@@ -1321,25 +1405,37 @@ fn media(req: &Request, f: &FakeFile) -> Response {
             "Only files with binary content can be downloaded.",
         );
     }
-    let last = f.content.len().saturating_sub(1);
-    if let Some(range) = req.header("range").and_then(|r| r.strip_prefix("bytes=")) {
+    let size = f.content.len();
+    if let Some(range) = range.and_then(|r| r.strip_prefix("bytes=")) {
         let (a, b) = range.split_once('-').unwrap_or((range, ""));
-        let a: usize = a.parse().unwrap_or(0);
-        let b: usize = b.parse().map_or(last, |b: usize| b.min(last));
-        let body = f.content.get(a..=b).unwrap_or_default().to_vec();
+        let (a, b) = match a.parse::<usize>() {
+            Ok(a) => (a, b.parse().map_or(size, |b: usize| (b + 1).min(size))),
+            // `-N`: the last N bytes, or all of a shorter file.
+            Err(_) => (size.saturating_sub(b.parse().unwrap_or(0)), size),
+        };
+        if a >= b {
+            return Response::error(
+                416,
+                "requestedRangeNotSatisfiable",
+                "Request range not satisfiable",
+            )
+            .header("Content-Range", format!("bytes */{size}"));
+        }
         return Response {
             status: 206,
             headers: vec![(
                 "Content-Range".into(),
-                format!("bytes {a}-{b}/{}", f.content.len()),
+                format!("bytes {a}-{}/{size}", b - 1),
             )],
-            body,
+            body: f.content[a..b].to_vec(),
+            cut: None,
         };
     }
     Response {
         status: 200,
         headers: vec![("Content-Type".into(), "application/octet-stream".into())],
         body: f.content.clone(),
+        cut: None,
     }
 }
 
