@@ -23,13 +23,33 @@
 //! is what lets the CLI read its vault key through `pk-keyread` without a
 //! dialog. A signed build that fails the check is an error. With no signed
 //! build yet, or when it cannot be fetched (said so on stderr), the CLI's own
-//! build is installed and re-signed with `pk-cli-codesign` as before, and
-//! macOS asks once per keychain item. A CLI that is up to date but not
+//! build is installed and re-signed the way `scripts/dev-sign.sh` signs a
+//! local build: see "The re-signed build" below. A CLI that is up to date but not
 //! release-signed is told, by `--check` (`release_signed_available`) and by
 //! `self-update`, when a release-signed build of its version exists. On a
 //! terminal `self-update` asks before putting it in place; `-y` puts it in
 //! place without asking; otherwise nothing is replaced, since the running
 //! build may be a local one of the same version.
+//!
+//! ## macOS: the re-signed build
+//!
+//! The repository's own build is re-signed before it replaces the running
+//! one, with the identity `scripts/dev-sign.sh` would choose:
+//!
+//! 1. `PK_SIGN_IDENTITY` when it is set (a certificate name or SHA-1 hash);
+//! 2. else the first valid `Apple Development:` identity, by its SHA-1 hash;
+//! 3. else the self-signed `pk-cli-codesign` identity;
+//! 4. else none: the build stays ad hoc signed.
+//!
+//! The code identifier is set to `<bin>`, as a local build's is, so the
+//! designated requirement a keychain item's access list checks is the same
+//! for both. An Apple Development build carries a team ID, which a keychain
+//! item's partition list records as `teamid:`: once its team was allowed,
+//! every later build reads the item with no dialog. A `pk-cli-codesign` or
+//! ad hoc build carries none, so the partition list pins its `cdhash:` and
+//! macOS asks once per keychain item for each new build. When `codesign`
+//! fails with one identity the next one in the list is tried. The
+//! release-signed build is never re-signed.
 //!
 //! ## Private repos
 //!
@@ -230,8 +250,8 @@ impl Updater {
             })?;
         let archive = self.download(&url, token.as_deref())?;
         let binary = self.extract_binary(&archive)?;
-        replace_self(&self.binary, &binary, true)?;
-        Ok(Source::Repository(fallback))
+        let signed_with = replace_self(&self.binary, &binary, true)?;
+        Ok(Source::Repository(fallback, signed_with))
     }
 
     /// The release-signed build of `version` for this platform, checked. A
@@ -476,7 +496,7 @@ impl Updater {
         say(format!("downloading {} for {}…", check.latest, self.target));
         let source = self.install_from(&check)?;
         say(installed_message(&check.latest, note));
-        if let (true, Source::Repository(why)) = (cfg!(target_os = "macos"), &source) {
+        if let (true, Source::Repository(why, signed_with)) = (cfg!(target_os = "macos"), &source) {
             let reason = match why {
                 Some(why) => format!(
                     "the release-signed build of v{} could not be fetched ({why})",
@@ -485,16 +505,21 @@ impl Updater {
                 None => format!("no release-signed build of v{} yet", check.latest),
             };
             say(format!(
-                "{reason}: installed the repository's own build, so macOS asks once for each \
-                 keychain item it reads"
+                "{reason}: installed the repository's own build, {}",
+                resigned_note(signed_with.as_ref())
             ));
         }
         if json_mode {
-            output::json(&json!({
+            let mut result = json!({
                 "updated": true,
                 "version": check.latest,
                 "release_signed": source == Source::ReleaseSigned,
-            }));
+            });
+            if let (true, Source::Repository(_, signed_with)) = (cfg!(target_os = "macos"), &source)
+            {
+                result["signed_with"] = json!(signed_with.as_ref().map(SignIdentity::kind));
+            }
+            output::json(&result);
         }
         Ok(())
     }
@@ -633,8 +658,9 @@ enum Source {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ReleaseSigned,
     /// The repository's own release asset; with why the release-signed one
-    /// could not be fetched, when it was not simply absent.
-    Repository(Option<String>),
+    /// could not be fetched, when it was not simply absent, and the identity
+    /// it was re-signed with (none: left as built).
+    Repository(Option<String>, Option<SignIdentity>),
 }
 
 /// The release-signed build of a version, as found.
@@ -749,8 +775,13 @@ impl Drop for TempDir {
 }
 
 /// Write the new binary next to the current one and atomically swap it in,
-/// re-signed with the family identity when `resign`.
-fn replace_self(binary_name: &str, binary: &[u8], resign: bool) -> Result<(), CliError> {
+/// re-signed when `resign` (see the crate docs). Returns the identity it was
+/// re-signed with, if any.
+fn replace_self(
+    binary_name: &str,
+    binary: &[u8],
+    resign: bool,
+) -> Result<Option<SignIdentity>, CliError> {
     let exe = std::env::current_exe()
         .map_err(|e| CliError::Other(format!("locating current executable: {e}")))?;
     let dir = exe.parent().unwrap_or_else(|| std::path::Path::new("."));
@@ -764,47 +795,145 @@ fn replace_self(binary_name: &str, binary: &[u8], resign: bool) -> Result<(), Cl
             .map_err(|e| CliError::Other(format!("setting permissions: {e}")))?;
     }
     #[cfg(target_os = "macos")]
-    if resign {
-        resign_stable_identity(&tmp);
-    }
+    let signed_with = if resign {
+        resign_stable_identity(&tmp, binary_name)
+    } else {
+        None
+    };
     #[cfg(not(target_os = "macos"))]
-    let _ = resign;
+    let signed_with = {
+        let _ = resign;
+        None
+    };
     let result = self_replace::self_replace(&tmp)
         .map_err(|e| CliError::Other(format!("replacing the running binary: {e}")));
     let _ = std::fs::remove_file(&tmp);
-    result
+    result.map(|()| signed_with)
 }
 
-/// The stable, self-signed family code-signing identity (created once by
-/// `cli-common/scripts/setup-dev-signing.sh`). Signing every installed build with
-/// it keeps the designated requirement that a keychain item's access list checks.
-/// A self-updated binary is still prompted once per item, because the partition
-/// list pins each binary's cdhash when the certificate has no Apple team ID.
-#[cfg(target_os = "macos")]
-const CODESIGN_IDENTITY: &str = "pk-cli-codesign";
+/// The self-signed family identity (`cli-common/scripts/setup-dev-signing.sh`),
+/// used when the keychain holds no Apple Development identity.
+const SELF_SIGNED_IDENTITY: &str = "pk-cli-codesign";
 
-/// Best-effort re-sign of the incoming binary with [`CODESIGN_IDENTITY`].
-/// Silently a no-op when the identity or `codesign` isn't available (e.g. a
-/// machine that never ran `setup-dev-signing.sh`) — the OS then prompts once,
-/// exactly as it would for any unsigned binary, so this never makes things worse.
+/// The prefix of an Apple Development certificate's name in
+/// `security find-identity`.
+const APPLE_DEVELOPMENT_PREFIX: &str = "Apple Development: ";
+
+/// An identity a repository build is re-signed with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum SignIdentity {
+    /// `PK_SIGN_IDENTITY`, as given: a certificate name or SHA-1 hash.
+    Override(String),
+    /// An Apple Development certificate, by its SHA-1 hash.
+    AppleDevelopment(String),
+    /// [`SELF_SIGNED_IDENTITY`].
+    SelfSigned,
+}
+
+impl SignIdentity {
+    /// What `codesign --sign` is given.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn argument(&self) -> &str {
+        match self {
+            SignIdentity::Override(id) | SignIdentity::AppleDevelopment(id) => id,
+            SignIdentity::SelfSigned => SELF_SIGNED_IDENTITY,
+        }
+    }
+
+    /// `signed_with` in `self-update --json`.
+    fn kind(&self) -> &'static str {
+        match self {
+            SignIdentity::Override(_) => "PK_SIGN_IDENTITY",
+            SignIdentity::AppleDevelopment(_) => "apple_development",
+            SignIdentity::SelfSigned => SELF_SIGNED_IDENTITY,
+        }
+    }
+}
+
+/// The identities to re-sign with, best first, chosen as
+/// `scripts/dev-sign.sh` chooses: `PK_SIGN_IDENTITY` alone when it is set;
+/// otherwise the first Apple Development identity in `find_identity` (the
+/// output of `security find-identity -v -p codesigning`), then
+/// `pk-cli-codesign`, each only when listed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn sign_identities(find_identity: &str, override_id: Option<&str>) -> Vec<SignIdentity> {
+    if let Some(id) = override_id.map(str::trim).filter(|id| !id.is_empty()) {
+        return vec![SignIdentity::Override(id.to_string())];
+    }
+    let listed: Vec<(&str, &str)> = find_identity.lines().filter_map(identity_line).collect();
+    let mut identities = Vec::new();
+    if let Some((hash, _)) = listed
+        .iter()
+        .find(|(_, name)| name.starts_with(APPLE_DEVELOPMENT_PREFIX))
+    {
+        identities.push(SignIdentity::AppleDevelopment((*hash).to_string()));
+    }
+    if listed.iter().any(|(_, name)| *name == SELF_SIGNED_IDENTITY) {
+        identities.push(SignIdentity::SelfSigned);
+    }
+    identities
+}
+
+/// One identity line of `security find-identity`, such as
+/// `  1) 0123…4567 "Apple Development: Name (TEAMID)"`, as its SHA-1 hash and
+/// its name. Any other line (the count at the end) is `None`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn identity_line(line: &str) -> Option<(&str, &str)> {
+    let (_, rest) = line.trim().split_once(") ")?;
+    let (hash, name) = rest.split_once(' ')?;
+    if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let name = name.trim().strip_prefix('"')?.strip_suffix('"')?;
+    Some((hash, name))
+}
+
+/// What `self-update` says after the repository's own build was installed.
+fn resigned_note(signed_with: Option<&SignIdentity>) -> String {
+    match signed_with {
+        Some(SignIdentity::AppleDevelopment(_)) => {
+            "signed with the Apple Development identity, so \
+             macOS asks only for a keychain item its team was never allowed to read"
+                .to_string()
+        }
+        Some(SignIdentity::SelfSigned) => format!(
+            "signed with {SELF_SIGNED_IDENTITY}, so macOS asks once for each keychain item it reads"
+        ),
+        Some(SignIdentity::Override(id)) => format!("signed with PK_SIGN_IDENTITY ({id})"),
+        None => "left ad hoc signed (no signing identity), so macOS asks once for each keychain \
+                 item it reads"
+            .to_string(),
+    }
+}
+
+/// Best-effort re-sign of the incoming binary at `path`, with code identifier
+/// `binary_name`, using the first of [`sign_identities`] that `codesign`
+/// accepts. `None` when there is no identity or every attempt failed: the
+/// build stays ad hoc signed and macOS asks once per keychain item, as it
+/// would for any new build, so this never makes things worse.
 #[cfg(target_os = "macos")]
-fn resign_stable_identity(path: &std::path::Path) {
-    // Only attempt it when the identity actually exists, so we don't shell out
-    // for nothing on machines without the dev-signing setup.
-    let have_identity = std::process::Command::new("/usr/bin/security")
+fn resign_stable_identity(path: &std::path::Path, binary_name: &str) -> Option<SignIdentity> {
+    let listed = std::process::Command::new("/usr/bin/security")
         .args(["find-identity", "-v", "-p", "codesigning"])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(CODESIGN_IDENTITY))
-        .unwrap_or(false);
-    if !have_identity {
-        return;
-    }
-    let _ = std::process::Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", CODESIGN_IDENTITY])
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let override_id = std::env::var("PK_SIGN_IDENTITY").ok();
+    sign_identities(&listed, override_id.as_deref())
+        .into_iter()
+        .find(|identity| {
+            // `-i`: without it the identifier comes from the temporary file's
+            // name, and the designated requirement no longer matches a local
+            // build's.
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", identity.argument(), "-i", binary_name])
+                .arg(path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
 }
 
 fn version_gt(a: &str, b: &str) -> bool {
@@ -837,6 +966,69 @@ fn installed_message(version: &str, note: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BOTH: &str = include_str!("../tests/fixtures/find-identity-both.txt");
+    const SELF_SIGNED: &str = include_str!("../tests/fixtures/find-identity-self-signed.txt");
+    const NONE: &str = include_str!("../tests/fixtures/find-identity-none.txt");
+    const EMPTY: &str = include_str!("../tests/fixtures/find-identity-empty.txt");
+
+    #[test]
+    fn the_first_apple_development_identity_comes_first_by_its_hash() {
+        assert_eq!(
+            sign_identities(BOTH, None),
+            vec![
+                SignIdentity::AppleDevelopment("3".repeat(40)),
+                SignIdentity::SelfSigned,
+            ]
+        );
+    }
+
+    #[test]
+    fn without_apple_development_it_is_the_self_signed_identity() {
+        assert_eq!(
+            sign_identities(SELF_SIGNED, None),
+            vec![SignIdentity::SelfSigned]
+        );
+    }
+
+    #[test]
+    fn only_the_exact_names_count() {
+        // `pk-cli-codesign-old` is not `pk-cli-codesign`, and a Developer ID
+        // certificate is not an Apple Development one.
+        assert_eq!(sign_identities(NONE, None), vec![]);
+        assert_eq!(sign_identities(EMPTY, None), vec![]);
+        assert_eq!(sign_identities("", None), vec![]);
+    }
+
+    #[test]
+    fn pk_sign_identity_overrides_the_list() {
+        for listed in [BOTH, EMPTY] {
+            assert_eq!(
+                sign_identities(listed, Some("ABCDEF")),
+                vec![SignIdentity::Override("ABCDEF".into())]
+            );
+        }
+        assert_eq!(
+            sign_identities(SELF_SIGNED, Some("  ")),
+            vec![SignIdentity::SelfSigned]
+        );
+    }
+
+    #[test]
+    fn codesign_is_given_a_hash_or_a_name() {
+        let identities = sign_identities(BOTH, None);
+        let arguments: Vec<&str> = identities.iter().map(SignIdentity::argument).collect();
+        assert_eq!(arguments, vec!["3".repeat(40).as_str(), "pk-cli-codesign"]);
+    }
+
+    #[test]
+    fn the_install_note_names_the_identity() {
+        let team = resigned_note(Some(&SignIdentity::AppleDevelopment("3".repeat(40))));
+        assert!(team.contains("Apple Development"), "{team}");
+        assert!(!team.contains(&"3".repeat(40)), "{team}");
+        assert!(resigned_note(Some(&SignIdentity::SelfSigned)).contains("pk-cli-codesign"));
+        assert!(resigned_note(None).contains("ad hoc"));
+    }
 
     #[test]
     fn an_install_says_the_version_and_then_any_note() {
