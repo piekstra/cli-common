@@ -233,7 +233,8 @@ otherwise, `--json` included, nothing is replaced. A replacement reports
 `{"updated": true, "version": <the same>, "release_signed": true}`. An install's result
 carries `release_signed` (`docs/keyread.md`). On macOS an install of the repository's own
 build also carries `signed_with`, the identity it was re-signed with: `"apple_development"`,
-`"pk-cli-codesign"`, `"PK_SIGN_IDENTITY"`, or `null` when it was left ad hoc signed.
+`"self_signed"` (`pk-cli-codesign`), `"override"` (`PK_SIGN_IDENTITY`), or `null` when it was
+left ad hoc signed.
 
 ### 1.5 Exit codes
 

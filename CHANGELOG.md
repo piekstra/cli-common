@@ -15,8 +15,9 @@ stores changes.
 - pk-cli-selfupdate: the re-signed build's code identifier is `<bin>`. It was taken from the
   temporary file's name (`.<bin>-update`), so its designated requirement matched no local build's.
 - pk-cli-selfupdate: the note after such an install names the identity and whether macOS will ask,
-  and `self-update --json`'s result carries `signed_with` (`"apple_development"`,
-  `"pk-cli-codesign"`, `"PK_SIGN_IDENTITY"` or `null`) on macOS for the repository's build.
+  and any identity `codesign` refused; `self-update --json`'s result carries `signed_with`
+  (`"apple_development"`, `"self_signed"`, `"override"` or `null`) on macOS for the repository's
+  build.
 
 ## v0.59.0 — 2026-12-30
 

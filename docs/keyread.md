@@ -136,7 +136,9 @@ and one dialog per vault.
   (`PK_SIGN_IDENTITY`, else an Apple Development identity, else `pk-cli-codesign`) and
   the code identifier `<bin>`, and says why and whether macOS will ask: an Apple
   Development build reads with no dialog once its team was allowed, a `pk-cli-codesign`
-  one asks once per item. A CLI already at the latest version but not release-signed is told whether a
+  one asks once per item. `self-update --json`'s result then carries `signed_with`:
+  `"apple_development"`, `"self_signed"`, `"override"`, or `null` when it was left ad hoc
+  signed. A CLI already at the latest version but not release-signed is told whether a
   release-signed build of its version exists (`release_signed_available`, true or false,
   in `self-update --check --json` and in `self-update --json`'s result;
   `release_signed_lookup: "failed"` when the lookup failed). On a terminal `self-update`
