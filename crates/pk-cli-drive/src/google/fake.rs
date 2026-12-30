@@ -487,6 +487,18 @@ impl FakeDrive {
             .unwrap_or_default()
     }
 
+    /// Rename the item `id` and move it into `parent`, as the owner might
+    /// in Drive's own pages.
+    pub fn place(&self, id: &str, parent: &str, name: &str) {
+        let mut s = self.state();
+        let modified = s.tick();
+        if let Some(f) = s.files.get_mut(id) {
+            f.name = name.into();
+            f.parents = vec![parent.into()];
+            f.modified = modified;
+        }
+    }
+
     /// The name and parents of the item `id`, trashed or not.
     pub fn placed(&self, id: &str) -> Option<(String, Vec<String>)> {
         self.state()

@@ -12,7 +12,7 @@ Folders found by a mark. Nothing breaks to compile, and nothing a CLI stores cha
   otherwise). A create whose answer was lost is looked for by its mark and name before it is tried
   again.
 - pk-cli-drive, for tests: the fake keeps public properties on create, answers
-  `properties has { key='k' and value='v' }` in a query, and has `set_property`, `properties` and
+  `properties has { key='k' and value='v' }` in a query, and has `set_property`, `properties`, `place` and
   `placed`.
 
 ## v0.58.0 — 2026-12-27

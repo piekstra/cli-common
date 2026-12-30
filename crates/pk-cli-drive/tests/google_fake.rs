@@ -516,18 +516,23 @@ fn a_marked_folder_is_found_by_its_mark_wherever_it_is() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, made.id);
 
-    // Moved and renamed by the owner, it is still found; trashed, it is not.
-    let moved = h.fake.add_folder(ROOT_ID, "Elsewhere");
-    h.fake.set_property(&moved, "exampleWorkspace", "root");
-    let ids: Vec<String> = cli
-        .marked_folders(&profile, &mark)
-        .unwrap()
-        .into_iter()
-        .map(|f| f.id)
-        .collect();
-    assert_eq!(ids.len(), 2, "{ids:?}");
-    assert!(ids.contains(&moved));
-    h.fake.trash(&moved);
+    // Moved and renamed by the owner, it is still found, by the same id.
+    let below = h.fake.add_folder(ROOT_ID, "Below");
+    h.fake.place(&made.id, &below, "Renamed");
+    let found = cli.marked_folders(&profile, &mark).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, made.id);
+    assert_eq!(found[0].name, "Renamed");
+    assert_eq!(found[0].parents, vec![below.clone()]);
+    assert_eq!(
+        h.fake.placed(&made.id),
+        Some(("Renamed".to_string(), vec![below]))
+    );
+    // A second marked folder is listed beside it; trashed, it is not.
+    let second = h.fake.add_folder(ROOT_ID, "Elsewhere");
+    h.fake.set_property(&second, "exampleWorkspace", "root");
+    assert_eq!(cli.marked_folders(&profile, &mark).unwrap().len(), 2);
+    h.fake.trash(&second);
     assert_eq!(cli.marked_folders(&profile, &mark).unwrap().len(), 1);
 }
 
