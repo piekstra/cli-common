@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.60.0 — 2026-12-30
+
+`self-update` re-signs as `scripts/dev-sign.sh` does. Nothing breaks to compile, and nothing a CLI
+stores changes.
+
+- pk-cli-selfupdate: on macOS, when no release-signed build exists or it cannot be fetched, the
+  repository's own build is re-signed with `PK_SIGN_IDENTITY` when set, else the first valid Apple
+  Development identity (by SHA-1), else `pk-cli-codesign`, trying the next when `codesign` fails. It
+  was always `pk-cli-codesign`, which put a CLI signed with Apple Development back on the self-signed
+  certificate at every update, and so back to one dialog per keychain item per update. An Apple
+  Development build reads an item with no dialog once its team was allowed. The release-signed build
+  is still installed as it is, never re-signed.
+- pk-cli-selfupdate: the re-signed build's code identifier is `<bin>`. It was taken from the
+  temporary file's name (`.<bin>-update`), so its designated requirement matched no local build's.
+- pk-cli-selfupdate: the note after such an install names the identity and whether macOS will ask,
+  and any identity `codesign` refused; `self-update --json`'s result carries `signed_with`
+  (`"apple_development"`, `"self_signed"`, `"override"` or `null`) on macOS for the repository's
+  build.
+
 ## v0.59.0 — 2026-12-30
 
 Folders found by a mark. Nothing breaks to compile, and nothing a CLI stores changes.
