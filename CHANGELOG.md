@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.59.0 — 2026-12-30
+
+Folders found by a mark. Nothing breaks to compile, and nothing a CLI stores changes.
+
+- pk-cli-drive: `DriveCli::make_marked_folder(profile, name, &Mark)` makes a folder at the top of My
+  Drive with a public custom property, and `DriveCli::marked_folders(profile, &Mark)` finds every
+  folder this sign-in can see that carries it, in any place and under any name. A CLI and a web app
+  of one Cloud project agree on a folder this way under `drive.file`, and the owner may rename or
+  move it. `Mark::new` takes letters, digits, `.`, `-` and `_`, within Drive's 124 bytes (exit 2
+  otherwise). A create whose answer was lost is looked for by its mark and name before it is tried
+  again.
+- pk-cli-drive, for tests: the fake keeps public properties on create, answers
+  `properties has { key='k' and value='v' }` in a query, and has `set_property`, `properties` and
+  `placed`.
+
 ## v0.58.0 — 2026-12-27
 
 Parts of a Drive file, JSON usage errors, and the date and wording changes since v0.57.0. Nothing

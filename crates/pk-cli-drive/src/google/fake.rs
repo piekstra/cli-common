@@ -3,7 +3,8 @@
 //! It serves the slice of the Drive API v3 and Google's OAuth endpoints the
 //! Google backend uses, over real HTTP, holding synthetic files in memory:
 //! `files.list` (the query forms the backend sends: `name`, `in parents`,
-//! `trashed`, `mimeType`, with `and`, `or` and parentheses; paged), metadata,
+//! `trashed`, `mimeType`, `properties has { key and value }`, with `and`,
+//! `or` and parentheses; paged), metadata,
 //! `alt=media` with `Range`, folder and metadata creates, `PATCH` (rename,
 //! move, trash), multipart, media and resumable uploads, `permissions.list`
 //! (grants reach what a folder holds), `about`, the token
@@ -53,6 +54,8 @@ struct FakeFile {
     trashed: bool,
     /// A shortcut's target: its id and mime type.
     shortcut: Option<(String, String)>,
+    /// Public custom properties (`properties` in the API).
+    properties: BTreeMap<String, String>,
 }
 
 impl FakeFile {
@@ -77,6 +80,9 @@ impl FakeFile {
         }
         if let Some((id, mime)) = &self.shortcut {
             v["shortcutDetails"] = json!({"targetId": id, "targetMimeType": mime});
+        }
+        if !self.properties.is_empty() {
+            v["properties"] = json!(self.properties);
         }
         v
     }
@@ -243,6 +249,7 @@ impl FakeDrive {
                 modified: 1_767_225_600,
                 trashed: false,
                 shortcut: None,
+                properties: BTreeMap::new(),
             },
         );
         let state = Arc::new(Mutex::new(State {
@@ -463,6 +470,31 @@ impl FakeDrive {
         self.add(parent, name, FOLDER_MIME, Vec::new())
     }
 
+    /// Set the public property `key` to `value` on the item `id`, as
+    /// another client of the project might have.
+    pub fn set_property(&self, id: &str, key: &str, value: &str) {
+        if let Some(f) = self.state().files.get_mut(id) {
+            f.properties.insert(key.into(), value.into());
+        }
+    }
+
+    /// The public properties of the item `id`.
+    pub fn properties(&self, id: &str) -> BTreeMap<String, String> {
+        self.state()
+            .files
+            .get(id)
+            .map(|f| f.properties.clone())
+            .unwrap_or_default()
+    }
+
+    /// The name and parents of the item `id`, trashed or not.
+    pub fn placed(&self, id: &str) -> Option<(String, Vec<String>)> {
+        self.state()
+            .files
+            .get(id)
+            .map(|f| (f.name.clone(), f.parents.clone()))
+    }
+
     /// Add a file under `parent`; its id. Another of the same name may
     /// already be there: Drive allows it.
     pub fn add_file(&self, parent: &str, name: &str, content: &[u8]) -> String {
@@ -630,6 +662,7 @@ impl FakeDrive {
                 modified,
                 trashed: false,
                 shortcut: None,
+                properties: BTreeMap::new(),
             },
         );
         id
@@ -1010,6 +1043,7 @@ fn handle(req: &Request, addr: SocketAddr, state: &Mutex<State>) -> Response {
                 modified,
                 trashed: false,
                 shortcut: None,
+                properties: BTreeMap::new(),
             },
         );
     }
@@ -1472,6 +1506,15 @@ fn create(s: &mut State, meta: &Value, content: Vec<u8>) -> Response {
             return Response::error(404, "notFound", &format!("File not found: {p}."));
         }
     }
+    let properties: BTreeMap<String, String> = meta
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
     let id = s.id("fake");
     let modified = s.tick();
     let f = FakeFile {
@@ -1483,6 +1526,7 @@ fn create(s: &mut State, meta: &Value, content: Vec<u8>) -> Response {
         modified,
         trashed: false,
         shortcut: None,
+        properties,
     };
     let v = f.to_json();
     s.files.insert(id, f);
@@ -1759,6 +1803,8 @@ enum Expr {
     InParents(String),
     Trashed(bool),
     Mime(bool, String),
+    /// `properties has { key='k' and value='v' }`.
+    Property(String, String),
 }
 
 impl Expr {
@@ -1771,6 +1817,7 @@ impl Expr {
             Expr::InParents(p) => f.parents.contains(p),
             Expr::Trashed(t) => f.trashed == *t,
             Expr::Mime(eq, m) => (&f.mime == m) == *eq,
+            Expr::Property(k, v) => f.properties.get(k) == Some(v),
         }
     }
 }
@@ -1782,6 +1829,8 @@ enum Tok {
     Op(&'static str),
     Open,
     Close,
+    OpenBrace,
+    CloseBrace,
 }
 
 struct Parser {
@@ -1802,6 +1851,14 @@ impl Parser {
                 ')' => {
                     chars.next();
                     toks.push(Tok::Close);
+                }
+                '{' => {
+                    chars.next();
+                    toks.push(Tok::OpenBrace);
+                }
+                '}' => {
+                    chars.next();
+                    toks.push(Tok::CloseBrace);
                 }
                 '\'' => {
                     chars.next();
@@ -1885,6 +1942,26 @@ impl Parser {
             Tok::Lit(id) => (self.next()? == Tok::Word("in".into())
                 && self.next()? == Tok::Word("parents".into()))
             .then_some(Expr::InParents(id)),
+            Tok::Word(field) if field == "properties" => {
+                let word = |t: Option<Tok>, w: &str| t == Some(Tok::Word(w.into()));
+                let eq = |t: Option<Tok>| t == Some(Tok::Op("="));
+                if !word(self.next(), "has") || self.next()? != Tok::OpenBrace {
+                    return None;
+                }
+                if !word(self.next(), "key") || !eq(self.next()) {
+                    return None;
+                }
+                let Tok::Lit(key) = self.next()? else {
+                    return None;
+                };
+                if !word(self.next(), "and") || !word(self.next(), "value") || !eq(self.next()) {
+                    return None;
+                }
+                let Tok::Lit(value) = self.next()? else {
+                    return None;
+                };
+                (self.next()? == Tok::CloseBrace).then_some(Expr::Property(key, value))
+            }
             Tok::Word(field) => {
                 let Tok::Op(op) = self.next()? else {
                     return None;
@@ -1916,6 +1993,7 @@ mod tests {
             modified: 0,
             trashed: false,
             shortcut: None,
+            properties: BTreeMap::new(),
         };
         let q = super::super::files::quote;
         let yes = [

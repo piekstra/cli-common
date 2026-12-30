@@ -16,7 +16,7 @@ use pk_cli_drive::google::fake::{DownloadFault, FakeDrive, When, ACCOUNT, MY_DRI
 use pk_cli_drive::google::{
     client_entry, token_entry, ByteRange, ClientCommand, Drive, DriveCli, DriveCommand,
     DriveProfile, DriveSpec, Duplicate, Existing, ExportFormat, FolderCommand, ItemKind, Listing,
-    LoginArgs, LogoutArgs, OtherCli, Permission, ProfileStore, ProfilesCommand, Retry, Scope,
+    LoginArgs, LogoutArgs, Mark, OtherCli, Permission, ProfileStore, ProfilesCommand, Retry, Scope,
     Sharing, StatusArgs, MAX_TRANSFERS,
 };
 use pk_cli_drive::{reason, Backend, CachePolicy, CachedRemote, Reads, RemoteRead, RemoteStore};
@@ -481,6 +481,92 @@ fn a_create_whose_answer_was_lost_is_not_made_twice() {
         .fail_next("POST /drive/v3/files", 503, "backendError", 1, When::After);
     d.mkdir("made").unwrap();
     assert_eq!(h.fake.count("", "made"), 1);
+}
+
+#[test]
+fn a_marked_folder_is_found_by_its_mark_wherever_it_is() {
+    let h = Harness::new();
+    h.signed_in();
+    let cli = h.cli();
+    let profile = ProfileName::parse(PROFILE).unwrap();
+    let mark = Mark::new("exampleWorkspace", "root").unwrap();
+    assert!(cli.marked_folders(&profile, &mark).unwrap().is_empty());
+
+    let made = cli
+        .make_marked_folder(&profile, "Example data", &mark)
+        .unwrap();
+    assert_eq!(made.name, "Example data");
+    assert_eq!(made.parents, vec![MY_DRIVE.to_string()]);
+    assert_eq!(
+        h.fake
+            .properties(&made.id)
+            .get("exampleWorkspace")
+            .map(String::as_str),
+        Some("root")
+    );
+
+    // An unmarked folder of the same name, one with another value, and a
+    // marked file are not it.
+    h.fake.add_folder(MY_DRIVE, "Example data");
+    let other = h.fake.add_folder(MY_DRIVE, "Other");
+    h.fake.set_property(&other, "exampleWorkspace", "inbox");
+    let file = h.fake.add_file(MY_DRIVE, "marked.json", b"{}");
+    h.fake.set_property(&file, "exampleWorkspace", "root");
+    let found = cli.marked_folders(&profile, &mark).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, made.id);
+
+    // Moved and renamed by the owner, it is still found; trashed, it is not.
+    let moved = h.fake.add_folder(ROOT_ID, "Elsewhere");
+    h.fake.set_property(&moved, "exampleWorkspace", "root");
+    let ids: Vec<String> = cli
+        .marked_folders(&profile, &mark)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&moved));
+    h.fake.trash(&moved);
+    assert_eq!(cli.marked_folders(&profile, &mark).unwrap().len(), 1);
+}
+
+#[test]
+fn a_marked_folder_whose_answer_was_lost_is_not_made_twice() {
+    let h = Harness::new();
+    h.signed_in();
+    let cli = h.cli();
+    let profile = ProfileName::parse(PROFILE).unwrap();
+    let mark = Mark::new("exampleWorkspace", "root").unwrap();
+    h.fake
+        .fail_next("POST /drive/v3/files", 503, "backendError", 1, When::After);
+    let made = cli
+        .make_marked_folder(&profile, "Example data", &mark)
+        .unwrap();
+    let found = cli.marked_folders(&profile, &mark).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, made.id);
+}
+
+#[test]
+fn marked_folders_need_a_configured_profile_and_a_plain_name() {
+    let h = Harness::new();
+    let cli = h.cli();
+    let mark = Mark::new("exampleWorkspace", "root").unwrap();
+    let nobody = ProfileName::parse("nobody").unwrap();
+    assert_eq!(
+        cli.marked_folders(&nobody, &mark).unwrap_err().exit_code(),
+        2
+    );
+    h.signed_in();
+    let profile = ProfileName::parse(PROFILE).unwrap();
+    for bad in ["", "  ", "a/b"] {
+        let err = h
+            .cli()
+            .make_marked_folder(&profile, bad, &mark)
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{bad:?}");
+    }
 }
 
 #[test]

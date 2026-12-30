@@ -542,7 +542,7 @@ impl DriveCli {
         }
     }
 
-    fn api(&self, profile: &ProfileName) -> Result<Api, CliError> {
+    pub(crate) fn api(&self, profile: &ProfileName) -> Result<Api, CliError> {
         let mut api = Api::new(
             &self.bin,
             &self.version,
