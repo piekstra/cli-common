@@ -125,6 +125,37 @@ terminal. Either holds every later read of the key to the same bound: the
 read again after another process replaced the key (a reset and a new sign-in
 in a terminal), and a write's.
 
+## A folder found by its mark
+
+A CLI that makes the one folder its data lives in, and a web app of the same
+Cloud project that must find that folder, agree on a mark rather than a path
+or an id: a public custom property set when the folder is made.
+
+```rust,ignore
+use pk_cli_drive::google::{DriveCli, Mark};
+
+let mark = Mark::new("exampleWorkspace", "root")?;
+let found = cli.marked_folders(&profile, &mark)?;            // any place, any name
+let root = match found.as_slice() {
+    [] => cli.make_marked_folder(&profile, "Example data", &mark)?,
+    [one] => one.clone(),
+    _ => return Err(/* refuse to pick one */),
+};
+```
+
+- The query is `properties has { key='…' and value='…' } and mimeType =
+  'application/vnd.google-apps.folder' and trashed = false`; a web app sends
+  the same one.
+- The property is public, not an `appProperties` pair: Google documents
+  those as private to "the requesting app" without saying whether that is the
+  OAuth client or the Cloud project. Under `drive.file` each client still sees
+  only what its project made or was given.
+- `make_marked_folder` makes a new folder every time it is called, so look
+  first. A create whose answer was lost is looked for by its mark and name
+  before it is tried again.
+- The owner may rename or move the folder; it is still found. A trashed one is
+  not.
+
 ## Mounting the commands
 
 ```rust,ignore

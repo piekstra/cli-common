@@ -26,6 +26,10 @@
 //!   never a guess; requests retry with backoff on 429, rate-limit 403s and
 //!   5xx; [`Drive::ranges`] reads parts of a file, many in one call;
 //!   [`Drive::about`] gives the account's email and quota.
+//! - **A folder found by its mark** ([`DriveCli::marked_folders`],
+//!   [`DriveCli::make_marked_folder`]): a public property set when it is
+//!   made, so a CLI and a web app of one Cloud project find the same folder
+//!   wherever the owner moves it.
 //! - **Tests** run against [`fake::FakeDrive`] (feature `fake-google`), a
 //!   Drive API server on 127.0.0.1 holding synthetic files, which a CLI's
 //!   black-box tests reach through `<PREFIX>_DRIVE_TEST_ENDPOINT`.
@@ -43,6 +47,7 @@ mod error;
 mod export;
 mod files;
 mod flight;
+mod marked;
 mod pool;
 mod profiles;
 mod ranges;
@@ -65,6 +70,7 @@ pub use drive::{
 pub use endpoints::Endpoints;
 pub use export::{ExportFormat, Exported};
 pub use files::{md5_file, About, DriveFile, ShortcutDetails, RESUMABLE_ABOVE};
+pub use marked::{Mark, MarkedFolder};
 pub use profiles::{client_entry, token_entry, DriveProfile, ProfileStore};
 pub use ranges::{ByteRange, RangeRead};
 pub use sharing::{ItemDetails, Permission, Sharing};
