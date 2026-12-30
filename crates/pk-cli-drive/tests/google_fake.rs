@@ -549,6 +549,42 @@ fn a_marked_folder_whose_answer_was_lost_is_not_made_twice() {
 }
 
 #[test]
+fn a_marked_folder_create_that_failed_before_it_took_effect_is_tried_again() {
+    let h = Harness::new();
+    h.signed_in();
+    let cli = h.cli();
+    let profile = ProfileName::parse(PROFILE).unwrap();
+    let mark = Mark::new("exampleWorkspace", "root").unwrap();
+    // A marked folder of the same name elsewhere is not taken for the one made.
+    let elsewhere = h.fake.add_folder(ROOT_ID, "Example data");
+    h.fake.set_property(&elsewhere, "exampleWorkspace", "root");
+    h.fake
+        .fail_next("POST /drive/v3/files", 503, "backendError", 1, When::Before);
+    let made = cli
+        .make_marked_folder(&profile, "Example data", &mark)
+        .unwrap();
+    assert_ne!(made.id, elsewhere);
+    assert_eq!(made.parents, vec![MY_DRIVE.to_string()]);
+    assert_eq!(cli.marked_folders(&profile, &mark).unwrap().len(), 2);
+}
+
+#[test]
+fn a_marked_folder_create_that_keeps_failing_gives_up_after_three_tries() {
+    let h = Harness::new();
+    h.signed_in();
+    let cli = h.cli();
+    let profile = ProfileName::parse(PROFILE).unwrap();
+    let mark = Mark::new("exampleWorkspace", "root").unwrap();
+    h.fake
+        .fail_next("POST /drive/v3/files", 503, "backendError", 3, When::Before);
+    let err = cli
+        .make_marked_folder(&profile, "Example data", &mark)
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 5, "{err}");
+    assert!(cli.marked_folders(&profile, &mark).unwrap().is_empty());
+}
+
+#[test]
 fn marked_folders_need_a_configured_profile_and_a_plain_name() {
     let h = Harness::new();
     let cli = h.cli();

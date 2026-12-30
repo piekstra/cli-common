@@ -127,8 +127,10 @@ impl DriveCli {
     /// Make a folder `name` at the top of My Drive carrying `mark`. It
     /// makes one every time it is called: look with
     /// [`DriveCli::marked_folders`] first. A create whose answer was lost
-    /// (a timeout, a 5xx) is looked for by its mark and name before it is
-    /// tried again, so it never leaves two.
+    /// (a timeout, a 5xx) is looked for by its mark and name at the top of
+    /// My Drive before it is tried again, so it never leaves two. One found
+    /// there is taken as the one this call made: a caller that looked first
+    /// and found none can tell only a folder made since then.
     pub fn make_marked_folder(
         &self,
         profile: &ProfileName,
@@ -157,10 +159,9 @@ impl DriveCli {
             }) {
                 Ok(answer) => return answer.json::<DriveFile>(&what).map(MarkedFolder::from),
                 Err(e) if is_ambiguous(&e) && attempt < 2 => {
-                    let made = api
-                        .list(&what, &mark.query())?
-                        .into_iter()
-                        .find(|f| f.name == name);
+                    // Only where this call makes it: the top of My Drive.
+                    let here = format!("{} and 'root' in parents", mark.query());
+                    let made = api.list(&what, &here)?.into_iter().find(|f| f.name == name);
                     if let Some(made) = made {
                         return Ok(made.into());
                     }
