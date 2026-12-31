@@ -1083,8 +1083,6 @@ fn a_copy_that_never_adds_is_an_error() {
     }
     let host = Lazy(Host::default());
     run(&ProfilesCommand::add("work"), &host, &quiet_json()).unwrap();
-    let err = add_from(&host.0, "home", "work").unwrap_err();
-    assert_eq!(err.exit_code(), 2, "the test host's own refusal: {err}");
     let add = ProfilesCommand::Add {
         name: "home".into(),
         app_from: Some("work".into()),

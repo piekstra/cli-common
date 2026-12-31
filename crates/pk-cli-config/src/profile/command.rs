@@ -737,12 +737,13 @@ fn undo_add(host: &impl ProfileHost, new: &StoredProfile, failed: CliError) -> C
             let bin = host.bin();
             let name = new.name();
             let failed = failed.with_note(format!(
-                "profile `{name}` was added and could not be taken out again: {}",
+                "profile `{name}` was added and could not be taken out again ({}); \
+                 `{bin} profiles remove {name}` removes it",
                 e.message()
             ));
             match failed.remedy() {
                 Some(_) => failed,
-                None => failed.with_remedy(format!("`{bin} profiles remove {name}` removes it")),
+                None => failed.with_remedy(format!("`{bin} profiles remove {name}`")),
             }
         }
     }
