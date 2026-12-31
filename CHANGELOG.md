@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.61.0 — 2026-12-31
+
+A new brand's profile can start with an existing profile's developer app. Nothing a CLI stores
+changes. One thing breaks to compile: `ProfilesCommand::Add` and `ProfilesWithoutAdopt::Add` have a
+second field, so a struct literal `ProfilesCommand::Add { name }` needs `app_from: None`, or use
+`ProfilesCommand::add(name)`. A match on `Add { name }` needs `..`.
+
+- pk-cli-config: `profiles add <NAME> --app-from <FROM>` copies the developer app `<FROM>` signs in
+  through (its ids and its secrets, never a sign-in) into the new profile, through the new
+  `ProfileHost::copy_app(from, add)`. The default refuses with exit 2 and adds nothing, so every CLI
+  that does not implement it answers the flag the same way. Both names are checked before the host
+  reads anything; a copy that fails after the profile was added is undone through `remove_data`.
+  `profile-change/v1` carries `app_from` and `copied` (`{settings, secrets}`, names only) on such an
+  add. DESIGN.md §2.5, "Copying an app".
+- pk-cli-config: `ProfilesCommand::add(name)`, `AddEntry`, `AppCopied`.
+
 ## v0.60.0 — 2026-12-30
 
 `self-update` re-signs as `scripts/dev-sign.sh` does. Nothing breaks to compile, and nothing a CLI
