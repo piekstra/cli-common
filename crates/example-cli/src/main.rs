@@ -1094,7 +1094,7 @@ mod tests {
             };
             pk_cli_config::profile::command::run(&cmd, &host(), &common)
         };
-        let add = |n: &str| run(ProfilesCommand::Add { name: n.into() }).unwrap();
+        let add = |n: &str| run(ProfilesCommand::add(n)).unwrap();
         let account = |n: &str| {
             let cfg: Config = store.load().unwrap();
             credential_account(&cfg, &cfg.profiles.stored(&name(n)).unwrap())
@@ -1258,9 +1258,7 @@ mod tests {
                     };
                     barrier.wait();
                     pk_cli_config::profile::command::run(
-                        &ProfilesCommand::Add {
-                            name: format!("p{i}"),
-                        },
+                        &ProfilesCommand::add(format!("p{i}")),
                         &host,
                         &common,
                     )

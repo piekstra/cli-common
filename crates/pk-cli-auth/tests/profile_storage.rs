@@ -182,7 +182,7 @@ impl Cli<'_> {
         run(&args, self, &common)
     }
     fn add(&self, n: &str) {
-        self.profiles(ProfilesCommand::Add { name: n.into() });
+        self.profiles(ProfilesCommand::add(n));
     }
     fn rename(&self, from: &str, to: &str) {
         self.profiles(ProfilesCommand::Rename {
@@ -960,9 +960,7 @@ fn the_way_out_of_a_shared_sign_in_works_where_its_prefix_is_reserved() {
     cli.edit(|profiles| drop(profiles.remove("work").unwrap()));
 
     // The old name is reserved, so the way out asks for a new one.
-    let same = ProfilesCommand::Add {
-        name: "work".into(),
-    };
+    let same = ProfilesCommand::add("work");
     assert_eq!(cli.try_profiles(same).unwrap_err().exit_code(), 2);
     cli.add("home");
     assert_eq!(read("home").unwrap(), None);

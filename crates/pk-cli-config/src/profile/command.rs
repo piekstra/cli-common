@@ -14,7 +14,9 @@
 //! - `add <NAME>` records the name with a new storage name
 //!   ([`super::StorageName`]), so it starts signed out even where an earlier
 //!   profile of that name left something. Signing it in is the CLI's own
-//!   command ([`ProfileHost::Help`]).
+//!   command ([`ProfileHost::Help`]). With `--app-from <FROM>` it also
+//!   copies the developer app `<FROM>` signs in through, never its sign-in
+//!   ([`ProfileHost::copy_app`]).
 //! - `rename <FROM> <TO>` is one config write: the entry moves to the new
 //!   name and keeps its storage name, so nothing the CLI keeps for it moves
 //!   and there is no half-done rename.
@@ -62,6 +64,12 @@ pub enum ProfilesCommand {
         /// 1 to 32 lowercase letters, digits, `-` or `_`, and not a name this
         /// CLI keeps other data under, such as `drive`.
         name: String,
+        /// Copy the developer app this CLI signs in through from an existing
+        /// profile: its ids and secrets, never a sign-in. Nothing is printed;
+        /// the keychain may ask once. A CLI that keeps no app per profile
+        /// refuses it and adds nothing.
+        #[arg(long, value_name = "PROFILE")]
+        app_from: Option<String>,
     },
     /// Rename a profile. Its sign-in and settings stay as they are.
     Rename {
@@ -109,6 +117,12 @@ pub enum ProfilesWithoutAdopt {
         /// 1 to 32 lowercase letters, digits, `-` or `_`, and not a name this
         /// CLI keeps other data under, such as `drive`.
         name: String,
+        /// Copy the developer app this CLI signs in through from an existing
+        /// profile: its ids and secrets, never a sign-in. Nothing is printed;
+        /// the keychain may ask once. A CLI that keeps no app per profile
+        /// refuses it and adds nothing.
+        #[arg(long, value_name = "PROFILE")]
+        app_from: Option<String>,
     },
     /// Rename a profile. Its sign-in and settings stay as they are.
     Rename {
@@ -132,11 +146,21 @@ pub enum ProfilesWithoutAdopt {
     Leftovers(LeftoversArgs),
 }
 
+impl ProfilesCommand {
+    /// `profiles add <NAME>`, without `--app-from`.
+    pub fn add(name: impl Into<String>) -> Self {
+        Self::Add {
+            name: name.into(),
+            app_from: None,
+        }
+    }
+}
+
 impl From<&ProfilesWithoutAdopt> for ProfilesCommand {
     fn from(cmd: &ProfilesWithoutAdopt) -> Self {
         match cmd.clone() {
             ProfilesWithoutAdopt::List => Self::List,
-            ProfilesWithoutAdopt::Add { name } => Self::Add { name },
+            ProfilesWithoutAdopt::Add { name, app_from } => Self::Add { name, app_from },
             ProfilesWithoutAdopt::Rename { from, to } => Self::Rename { from, to },
             ProfilesWithoutAdopt::Remove { name, force } => Self::Remove { name, force },
             ProfilesWithoutAdopt::Leftovers(args) => Self::Leftovers(args),
@@ -147,6 +171,18 @@ impl From<&ProfilesWithoutAdopt> for ProfilesCommand {
 /// Removes the profile from the config: what [`ProfileHost::remove_data`]
 /// runs once the profile's data is gone.
 pub type DropEntry<'a> = &'a dyn Fn() -> Result<(), CliError>;
+
+/// Adds the profile `profiles add` names to the config and gives it as
+/// stored: what [`ProfileHost::copy_app`] runs once it has read the app.
+pub type AddEntry<'a> = &'a dyn Fn() -> Result<StoredProfile, CliError>;
+
+/// What [`ProfileHost::copy_app`] copied, by name and never by value: the
+/// config keys (`app_id`) and the secrets (`app-secret`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AppCopied {
+    pub settings: Vec<String>,
+    pub secrets: Vec<String>,
+}
 
 /// What a CLI provides to [`run`]: where its profiles are kept, and how what
 /// it keeps for one is removed.
@@ -290,6 +326,32 @@ pub trait ProfileHost {
     /// as the remedy, as its other commands give it.
     fn leftovers_failure(&self, e: CliError) -> CliError {
         e
+    }
+
+    /// `profiles add <NAME> --app-from <FROM>`: copy the developer app the
+    /// CLI signs in through (its ids in the config, its secrets in the
+    /// vault) from `from` to the profile `add` makes. Never a sign-in, and
+    /// never a value on the output.
+    ///
+    /// Read everything first: the source's settings, and each secret, which
+    /// may raise the one keychain dialog. Refuse (exit 2) when `from` holds no
+    /// app. Then call `add`, which adds the profile and gives it as stored,
+    /// and write the copies under its storage name, the settings through
+    /// `ConfigStore::update` with [`Profiles::holder`] checked inside. An
+    /// error before `add` leaves nothing changed. An error after it is
+    /// undone by [`run`]: the new profile goes through
+    /// [`remove_data`](Self::remove_data), so what was written for it goes
+    /// too.
+    ///
+    /// The default refuses (exit 2) without calling `add`: a CLI whose app
+    /// is shared by every profile, or that has none, has nothing to copy.
+    fn copy_app(&self, from: &StoredProfile, add: AddEntry<'_>) -> Result<AppCopied, CliError> {
+        let _ = (from, add);
+        Err(CliError::Usage(format!(
+            "{} keeps no developer app per profile, so --app-from has nothing to copy",
+            self.bin()
+        ))
+        .with_remedy("add the profile without --app-from"))
     }
 
     /// Where the CLI kept its one sign-in before it had profiles (a keychain
@@ -450,20 +512,74 @@ fn run_as(
             }
             Ok(())
         }
-        ProfilesCommand::Add { name } => {
+        ProfilesCommand::Add { name, app_from } => {
             let name = ProfileName::parse(name)?;
-            host.update(&mut |profiles| {
+            let can_add = |profiles: &Profiles| {
                 if profiles.contains(&name) {
                     return Err(CliError::Usage(format!("profile `{name}` exists already")));
                 }
-                check_new_name(host, profiles, &name)?;
-                profiles.add(name.clone());
-                Ok(())
-            })?;
+                check_new_name(host, profiles, &name)
+            };
+            let add = || {
+                let mut stored = None;
+                host.update(&mut |profiles| {
+                    can_add(profiles)?;
+                    profiles.add(name.clone());
+                    stored = Some(profiles.stored(&name)?);
+                    Ok(())
+                })?;
+                stored.ok_or_else(|| CliError::Other(format!("profile `{name}` was not added")))
+            };
+            let Some(from) = app_from else {
+                add()?;
+                done(
+                    common,
+                    json!({"action": "added", "name": name.as_str()}),
+                    &added_note(&bin, &name, &sign_in(host, &name)),
+                );
+                return Ok(());
+            };
+            let from = ProfileName::parse(from)?;
+            // Both names before the host reads anything, which may ask.
+            let profiles = host.load()?;
+            can_add(&profiles)?;
+            let source = profiles.stored(&from)?;
+            let added = std::cell::RefCell::new(None);
+            let add_once = || {
+                let stored = add()?;
+                *added.borrow_mut() = Some(stored.clone());
+                Ok(stored)
+            };
+            let copied = host.copy_app(&source, &add_once);
+            let added = added.into_inner();
+            let copied = match (copied, added) {
+                (Ok(copied), Some(_)) => copied,
+                (Ok(copied), None) => {
+                    add()?;
+                    copied
+                }
+                (Err(e), None) => return Err(e),
+                (Err(e), Some(new)) => return Err(undo_add(host, &new, e)),
+            };
+            let what = copied
+                .settings
+                .iter()
+                .chain(&copied.secrets)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
             done(
                 common,
-                json!({"action": "added", "name": name.as_str()}),
-                &added_note(&bin, &name, &sign_in(host, &name)),
+                json!({
+                    "action": "added",
+                    "name": name.as_str(),
+                    "app_from": from.as_str(),
+                    "copied": copied,
+                }),
+                &format!(
+                    "{}. Copied from `{from}`: {what}",
+                    added_note(&bin, &name, &sign_in(host, &name))
+                ),
             );
             Ok(())
         }
@@ -568,6 +684,42 @@ fn run_as(
                 ),
             );
             Ok(())
+        }
+    }
+}
+
+/// Take out the profile `profiles add --app-from` added before the copy
+/// failed, with whatever was written for it, and return `failed`: the
+/// error that stopped the copy, with a remedy when the profile stays.
+fn undo_add(host: &impl ProfileHost, new: &StoredProfile, failed: CliError) -> CliError {
+    let dropped = Cell::new(false);
+    let drop_entry = || {
+        host.update(&mut |now| {
+            if let Ok(name) = now.holder(new) {
+                now.remove(&name);
+            }
+            Ok(())
+        })?;
+        dropped.set(true);
+        Ok(())
+    };
+    let undone = host.remove_data(new, &drop_entry).and_then(|()| {
+        if dropped.get() {
+            Ok(())
+        } else {
+            drop_entry()
+        }
+    });
+    match undone {
+        Ok(()) => failed,
+        Err(e) => {
+            let bin = host.bin();
+            let name = new.name();
+            failed.with_remedy(format!(
+                "profile `{name}` was added and could not be taken out again ({}); \
+                 `{bin} profiles remove {name}` removes it",
+                e.message()
+            ))
         }
     }
 }

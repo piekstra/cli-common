@@ -24,6 +24,13 @@ struct Host {
     during: RefCell<Option<Concurrent>>,
     /// Another command's write, landing between two reads of the profiles.
     after_load: RefCell<Option<Concurrent>>,
+    /// The storage names holding a developer app, for `copy_app`; `None`:
+    /// the CLI keeps none per profile, and the default answers.
+    apps: Option<RefCell<Vec<String>>>,
+    /// `copy_app` fails after it added the profile and wrote its copy.
+    copy_fails_after_add: bool,
+    /// The profiles `copy_app` read from.
+    copied_from: RefCell<Vec<StoredProfile>>,
 }
 
 impl Host {
@@ -66,6 +73,9 @@ impl ProfileHost for Host {
     fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
         self.concurrent_write();
         self.removed.borrow_mut().push(gone.clone());
+        self.kept
+            .borrow_mut()
+            .retain(|k| k != gone.storage().as_str());
         if self.fail_remove.get() {
             return Err(CliError::Other("interrupted".into()));
         }
@@ -116,6 +126,32 @@ impl ProfileHost for Host {
     fn legacy_credential(&self) -> Result<Option<String>, CliError> {
         Ok(self.legacy.clone())
     }
+    fn copy_app(&self, from: &StoredProfile, add: AddEntry<'_>) -> Result<AppCopied, CliError> {
+        let Some(apps) = &self.apps else {
+            return Err(CliError::Usage(
+                "ex keeps no developer app per profile".into(),
+            ));
+        };
+        self.copied_from.borrow_mut().push(from.clone());
+        if !apps.borrow().iter().any(|a| a == from.storage().as_str()) {
+            return Err(CliError::Usage(format!(
+                "profile `{}` holds no app",
+                from.name()
+            )));
+        }
+        let new = add()?;
+        apps.borrow_mut().push(new.storage().as_str().to_string());
+        self.kept
+            .borrow_mut()
+            .push(new.storage().as_str().to_string());
+        if self.copy_fails_after_add {
+            return Err(CliError::Keychain("the vault could not be written".into()));
+        }
+        Ok(AppCopied {
+            settings: vec!["app_id".into()],
+            secrets: vec!["app-secret".into()],
+        })
+    }
 }
 
 fn quiet_json() -> CommonArgs {
@@ -135,12 +171,7 @@ fn names(host: &Host) -> Vec<String> {
 }
 
 fn add(host: &Host, name: &str) {
-    run(
-        &ProfilesCommand::Add { name: name.into() },
-        host,
-        &quiet_json(),
-    )
-    .unwrap();
+    run(&ProfilesCommand::add(name), host, &quiet_json()).unwrap();
 }
 
 fn stored(host: &Host, name: &str) -> StoredProfile {
@@ -239,13 +270,7 @@ fn add_rename_remove() {
     let host = Host::default();
     add(&host, "adult1");
     add(&host, "adult2");
-    let again = run(
-        &ProfilesCommand::Add {
-            name: "adult1".into(),
-        },
-        &host,
-        &quiet_json(),
-    );
+    let again = run(&ProfilesCommand::add("adult1"), &host, &quiet_json());
     assert_eq!(again.unwrap_err().exit_code(), 2);
     run(
         &ProfilesCommand::Rename {
@@ -524,14 +549,7 @@ fn the_unlocked_update_saves_only_a_change() {
     adopt();
     assert_eq!(host.saves.get(), 2);
     // A refused add writes nothing either.
-    assert!(run(
-        &ProfilesCommand::Add {
-            name: "work".into()
-        },
-        &host,
-        &quiet_json()
-    )
-    .is_err());
+    assert!(run(&ProfilesCommand::add("work"), &host, &quiet_json()).is_err());
     assert_eq!(host.saves.get(), 2);
 }
 
@@ -653,7 +671,7 @@ fn a_new_name_is_never_a_reserved_one() {
         let before = (names(&host), host.saves.get());
         let name = || reserved.to_string();
         for cmd in [
-            ProfilesCommand::Add { name: name() },
+            ProfilesCommand::add(name()),
             ProfilesCommand::Adopt { name: name() },
             ProfilesCommand::Rename {
                 from: "adult1".into(),
@@ -687,9 +705,7 @@ fn a_profile_that_has_a_reserved_name_works_and_is_renamed_away() {
         name: "drive".into(),
     };
     run(&adopt, &host, &quiet_json()).expect("unchanged");
-    let again = ProfilesCommand::Add {
-        name: "upload".into(),
-    };
+    let again = ProfilesCommand::add("upload");
     let err = run(&again, &host, &quiet_json()).unwrap_err();
     assert!(err.message().contains("exists already"), "{err}");
 
@@ -855,9 +871,7 @@ fn migrate(host: &Host, name: &str) -> Result<(), CliError> {
 fn a_command_of_the_cli_s_own_refuses_a_reserved_name_as_add_does() {
     let host = Host::default();
     for reserved in ["drive", "client", "upload"] {
-        let add = ProfilesCommand::Add {
-            name: reserved.into(),
-        };
+        let add = ProfilesCommand::add(reserved);
         let by_add = run(&add, &host, &quiet_json()).unwrap_err();
         let err = migrate(&host, reserved).unwrap_err();
         assert_eq!(err.exit_code(), 2);
@@ -888,4 +902,147 @@ fn a_failure_of_leftovers_has_the_clis_own_remedy() {
     assert_eq!(leftovers(Some("stuck")).remedy(), Some("ex auth reset"));
     *host.kept.borrow_mut() = vec!["lost".into()];
     assert_eq!(leftovers(None).remedy(), Some("ex auth reset"));
+}
+
+fn add_from(host: &Host, name: &str, from: &str) -> Result<(), CliError> {
+    let add = ProfilesCommand::Add {
+        name: name.into(),
+        app_from: Some(from.into()),
+    };
+    run(&add, host, &quiet_json())
+}
+
+fn with_apps() -> Host {
+    Host {
+        apps: Some(RefCell::new(Vec::new())),
+        ..Host::default()
+    }
+}
+
+/// `add --app-from` gives the new profile a copy of the app under its own
+/// storage name, and the source keeps its own.
+#[test]
+fn add_with_app_from_copies_the_app_under_the_new_storage_name() {
+    let host = with_apps();
+    add(&host, "work");
+    let work = stored(&host, "work");
+    host.apps
+        .as_ref()
+        .unwrap()
+        .borrow_mut()
+        .push(work.storage().as_str().into());
+    add_from(&host, "home", "work").unwrap();
+    assert_eq!(names(&host), ["home", "work"]);
+    let home = stored(&host, "home");
+    assert_ne!(home.storage(), work.storage());
+    let apps = host.apps.as_ref().unwrap().borrow();
+    assert_eq!(*apps, [work.storage().as_str(), home.storage().as_str()]);
+    assert_eq!(*host.copied_from.borrow(), [work]);
+}
+
+/// A source without an app, an unknown source, a name in use and a CLI with
+/// no app per profile are all exit 2 with no profile added. The two names are
+/// checked before the host reads anything.
+#[test]
+fn add_with_app_from_refuses_before_it_adds() {
+    let host = with_apps();
+    add(&host, "work");
+    let err = add_from(&host, "home", "work").unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.message().contains("holds no app"), "{err}");
+    assert_eq!(names(&host), ["work"]);
+
+    let reads = host.copied_from.borrow().len();
+    for (name, from) in [
+        ("home", "nobody"),
+        ("work", "work"),
+        ("drive", "work"),
+        ("Bad", "work"),
+    ] {
+        let err = add_from(&host, name, from).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{name} from {from}: {err}");
+    }
+    assert_eq!(host.copied_from.borrow().len(), reads, "nothing was read");
+    assert_eq!(names(&host), ["work"]);
+
+    let host = Host::default();
+    add(&host, "work");
+    let err = add_from(&host, "home", "work").unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(names(&host), ["work"]);
+}
+
+/// The trait's own answer: a CLI that keeps no app per profile refuses
+/// without calling `add`.
+#[test]
+fn the_default_copy_app_refuses_without_adding() {
+    struct NoApp(RefCell<Profiles>);
+    impl ProfileHost for NoApp {
+        type Help = Help;
+        fn bin(&self) -> &str {
+            "ex"
+        }
+        fn load(&self) -> Result<Profiles, CliError> {
+            Ok(self.0.borrow().clone())
+        }
+        fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
+            *self.0.borrow_mut() = profiles.clone();
+            Ok(())
+        }
+        fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+            update_unlocked(self, change)
+        }
+        fn leftovers(&self, _: &LeftoversArgs, _: &mut Leftovers) -> Result<(), CliError> {
+            Ok(())
+        }
+        fn remove_leftover(&self, _: &Leftover) -> Result<(), CliError> {
+            Ok(())
+        }
+    }
+    let host = NoApp(RefCell::new(Profiles::default()));
+    run(&ProfilesCommand::add("work"), &host, &quiet_json()).unwrap();
+    let add = ProfilesCommand::Add {
+        name: "home".into(),
+        app_from: Some("work".into()),
+    };
+    let err = run(&add, &host, &quiet_json()).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.message().contains("no developer app per profile"),
+        "{err}"
+    );
+    assert_eq!(host.0.borrow().names().count(), 1);
+}
+
+/// A copy that fails once the profile is added takes the profile out again,
+/// with what was written for it, and returns the copy's error.
+#[test]
+fn a_copy_that_fails_after_the_add_is_undone() {
+    let host = Host {
+        copy_fails_after_add: true,
+        ..with_apps()
+    };
+    add(&host, "work");
+    let work = stored(&host, "work");
+    host.apps
+        .as_ref()
+        .unwrap()
+        .borrow_mut()
+        .push(work.storage().as_str().into());
+    let err = add_from(&host, "home", "work").unwrap_err();
+    assert!(err.message().contains("could not be written"), "{err}");
+    assert_eq!(err.remedy(), None);
+    assert_eq!(names(&host), ["work"]);
+    assert!(host.kept.borrow().is_empty(), "the copy went with it");
+    assert_eq!(host.removed.borrow().len(), 1);
+
+    // When the undo fails too, the error says the profile stays and how to
+    // remove it.
+    host.fail_remove.set(true);
+    let err = add_from(&host, "home", "work").unwrap_err();
+    assert!(
+        err.remedy().unwrap().contains("`ex profiles remove home`"),
+        "{err:?}"
+    );
+    assert_eq!(names(&host), ["home", "work"]);
 }
