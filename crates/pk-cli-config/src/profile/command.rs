@@ -513,75 +513,7 @@ fn run_as(
             Ok(())
         }
         ProfilesCommand::Add { name, app_from } => {
-            let name = ProfileName::parse(name)?;
-            let can_add = |profiles: &Profiles| {
-                if profiles.contains(&name) {
-                    return Err(CliError::Usage(format!("profile `{name}` exists already")));
-                }
-                check_new_name(host, profiles, &name)
-            };
-            let add = || {
-                let mut stored = None;
-                host.update(&mut |profiles| {
-                    can_add(profiles)?;
-                    profiles.add(name.clone());
-                    stored = Some(profiles.stored(&name)?);
-                    Ok(())
-                })?;
-                stored.ok_or_else(|| CliError::Other(format!("profile `{name}` was not added")))
-            };
-            let Some(from) = app_from else {
-                add()?;
-                done(
-                    common,
-                    json!({"action": "added", "name": name.as_str()}),
-                    &added_note(&bin, &name, &sign_in(host, &name)),
-                );
-                return Ok(());
-            };
-            let from = ProfileName::parse(from)?;
-            // Both names before the host reads anything, which may ask.
-            let profiles = host.load()?;
-            can_add(&profiles)?;
-            let source = profiles.stored(&from)?;
-            let added = std::cell::RefCell::new(None);
-            let add_once = || {
-                let stored = add()?;
-                *added.borrow_mut() = Some(stored.clone());
-                Ok(stored)
-            };
-            let copied = host.copy_app(&source, &add_once);
-            let added = added.into_inner();
-            let copied = match (copied, added) {
-                (Ok(copied), Some(_)) => copied,
-                (Ok(copied), None) => {
-                    add()?;
-                    copied
-                }
-                (Err(e), None) => return Err(e),
-                (Err(e), Some(new)) => return Err(undo_add(host, &new, e)),
-            };
-            let what = copied
-                .settings
-                .iter()
-                .chain(&copied.secrets)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            done(
-                common,
-                json!({
-                    "action": "added",
-                    "name": name.as_str(),
-                    "app_from": from.as_str(),
-                    "copied": copied,
-                }),
-                &format!(
-                    "{}. Copied from `{from}`: {what}",
-                    added_note(&bin, &name, &sign_in(host, &name))
-                ),
-            );
-            Ok(())
+            add_profile(host, common, &bin, name, app_from.as_deref())
         }
         ProfilesCommand::Rename { from, to } => {
             let from = ProfileName::parse(from)?;
@@ -688,6 +620,95 @@ fn run_as(
     }
 }
 
+/// `profiles add <NAME> [--app-from <FROM>]`.
+fn add_profile(
+    host: &impl ProfileHost,
+    common: &CommonArgs,
+    bin: &str,
+    name: &str,
+    app_from: Option<&str>,
+) -> Result<(), CliError> {
+    let name = ProfileName::parse(name)?;
+    let can_add = |profiles: &Profiles| {
+        if profiles.contains(&name) {
+            return Err(CliError::Usage(format!("profile `{name}` exists already")));
+        }
+        check_new_name(host, profiles, &name)
+    };
+    let add = || {
+        let mut stored = None;
+        host.update(&mut |profiles| {
+            can_add(profiles)?;
+            profiles.add(name.clone());
+            stored = Some(profiles.stored(&name)?);
+            Ok(())
+        })?;
+        stored.ok_or_else(|| CliError::Other(format!("profile `{name}` was not added")))
+    };
+    let Some(from) = app_from else {
+        add()?;
+        done(
+            common,
+            json!({"action": "added", "name": name.as_str()}),
+            &added_note(bin, &name, &sign_in(host, &name)),
+        );
+        return Ok(());
+    };
+    let from = ProfileName::parse(from)?;
+    // Both names before the host reads anything, which may ask.
+    let profiles = host.load()?;
+    can_add(&profiles)?;
+    let source = profiles.stored(&from)?;
+    let copied = copy_into_new(host, &source, &add)?;
+    let what = copied
+        .settings
+        .iter()
+        .chain(&copied.secrets)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    done(
+        common,
+        json!({
+            "action": "added",
+            "name": name.as_str(),
+            "app_from": from.as_str(),
+            "copied": copied,
+        }),
+        &format!(
+            "{}. Copied from `{from}`: {what}",
+            added_note(bin, &name, &sign_in(host, &name))
+        ),
+    );
+    Ok(())
+}
+
+/// Run [`ProfileHost::copy_app`] with `add`, and undo the add when the copy
+/// fails after it. A host that answers `Ok` without having called `add` broke
+/// the contract: nothing was added, and its answer is not reported as a copy.
+fn copy_into_new(
+    host: &impl ProfileHost,
+    source: &StoredProfile,
+    add: AddEntry<'_>,
+) -> Result<AppCopied, CliError> {
+    let added = std::cell::RefCell::new(None);
+    let add_once = || {
+        let stored = add()?;
+        *added.borrow_mut() = Some(stored.clone());
+        Ok(stored)
+    };
+    let copied = host.copy_app(source, &add_once);
+    match (copied, added.into_inner()) {
+        (Ok(copied), Some(_)) => Ok(copied),
+        (Ok(_), None) => Err(CliError::Other(format!(
+            "{} answered --app-from without adding the profile; nothing was added",
+            host.bin()
+        ))),
+        (Err(e), None) => Err(e),
+        (Err(e), Some(new)) => Err(undo_add(host, &new, e)),
+    }
+}
+
 /// Take out the profile `profiles add --app-from` added before the copy
 /// failed, with whatever was written for it, and return `failed`: the
 /// error that stopped the copy, with a remedy when the profile stays.
@@ -715,11 +736,14 @@ fn undo_add(host: &impl ProfileHost, new: &StoredProfile, failed: CliError) -> C
         Err(e) => {
             let bin = host.bin();
             let name = new.name();
-            failed.with_remedy(format!(
-                "profile `{name}` was added and could not be taken out again ({}); \
-                 `{bin} profiles remove {name}` removes it",
+            let failed = failed.with_note(format!(
+                "profile `{name}` was added and could not be taken out again: {}",
                 e.message()
-            ))
+            ));
+            match failed.remedy() {
+                Some(_) => failed,
+                None => failed.with_remedy(format!("`{bin} profiles remove {name}` removes it")),
+            }
         }
     }
 }

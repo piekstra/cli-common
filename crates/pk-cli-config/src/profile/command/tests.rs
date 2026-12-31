@@ -1044,5 +1044,56 @@ fn a_copy_that_fails_after_the_add_is_undone() {
         err.remedy().unwrap().contains("`ex profiles remove home`"),
         "{err:?}"
     );
+    assert!(err.message().contains("could not be written"), "{err}");
+    assert!(
+        err.message().contains("could not be taken out again"),
+        "{err}"
+    );
     assert_eq!(names(&host), ["home", "work"]);
+}
+
+/// A host that answers `Ok` without calling `add` gets an error, and no
+/// profile is added under a claim that an app was copied.
+#[test]
+fn a_copy_that_never_adds_is_an_error() {
+    struct Lazy(Host);
+    impl ProfileHost for Lazy {
+        type Help = Help;
+        fn bin(&self) -> &str {
+            "ex"
+        }
+        fn load(&self) -> Result<Profiles, CliError> {
+            self.0.load()
+        }
+        fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
+            self.0.save(profiles)
+        }
+        fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+            update_unlocked(self, change)
+        }
+        fn leftovers(&self, _: &LeftoversArgs, _: &mut Leftovers) -> Result<(), CliError> {
+            Ok(())
+        }
+        fn remove_leftover(&self, _: &Leftover) -> Result<(), CliError> {
+            Ok(())
+        }
+        fn copy_app(&self, _: &StoredProfile, _: AddEntry<'_>) -> Result<AppCopied, CliError> {
+            Ok(AppCopied::default())
+        }
+    }
+    let host = Lazy(Host::default());
+    run(&ProfilesCommand::add("work"), &host, &quiet_json()).unwrap();
+    let err = add_from(&host.0, "home", "work").unwrap_err();
+    assert_eq!(err.exit_code(), 2, "the test host's own refusal: {err}");
+    let add = ProfilesCommand::Add {
+        name: "home".into(),
+        app_from: Some("work".into()),
+    };
+    let err = run(&add, &host, &quiet_json()).unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert!(
+        err.message().contains("without adding the profile"),
+        "{err}"
+    );
+    assert_eq!(names(&host.0), ["work"]);
 }
