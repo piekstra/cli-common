@@ -4552,3 +4552,35 @@ fn ranges_of_what_has_no_bytes_are_refused() {
         4
     );
 }
+
+/// `owned` lists what the account owns wherever it is: in My Drive, in a
+/// folder of another account, in no folder, and in the trash, each with the
+/// storage it takes; nothing another account owns.
+#[test]
+fn owned_lists_every_item_of_the_account_with_its_storage() {
+    let h = Harness::new();
+    h.signed_in();
+    let top = h.fake.add_file(MY_DRIVE, "top.bin", b"12345");
+    let theirs = h.fake.add_folder(MY_DRIVE, "theirs");
+    h.fake.owned_by_another(&theirs);
+    let inside = h.fake.add_file(&theirs, "mine-in-theirs.bin", b"abc");
+    let gone = h.fake.add_file(MY_DRIVE, "gone.bin", b"xy");
+    h.fake.trash(&gone);
+    let doc = h.fake.add_google_doc(MY_DRIVE, "notes");
+    let (my_drive, items) = h.drive().owned().unwrap();
+    assert_eq!(my_drive, MY_DRIVE);
+    let of = |id: &str| items.iter().find(|i| i.file.id == id);
+    assert_eq!(of(&top).unwrap().quota_bytes(), 5);
+    assert_eq!(of(&inside).unwrap().file.parents, vec![theirs.clone()]);
+    assert!(of(&gone).unwrap().file.trashed);
+    assert_eq!(of(&gone).unwrap().quota_bytes(), 2);
+    assert_eq!(of(&doc).unwrap().quota_bytes(), 0);
+    assert!(of(&theirs).is_none());
+    let q = h
+        .fake
+        .requests()
+        .into_iter()
+        .find(|r| r.contains("owners"))
+        .expect("an owners query");
+    assert!(q.contains("q='me' in owners&"), "{q}");
+}

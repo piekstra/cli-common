@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.62.0 — 2026-12-31
+
+Every item an account owns, wherever it is. Nothing breaks to compile, and nothing a CLI stores
+changes.
+
+- pk-cli-drive: `Drive::owned()` lists every item the account owns (`'me' in owners`), in the trash
+  or not, with the id of My Drive. A folder listing cannot find what sits outside My Drive: the
+  folders of an old Backup and Sync computer, items in no folder, items in a folder another account
+  owns, and the trash. All of it counts against the account's storage.
+- pk-cli-drive: `OwnedFile` is one such item: its `DriveFile` (with `trashed`) and
+  `quota_bytes()`, the bytes Drive counts against the storage, kept revisions included.
+- pk-cli-drive: the fake Drive answers `'me' in owners` and carries `trashed` and `quotaBytesUsed`
+  in its file answers.
+
 ## v0.61.0 — 2026-12-31
 
 A new brand's profile can start with an existing profile's developer app. Nothing a CLI stores
