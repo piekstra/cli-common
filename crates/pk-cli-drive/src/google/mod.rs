@@ -25,7 +25,8 @@
 //!   matches; two children of one folder with the same name are an error,
 //!   never a guess; requests retry with backoff on 429, rate-limit 403s and
 //!   5xx; [`Drive::ranges`] reads parts of a file, many in one call;
-//!   [`Drive::about`] gives the account's email and quota.
+//!   [`Drive::about`] gives the account's email and quota; [`Drive::owned`]
+//!   lists every item the account owns, wherever it is, with its storage.
 //! - **A folder found by its mark** ([`DriveCli::marked_folders`],
 //!   [`DriveCli::make_marked_folder`]): a public property set when it is
 //!   made, so a CLI and a web app of one Cloud project find the same folder
@@ -69,7 +70,7 @@ pub use drive::{
 };
 pub use endpoints::Endpoints;
 pub use export::{ExportFormat, Exported};
-pub use files::{md5_file, About, DriveFile, ShortcutDetails, RESUMABLE_ABOVE};
+pub use files::{md5_file, About, DriveFile, Owned, OwnedFile, ShortcutDetails, RESUMABLE_ABOVE};
 pub use marked::{Mark, MarkedFolder};
 pub use profiles::{client_entry, token_entry, DriveProfile, ProfileStore};
 pub use ranges::{ByteRange, RangeRead};

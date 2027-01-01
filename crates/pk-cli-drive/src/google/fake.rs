@@ -3,7 +3,8 @@
 //! It serves the slice of the Drive API v3 and Google's OAuth endpoints the
 //! Google backend uses, over real HTTP, holding synthetic files in memory:
 //! `files.list` (the query forms the backend sends: `name`, `in parents`,
-//! `trashed`, `mimeType`, `properties has { key and value }`, with `and`,
+//! `trashed`, `mimeType`, `properties has { key and value }`, `'me' in
+//! owners`, with `and`,
 //! `or` and parentheses; paged), metadata,
 //! `alt=media` with `Range`, folder and metadata creates, `PATCH` (rename,
 //! move, trash), multipart, media and resumable uploads, `permissions.list`
@@ -71,6 +72,15 @@ impl FakeFile {
             "parents": self.parents,
             "modifiedTime": pk_cli_core::dates::fmt_rfc3339(self.modified).replace('Z', ".000Z"),
         });
+        v["trashed"] = json!(self.trashed);
+        // No revisions are kept beyond the head, so the file's bytes are
+        // what it takes of the account's storage.
+        v["quotaBytesUsed"] = json!(if self.is_blob() {
+            self.content.len()
+        } else {
+            0
+        }
+        .to_string());
         if self.is_blob() {
             v["size"] = json!(self.content.len().to_string());
             let md5 = hex(&Md5::digest(&self.content));
@@ -1694,7 +1704,11 @@ fn list(req: &Request, s: &State) -> Response {
     let Some(expr) = Parser::new(q).parse() else {
         return Response::error(400, "invalid", &format!("Invalid Value: q ({q})"));
     };
-    let matching: Vec<&FakeFile> = s.files.values().filter(|f| expr.eval(f)).collect();
+    let matching: Vec<&FakeFile> = s
+        .files
+        .values()
+        .filter(|f| expr.eval(f, &s.others))
+        .collect();
     let page_size = req
         .param("pageSize")
         .and_then(|p| p.parse::<usize>().ok())
@@ -1817,13 +1831,16 @@ enum Expr {
     Mime(bool, String),
     /// `properties has { key='k' and value='v' }`.
     Property(String, String),
+    /// `'me' in owners`.
+    MineOwned,
 }
 
 impl Expr {
-    fn eval(&self, f: &FakeFile) -> bool {
+    fn eval(&self, f: &FakeFile, others: &std::collections::HashSet<String>) -> bool {
         match self {
-            Expr::And(a, b) => a.eval(f) && b.eval(f),
-            Expr::Or(a, b) => a.eval(f) || b.eval(f),
+            Expr::And(a, b) => a.eval(f, others) && b.eval(f, others),
+            Expr::Or(a, b) => a.eval(f, others) || b.eval(f, others),
+            Expr::MineOwned => !others.contains(&f.id),
             Expr::Name(n) => &f.name == n,
             Expr::InParents(p) if p == "root" => f.parents.iter().any(|x| x == MY_DRIVE),
             Expr::InParents(p) => f.parents.contains(p),
@@ -1951,9 +1968,16 @@ impl Parser {
                 let e = self.or()?;
                 (self.next()? == Tok::Close).then_some(e)
             }
-            Tok::Lit(id) => (self.next()? == Tok::Word("in".into())
-                && self.next()? == Tok::Word("parents".into()))
-            .then_some(Expr::InParents(id)),
+            Tok::Lit(id) => {
+                if self.next()? != Tok::Word("in".into()) {
+                    return None;
+                }
+                match self.next()? {
+                    Tok::Word(w) if w == "parents" => Some(Expr::InParents(id)),
+                    Tok::Word(w) if w == "owners" && id == "me" => Some(Expr::MineOwned),
+                    _ => None,
+                }
+            }
             Tok::Word(field) if field == "properties" => {
                 let word = |t: Option<Tok>, w: &str| t == Some(Tok::Word(w.into()));
                 let eq = |t: Option<Tok>| t == Some(Tok::Op("="));
@@ -2022,10 +2046,24 @@ mod tests {
             ),
         ];
         for text in &yes {
-            assert!(Parser::new(text).parse().expect(text).eval(&f), "{text}");
+            assert!(
+                Parser::new(text)
+                    .parse()
+                    .expect(text)
+                    .eval(&f, &Default::default()),
+                "{text}"
+            );
         }
         let no = format!("{} in parents and mimeType = {}", q("p1"), q(FOLDER_MIME));
-        assert!(!Parser::new(&no).parse().unwrap().eval(&f));
+        assert!(!Parser::new(&no)
+            .parse()
+            .unwrap()
+            .eval(&f, &Default::default()));
+        let others: std::collections::HashSet<String> = ["x".to_string()].into();
+        let mine = Parser::new("'me' in owners").parse().unwrap();
+        assert!(mine.eval(&f, &Default::default()));
+        assert!(!mine.eval(&f, &others));
+        assert!(Parser::new("'someone' in owners").parse().is_none());
         assert!(Parser::new("name contains 'x'").parse().is_none());
         assert_eq!(decode("a%27b+c%2F"), "a'b c/");
     }

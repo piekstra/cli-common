@@ -43,7 +43,9 @@ pub struct DriveFile {
     /// RFC 3339 in UTC.
     #[serde(default)]
     pub modified_time: Option<String>,
-    /// Only a metadata read asks for it; listings exclude trashed items.
+    /// A metadata read and [`Drive::owned`](super::Drive::owned) ask for
+    /// it; folder listings
+    /// exclude trashed items, so it is `false` there.
     #[serde(default)]
     pub trashed: bool,
     /// What a shortcut points at; `None` for anything else.
@@ -131,6 +133,47 @@ impl Versioned {
 struct Page {
     #[serde(default)]
     files: Vec<DriveFile>,
+    #[serde(default)]
+    next_page_token: Option<String>,
+}
+
+/// An item the account owns, wherever it is, with the storage it takes
+/// ([`Drive::owned`](super::Drive::owned)).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnedFile {
+    #[serde(flatten)]
+    pub file: DriveFile,
+    /// Bytes counted against the account's storage: the file and every
+    /// revision it keeps, as Drive's int64-as-string. Absent for what
+    /// takes none.
+    #[serde(default)]
+    quota_bytes_used: Option<String>,
+}
+
+impl OwnedFile {
+    /// Bytes counted against the account's storage, all revisions included.
+    pub fn quota_bytes(&self) -> u64 {
+        self.quota_bytes_used
+            .as_deref()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+/// What [`Drive::owned`](super::Drive::owned) answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owned {
+    /// My Drive's own id: what the items at its top name in `parents`.
+    pub my_drive: String,
+    pub items: Vec<OwnedFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnedPage {
+    #[serde(default)]
+    files: Vec<OwnedFile>,
     #[serde(default)]
     next_page_token: Option<String>,
 }
@@ -245,6 +288,38 @@ impl Api {
                 req
             })?;
             let page: Page = answer.json(what)?;
+            out.extend(page.files);
+            match page.next_page_token {
+                Some(t) if !t.is_empty() => token = Some(t),
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    /// Every item the account owns, in the trash or not, anywhere: My Drive,
+    /// folders others own, or no folder at all.
+    pub(crate) fn owned(&self) -> Result<Vec<OwnedFile>, CliError> {
+        let what = "listing what the account owns";
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let url = format!("{}/files", self.endpoints.api);
+            let answer = self.call(what, true, &[], &|http| {
+                let mut req = http.get(&url).query(&[
+                    ("q", "'me' in owners"),
+                    (
+                        "fields",
+                        &format!("nextPageToken,files({FIELDS},trashed,quotaBytesUsed)"),
+                    ),
+                    ("pageSize", "1000"),
+                    ("spaces", "drive"),
+                ]);
+                if let Some(t) = &token {
+                    req = req.query(&[("pageToken", t.as_str())]);
+                }
+                req
+            })?;
+            let page: OwnedPage = answer.json(what)?;
             out.extend(page.files);
             match page.next_page_token {
                 Some(t) if !t.is_empty() => token = Some(t),
