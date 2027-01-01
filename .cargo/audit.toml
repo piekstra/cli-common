@@ -16,4 +16,9 @@ ignore = [
     # nothing). Drop these with keyring 3.
     "RUSTSEC-2026-0740",
     "RUSTSEC-2026-0741",
+    # zbus (2026-12-31): a deadlock can stop a D-Bus service from answering
+    # calls. The same lockfile-only path: nothing builds zbus
+    # (`cargo tree -i zbus --target all --all-features` prints nothing).
+    # Drop this with keyring 3.
+    "RUSTSEC-2026-0752",
 ]

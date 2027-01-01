@@ -43,7 +43,8 @@ pub struct DriveFile {
     /// RFC 3339 in UTC.
     #[serde(default)]
     pub modified_time: Option<String>,
-    /// A metadata read and [`Api::owned`] ask for it; folder listings
+    /// A metadata read and [`Drive::owned`](super::Drive::owned) ask for
+    /// it; folder listings
     /// exclude trashed items, so it is `false` there.
     #[serde(default)]
     pub trashed: bool,
