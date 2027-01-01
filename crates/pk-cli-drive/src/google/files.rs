@@ -43,7 +43,8 @@ pub struct DriveFile {
     /// RFC 3339 in UTC.
     #[serde(default)]
     pub modified_time: Option<String>,
-    /// Only a metadata read asks for it; listings exclude trashed items.
+    /// A metadata read and [`Api::owned`] ask for it; folder listings
+    /// exclude trashed items, so it is `false` there.
     #[serde(default)]
     pub trashed: bool,
     /// What a shortcut points at; `None` for anything else.
@@ -157,6 +158,14 @@ impl OwnedFile {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0)
     }
+}
+
+/// What [`Drive::owned`](super::Drive::owned) answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owned {
+    /// My Drive's own id: what the items at its top name in `parents`.
+    pub my_drive: String,
+    pub items: Vec<OwnedFile>,
 }
 
 #[derive(Deserialize)]

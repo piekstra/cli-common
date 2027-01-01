@@ -14,7 +14,7 @@ use pk_cli_core::CliError;
 
 use super::api::Api;
 use super::export::{ExportFormat, Exported};
-use super::files::{md5_file, quote, About, DriveFile, OwnedFile, Source, Target, Versioned};
+use super::files::{md5_file, quote, About, DriveFile, Owned, Source, Target, Versioned};
 use super::flight::Flights;
 use super::sharing::{refused, ItemDetails, Sharing};
 use crate::backend::{check_deletable, occupied, FileEntry};
@@ -1626,14 +1626,14 @@ impl Drive {
     }
 
     /// Every item the account owns, wherever it is and whether in the trash
-    /// or not, each with the storage it takes ([`OwnedFile::quota_bytes`]),
+    /// or not, each with the storage it takes ([`super::OwnedFile::quota_bytes`]),
     /// and the id of My Drive, which its top items name in `parents`. An
     /// item whose parent is neither My Drive nor an owned folder sits in a
     /// folder of another account, or in none ("orphaned"). Independent of
     /// the spec's folder. Needs a scope that sees every file (`drive` or
     /// `drive.readonly`); with `drive.file` it lists only what this client
     /// made.
-    pub fn owned(&self) -> Result<(String, Vec<OwnedFile>), CliError> {
+    pub fn owned(&self) -> Result<Owned, CliError> {
         let my_drive = self
             .api
             .get_meta("reading My Drive", "root")?
@@ -1641,7 +1641,10 @@ impl Drive {
                 CliError::Upstream("reading My Drive: Google Drive did not answer it".into())
             })?
             .id;
-        Ok((my_drive, self.api.owned()?))
+        Ok(Owned {
+            my_drive,
+            items: self.api.owned()?,
+        })
     }
 
     // ── trees ───────────────────────────────────────────────────────────

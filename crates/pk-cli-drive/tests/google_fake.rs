@@ -4567,7 +4567,18 @@ fn owned_lists_every_item_of_the_account_with_its_storage() {
     let gone = h.fake.add_file(MY_DRIVE, "gone.bin", b"xy");
     h.fake.trash(&gone);
     let doc = h.fake.add_google_doc(MY_DRIVE, "notes");
-    let (my_drive, items) = h.drive().owned().unwrap();
+    // Two items a page, so every page is read.
+    h.fake.page_size(2);
+    let owned = h.drive().owned().unwrap();
+    let (my_drive, items) = (owned.my_drive, owned.items);
+    assert_eq!(
+        h.fake
+            .requests()
+            .iter()
+            .filter(|r| r.contains("owners"))
+            .count(),
+        items.len().div_ceil(2)
+    );
     assert_eq!(my_drive, MY_DRIVE);
     let of = |id: &str| items.iter().find(|i| i.file.id == id);
     assert_eq!(of(&top).unwrap().quota_bytes(), 5);

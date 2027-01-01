@@ -70,7 +70,7 @@ pub use drive::{
 };
 pub use endpoints::Endpoints;
 pub use export::{ExportFormat, Exported};
-pub use files::{md5_file, About, DriveFile, OwnedFile, ShortcutDetails, RESUMABLE_ABOVE};
+pub use files::{md5_file, About, DriveFile, Owned, OwnedFile, ShortcutDetails, RESUMABLE_ABOVE};
 pub use marked::{Mark, MarkedFolder};
 pub use profiles::{client_entry, token_entry, DriveProfile, ProfileStore};
 pub use ranges::{ByteRange, RangeRead};
